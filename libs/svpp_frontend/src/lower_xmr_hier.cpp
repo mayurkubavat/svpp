@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstdint>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -229,6 +230,23 @@ auto SearchHierMember(const std::vector<ScopeContext>& scopes,
   return std::nullopt;
 }
 
+std::string MakeHierCacheKey(char kind, std::optional<size_t> sidx, bool is_rooted,
+                             const lang::GenerateContext* gen_ctx, std::string_view pkg_ctx,
+                             const std::vector<std::string>& hsegs,
+                             std::string_view member_name) {
+  std::string key = fmt::format("{}|{}|{}|{}|{}|", kind, sidx.value_or(SIZE_MAX),
+                                is_rooted ? 1 : 0,
+                                gen_ctx != nullptr ? gen_ctx->prefix : std::string{},
+                                sidx.has_value() ? std::string_view{} : pkg_ctx);
+  for (size_t i = 0u; i < hsegs.size(); ++i) {
+    if (i > 0u) key.push_back('.');
+    key += hsegs[i];
+  }
+  key.push_back('|');
+  key += member_name;
+  return key;
+}
+
 }  // namespace
 
 bool Lowerer::IsHierHeadShadowed(const std::string& head, std::optional<size_t> sidx,
@@ -294,31 +312,70 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
                                                       std::string_view member_name,
                                                       std::optional<size_t> sidx,
                                                       const LocalFrameBuilder* fb) const {
+  if (clocking_index_size_ != design_.clockings.size()) {
+    if (clocking_index_size_ > design_.clockings.size()) {
+      clocking_by_scope_name_.clear();
+      clocking_index_size_ = 0u;
+    }
+    for (; clocking_index_size_ < design_.clockings.size(); ++clocking_index_size_) {
+      const ir::SimClockingBlock& cb = design_.clockings[clocking_index_size_];
+      if (cb.owner_scope.IsValid() && !cb.name.empty())
+        clocking_by_scope_name_[cb.owner_scope.raw].try_emplace(cb.name, clocking_index_size_);
+    }
+  }
+  const HierCacheEpoch cur_epoch = CurrentHierCacheEpoch();
+  if (hier_member_cache_epoch_ != cur_epoch) {
+    hier_member_binding_cache_.clear();
+    hier_member_cache_epoch_ = cur_epoch;
+  }
+
+  std::vector<std::string> hsegs;
+  bool is_rooted = false;
+  const bool has_hpath = CollectHierarchicalPath(base_expr, sidx, hsegs, is_rooted) && !hsegs.empty();
+  const bool can_memoize =
+      has_hpath && !current_class_.IsValid() && active_local_imports_ == nullptr &&
+      (fb == nullptr || (fb->local_imports.empty() && !fb->slot_by_name.contains(hsegs[0]) &&
+                         !fb->static_signals.contains(hsegs[0]) &&
+                         !fb->static_arrays.contains(hsegs[0])));
+  std::string cache_key;
+  if (can_memoize) {
+    cache_key =
+        MakeHierCacheKey('B', sidx, is_rooted, active_gen_ctx_, current_pkg_ctx_, hsegs, member_name);
+    if (const auto cit = hier_member_binding_cache_.find(cache_key);
+        cit != hier_member_binding_cache_.end()) {
+      if (cit->second.is_nonlocal) MarkNonLocalRef();
+      return cit->second.binding;
+    }
+  }
+  auto store_and_return = [&](ScopeBinding b, bool is_nonlocal) -> ScopeBinding {
+    if (is_nonlocal) MarkNonLocalRef();
+    if (can_memoize)
+      hier_member_binding_cache_.emplace(std::move(cache_key), HierMemberCacheEntry{b, is_nonlocal});
+    return b;
+  };
+
   auto probe_scope = [&](const ScopeContext& tctx,
                          const std::string& key) -> std::optional<ScopeBinding> {
-    if (const auto sid = tctx.FindDirectSignal(key); sid.has_value()) {
+    if (const auto sid = tctx.FindDirectSignal(key); sid.has_value())
       return ScopeBinding{.signal = *sid, .type = tctx.FindDirectSignalType(key)};
-    }
-    if (const auto aid = tctx.FindDirectArray(key); aid.has_value()) {
+    if (const auto aid = tctx.FindDirectArray(key); aid.has_value())
       return ScopeBinding{.array = *aid, .type = tctx.FindDirectArrayElemType(key)};
-    }
-    if (const auto* st = tctx.FindDirectSignalType(key); st != nullptr) {
+    if (const auto* st = tctx.FindDirectSignalType(key); st != nullptr)
       return ScopeBinding{.type = st};
-    }
     return std::nullopt;
   };
 
   const std::string member_key(member_name);
   auto probe_clocking_in_scope = [&](ScopeId owner_scope,
                                      std::string_view cb_name) -> std::optional<ScopeBinding> {
-    for (const ir::SimClockingBlock& cb : design_.clockings) {
-      if (cb.owner_scope == owner_scope && cb.name == cb_name) {
-        if (const auto sit = cb.signals.find(member_key); sit != cb.signals.end()) {
-          return ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)};
-        }
-        return std::nullopt;
-      }
-    }
+    if (!owner_scope.IsValid()) return std::nullopt;
+    const auto sit = clocking_by_scope_name_.find(owner_scope.raw);
+    if (sit == clocking_by_scope_name_.end()) return std::nullopt;
+    const auto nit = sit->second.find(std::string(cb_name));
+    if (nit == sit->second.end() || nit->second >= design_.clockings.size()) return std::nullopt;
+    const ir::SimClockingBlock& cb = design_.clockings[nit->second];
+    if (const auto msit = cb.signals.find(member_key); msit != cb.signals.end())
+      return ScopeBinding{.signal = msit->second, .type = FindSignalType(msit->second)};
     return std::nullopt;
   };
 
@@ -326,7 +383,7 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
       id != nullptr && id->package_scope.empty() && id->scope_chain.empty() && sidx.has_value() &&
       *sidx < scopes_.size()) {
     if (const auto b = probe_clocking_in_scope(scopes_[*sidx].scope_id, id->name); b.has_value()) {
-      return *b;
+      return store_and_return(*b, false);
     }
   }
 
@@ -336,14 +393,14 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
         target_sidx.has_value() && *target_sidx < scopes_.size()) {
       if (const auto b = probe_clocking_in_scope(scopes_[*target_sidx].scope_id, mem->member);
           b.has_value()) {
-        return *b;
+        return store_and_return(*b, false);
       }
     }
     if (const auto if_sidx = FindInterfaceScopeForExpr(*mem->base, sidx, fb);
         if_sidx.has_value() && *if_sidx < scopes_.size()) {
       if (const auto b = probe_clocking_in_scope(scopes_[*if_sidx].scope_id, mem->member);
           b.has_value()) {
-        return *b;
+        return store_and_return(*b, false);
       }
     }
     if (const auto* bix = std::get_if<lang::IndexExpr>(&mem->base->node);
@@ -356,7 +413,7 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
           if (esidx < scopes_.size()) {
             if (const auto b = probe_clocking_in_scope(scopes_[esidx].scope_id, mem->member);
                 b.has_value()) {
-              return *b;
+              return store_and_return(*b, false);
             }
           }
         }
@@ -368,7 +425,8 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
           vif_cb.has_value() && vif_cb->ir_cb != nullptr) {
         const auto& cb = *vif_cb->ir_cb;
         if (const auto sit = cb.signals.find(member_key); sit != cb.signals.end()) {
-          return ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)};
+          return store_and_return(
+              ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)}, false);
         }
       }
     }
@@ -377,14 +435,11 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
   if (const auto if_sidx = FindInterfaceScopeForExpr(base_expr, sidx, fb);
       if_sidx.has_value() && *if_sidx < scopes_.size()) {
     if (const auto b = probe_scope(scopes_[*if_sidx], member_key); b.has_value()) {
-      MarkNonLocalRef();
-      return *b;
+      return store_and_return(*b, true);
     }
   }
 
-  std::vector<std::string> hsegs;
-  bool is_rooted = false;
-  if (!CollectHierarchicalPath(base_expr, sidx, hsegs, is_rooted) || hsegs.empty()) {
+  if (!has_hpath) {
     return {};
   }
   auto resolve_binding = [&](const ResolvedHierBase& rb) -> std::optional<ScopeBinding> {
@@ -399,10 +454,9 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
           scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, member_name,
           [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_binding);
       found.has_value()) {
-    MarkNonLocalRef();
-    return *found;
+    return store_and_return(*found, true);
   }
-  return {};
+  return store_and_return({}, false);
 }
 
 std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
@@ -460,13 +514,41 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerHierarchicalXmrExpr(
     return std::nullopt;
   };
 
+  const HierCacheEpoch cur_epoch = CurrentHierCacheEpoch();
+  if (hier_base_cache_epoch_ != cur_epoch) {
+    hier_base_cache_.clear();
+    hier_base_cache_epoch_ = cur_epoch;
+  }
+  const bool can_memoize =
+      !current_class_.IsValid() && active_local_imports_ == nullptr &&
+      (fb == nullptr || (fb->local_imports.empty() && !fb->slot_by_name.contains(hsegs[0]) &&
+                         !fb->static_signals.contains(hsegs[0]) &&
+                         !fb->static_arrays.contains(hsegs[0])));
+  std::string cache_key;
+  if (can_memoize) {
+    cache_key =
+        MakeHierCacheKey('E', sidx, is_rooted, active_gen_ctx_, current_pkg_ctx_, hsegs, node.member);
+    if (const auto cit = hier_base_cache_.find(cache_key); cit != hier_base_cache_.end()) {
+      if (!cit->second.has_value()) return std::nullopt;
+      if (auto expr = resolve_in_base({cit->second->scope_idx, cit->second->gen_tail})) {
+        MarkNonLocalRef(); return std::move(*expr);
+      }
+    }
+  }
+  std::optional<CachedHierBase> matched_base;
+  auto wrap_expr = [&](const ResolvedHierBase& rb) -> std::optional<ir::IrExprPtr> {
+    if (auto expr = resolve_in_base(rb)) {
+      matched_base = CachedHierBase{rb.scope_idx, rb.gen_tail}; return expr;
+    }
+    return std::nullopt;
+  };
   if (auto found = SearchHierMember(
           scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, node.member,
-          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_in_base);
-      found.has_value()) {
-    MarkNonLocalRef();
-    return std::move(*found);
+          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, wrap_expr)) {
+    if (can_memoize) hier_base_cache_.emplace(std::move(cache_key), std::move(matched_base));
+    MarkNonLocalRef(); return std::move(*found);
   }
+  if (can_memoize) hier_base_cache_.emplace(std::move(cache_key), std::nullopt);
   return std::nullopt;
 }
 
@@ -562,13 +644,41 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
     return std::nullopt;
   };
 
+  const HierCacheEpoch cur_epoch = CurrentHierCacheEpoch();
+  if (hier_base_cache_epoch_ != cur_epoch) {
+    hier_base_cache_.clear();
+    hier_base_cache_epoch_ = cur_epoch;
+  }
+  const bool can_memoize =
+      !current_class_.IsValid() && active_local_imports_ == nullptr &&
+      (fb == nullptr || (fb->local_imports.empty() && !fb->slot_by_name.contains(hsegs[0]) &&
+                         !fb->static_signals.contains(hsegs[0]) &&
+                         !fb->static_arrays.contains(hsegs[0])));
+  std::string cache_key;
+  if (can_memoize) {
+    cache_key =
+        MakeHierCacheKey('L', sidx, is_rooted, active_gen_ctx_, current_pkg_ctx_, hsegs, node.member);
+    if (const auto cit = hier_base_cache_.find(cache_key); cit != hier_base_cache_.end()) {
+      if (!cit->second.has_value()) return std::nullopt;
+      if (auto lv = resolve_lval({cit->second->scope_idx, cit->second->gen_tail})) {
+        MarkNonLocalRef(); return std::move(*lv);
+      }
+    }
+  }
+  std::optional<CachedHierBase> matched_base;
+  auto wrap_lval = [&](const ResolvedHierBase& rb) -> std::optional<ir::IrLvalue> {
+    if (auto lv = resolve_lval(rb)) {
+      matched_base = CachedHierBase{rb.scope_idx, rb.gen_tail}; return lv;
+    }
+    return std::nullopt;
+  };
   if (auto found = SearchHierMember(
           scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, node.member,
-          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_lval);
-      found.has_value()) {
-    MarkNonLocalRef();
-    return std::move(*found);
+          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, wrap_lval)) {
+    if (can_memoize) hier_base_cache_.emplace(std::move(cache_key), std::move(matched_base));
+    MarkNonLocalRef(); return std::move(*found);
   }
+  if (can_memoize) hier_base_cache_.emplace(std::move(cache_key), std::nullopt);
   return std::nullopt;
 }
 

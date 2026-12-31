@@ -185,7 +185,7 @@ void GateSwitchEngine::BuildTopology() {
 
   // 1. Index signal sensitivity for MOS switches and passive switch controls.
   auto add_unique = [](std::vector<size_t>& vec, size_t idx) {
-    if (std::ranges::find(vec, idx) == vec.end()) {
+    if (vec.empty() || vec.back() != idx) {
       vec.push_back(idx);
     }
   };

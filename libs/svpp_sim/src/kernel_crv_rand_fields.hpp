@@ -478,4 +478,28 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
 [[nodiscard]] ir::ConstraintBlockIR RewriteSparseAssocConstraintBlock(
     const ir::ConstraintBlockIR& blk, const AssocKeyMap& sparse_assoc_keys);
 
+/// @brief Set of sub-object prefixes referenced by active CRV constraints so
+///        unreferenced non-rand sub-object graphs can be pruned during `randomize()`.
+struct CrvSubObjRefSet {
+  std::unordered_set<std::string> prefixes;
+  std::unordered_set<std::string> wildcard_arrays;
+
+  [[nodiscard]] bool IsReferenced(std::string_view pfx) const;
+};
+
+/// @brief Collects all sub-object field/array prefixes referenced by @p blk
+///        (qualified under @p owner_prefix when non-empty).
+void CollectCrvConstraintSubObjRefs(const ir::ConstraintBlockIR& blk, std::string_view owner_prefix,
+                                    CrvSubObjRefSet& out);
+
+/// @brief Collects all sub-object prefixes referenced by enabled class constraints of @p cid.
+void CollectClassEnabledConstraintSubObjRefs(const ir::SimDesign& design, ClassId cid,
+                                             const ClassObjectSlot& obj,
+                                             std::string_view owner_prefix, CrvSubObjRefSet& out);
+
+/// @brief Returns true iff @p obj of class @p cid has at least one active scalar/array
+///        `rand`/`randc` field (excluding handle fields) or at least one enabled constraint block.
+[[nodiscard]] bool ClassHasActiveRandOrConstraint(const ir::SimDesign& design,
+                                                  const ClassObjectSlot& obj, ClassId cid) noexcept;
+
 }  // namespace svpp::sim::detail

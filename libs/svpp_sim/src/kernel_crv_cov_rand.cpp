@@ -323,6 +323,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
 
   std::vector<NestedRandObj> nested_objs;
   AssocKeyMap sparse_assoc_keys;
+  CrvSubObjRefSet sub_refs;
+  CollectClassEnabledConstraintSubObjRefs(design, cid, *obj, "", sub_refs);
+  if (re.inline_constraint.has_value()) CollectCrvConstraintSubObjRefs(*re.inline_constraint, "", sub_refs);
   bool has_non_null_handle = false;
   for (size_t i = 0; i < cdef.fields.size() && i < obj->fields.size(); ++i) {
     const ir::ClassFieldMeta& fm = cdef.fields[i];
@@ -455,24 +458,21 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
       }
 
       for (const ChildHandle& ch : children) {
-        if (is_halted() || !visited.insert(ch.sub_oid.raw).second) {
-          continue;
-        }
+        if (is_halted()) continue;
         auto* sobj = hvl_heap.GetObject(ch.sub_oid);
         if (sobj == nullptr || !sobj->class_id.IsValid() ||
             sobj->class_id.Index() >= design.classes.size()) {
           continue;
         }
         const bool child_active_rand = ch.active_rand && !sobj->rand_mode_disabled;
+        if (!child_active_rand && !sub_refs.IsReferenced(ch.sub_prefix)) continue;
+        if (!visited.insert(ch.sub_oid.raw).second) continue;
         const ClassId sub_cid = sobj->class_id;
         const ir::SimClassDef& scdef = design.classes[sub_cid.Index()];
         if (child_active_rand) {
-          if (!invoke_hook(ch.sub_oid, scdef, "pre_randomize")) {
-            return;
-          }
-          if (hvl_heap.GetObject(ch.sub_oid) == nullptr) {
-            continue;
-          }
+          if (!invoke_hook(ch.sub_oid, scdef, "pre_randomize")) return;
+          if ((sobj = hvl_heap.GetObject(ch.sub_oid)) == nullptr) continue;
+          CollectClassEnabledConstraintSubObjRefs(design, sub_cid, *sobj, ch.sub_prefix, sub_refs);
         }
         nested_objs.push_back(NestedRandObj{ch.sub_oid, sub_cid, ch.sub_prefix, child_active_rand});
         self(self, ch.sub_oid, ch.sub_prefix, child_active_rand, /*is_root=*/false);
@@ -519,7 +519,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
   req.rng_seed = NextObjectSolveSeed(oid);
   for (const NestedRandObj& nested : nested_objs) {
     const auto* sobj = hvl_heap.GetObject(nested.oid);
-    if (sobj == nullptr || !nested.cid.IsValid() || nested.cid.Index() >= design.classes.size()) {
+    if (sobj == nullptr || !nested.cid.IsValid() || nested.cid.Index() >= design.classes.size() ||
+        (!sub_refs.IsReferenced(nested.prefix) &&
+         (!nested.active_rand || !ClassHasActiveRandOrConstraint(design, *sobj, nested.cid)))) {
       continue;
     }
     const ir::SimClassDef& scdef = design.classes[nested.cid.Index()];

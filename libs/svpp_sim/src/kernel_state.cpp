@@ -67,7 +67,9 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
     }
     val_ptr = &sized_buf;
   }
-  if (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid()) {
+  if (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid() &&
+      (sig.Index() >= signal_hook_flags_.size() ||
+       (signal_hook_flags_[sig.Index()] & kHookGlsOrGateSwitch) != 0u)) {
     const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
     if (InterceptGateSwitchDirectWrite(state, sig, *val_ptr, driver, cur_now)) {
       return;
@@ -92,36 +94,45 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
   const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
   net_drivers[net_id.Index()][drv_id.Index()] = ResizeForAssign(slice_val, slot.width, false);
 
+  const auto nr_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+  auto finish_net_resolve = [&]() noexcept {
+    if (phase_profile_enabled_) [[unlikely]] {
+      phase_stats_.active_net_resolve_ns += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - nr_t0)
+              .count());
+      ++phase_stats_.active_net_resolve_calls;
+    }
+  };
   if (net.resolution_fn.has_value()) {
     const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
     const Logic4 resolved =
         ResolveUserNettype(design, state, net, net_drivers[net_id.Index()], cur_now);
+    finish_net_resolve();
     CommitSignalWrite(design, state, net.signal, resolved, driver);
     return;
   }
   if (net.is_real) {
-    // Unresolved real net (`wreal` / `nettype real` without custom resolution fn): single/last
-    // driver wins without 4-state bit tri-resolution corrupting IEEE-754 bits.
+    finish_net_resolve();
     CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][drv_id.Index()],
                       driver);
     return;
   }
-
-  if (gate_switch != nullptr && !net.resolution_fn.has_value() && !net.is_real) {
+  if (gate_switch != nullptr &&
+      (net_id.Index() >= net_needs_gate_switch_.size() ||
+       net_needs_gate_switch_[net_id.Index()] != 0u)) {
     const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
     OnGateSwitchNetDriverWrite(state, net_id, drv_id, slice_val, driver, cur_now);
+    finish_net_resolve();
     return;
   }
-
-  // Fast path: single full-width driver on standard `wire`/`tri` net (no UDN resolution_fn,
-  // no gate/switch engine, no pull/supply/wired resolution semantics).
   if (net.drivers.size() == 1u && slot.bit_lsb == 0u && slot.width == net.width &&
       net.kind == NetKind::kWire) {
+    finish_net_resolve();
     CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][0], driver);
     return;
   }
-
-  // Build full-width driver vectors padded with Z outside each driver's bit slice.
   std::vector<Logic4> full_drivers;
   full_drivers.reserve(net.drivers.size());
   for (size_t i = 0; i < net.drivers.size(); ++i) {
@@ -138,6 +149,7 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
     }
   }
   const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
+  finish_net_resolve();
   CommitSignalWrite(design, state, net.signal, resolved, driver);
 }
 
@@ -207,19 +219,13 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
                                    owner_kernel_->now_);
       if (sidx < sva_by_clock.size() && !sva_by_clock[sidx].Empty()) {
         const SvaClockBuckets& sb = sva_by_clock[sidx];
-        auto record_fired_clk = [&](ir::IrEdge edge) {
-          const ir::SvaClockEvent ev{.sig = sig, .edge = edge};
-          if (std::ranges::find(fired_sva_clocks, ev) == fired_sva_clocks.end()) {
-            fired_sva_clocks.push_back(ev);
-          }
-        };
         if (is_pos && !sb.posedge.empty()) {
-          record_fired_clk(ir::IrEdge::kPosedge);
+          RecordFiredSvaClock(sig, ir::IrEdge::kPosedge);
           for (uint32_t aid : sb.posedge) {
             QueuePendingSvaTick(aid);
           }
         } else if (is_neg && !sb.negedge.empty()) {
-          record_fired_clk(ir::IrEdge::kNegedge);
+          RecordFiredSvaClock(sig, ir::IrEdge::kNegedge);
           for (uint32_t aid : sb.negedge) {
             QueuePendingSvaTick(aid);
           }
@@ -227,7 +233,7 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
         if (!sb.other.empty()) {
           for (const auto& [aid, edge] : sb.other) {
             if (MatchesEdge(edge, old_lsb, new_lsb)) {
-              record_fired_clk(edge);
+              RecordFiredSvaClock(sig, edge);
               QueuePendingSvaTick(aid);
             }
           }
@@ -255,17 +261,23 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
                                 EvalEventIffGuard(owner_kernel_->design_, owner_kernel_->state_,
                                                   sens.iff_expr.get(), owner_kernel_->now_);
             if (iff_ok) {
-              if (std::ranges::find(pending_cov_samples, trig.cg_handle) ==
-                  pending_cov_samples.end()) {
-                pending_cov_samples.push_back(trig.cg_handle);
-              }
+              QueuePendingCovSample(trig.cg_handle);
               break;
             }
           }
         }
       }
+      const auto cw_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                : std::chrono::steady_clock::time_point{};
       OnClockingEventsForSignal(owner_kernel_->design_, owner_kernel_->state_, sig, old_val,
                                 new_val, owner_kernel_->now_);
+      if (phase_profile_enabled_) [[unlikely]] {
+        phase_stats_.active_clocking_wakeup_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - cw_t0)
+                .count());
+        ++phase_stats_.active_clocking_wakeup_calls;
+      }
     }
 
     if ((hflags & kHookDynamicWaiterOrAssignForce) != 0u && owner_kernel_ != nullptr) {
@@ -342,17 +354,7 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
           }
           return;
         }
-        for (PendingFfBatch& existing : pending_ff_batches_) {
-          if (existing.sig == sig && existing.edge == edge) {
-            existing.is_ambiguous = existing.is_ambiguous && pre_ambig;
-            return;
-          }
-        }
-        pending_ff_batches_.push_back(PendingFfBatch{
-            .sig = sig,
-            .edge = edge,
-            .is_ambiguous = pre_ambig,
-        });
+        QueuePendingFfBatch(sig, edge, pre_ambig);
       };
       if (is_pos) {
         if (!sb.batch_ff_posedge.empty()) {
@@ -717,7 +719,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNewDynArray(const ir::SimDesign& desi
                                                        const std::vector<Logic4>& locals,
                                                        uint64_t now, uint32_t rec_depth) {
   const auto mk_handle = [&](uint64_t h) {
-    return EvalVal{.logic = Logic4::FromU64(64, h, false), .runtime_hvl_kind = ne.kind};
+    return EvalVal{.is_fresh_temp_container = (h != 0u),
+                   .logic = Logic4::FromU64(64, h, false),
+                   .runtime_hvl_kind = ne.kind};
   };
   uint32_t sz = 0;
   if (ne.size_or_bound != nullptr) {

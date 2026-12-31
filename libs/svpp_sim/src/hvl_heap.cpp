@@ -644,6 +644,7 @@ void HvlHeap::RebuildFreeListsAndStats() noexcept {
   }
   allocs_since_gc_ = 0u;
   memory_limit_exceeded_ = (max_bytes_ > 0u && estimated_bytes_ > max_bytes_);
+  RebuildWaiterIndex();
 }
 
 uint32_t HvlHeap::AllocCovergroup(uint32_t covergroup_id, uint32_t collector_handle,
@@ -692,17 +693,106 @@ const Logic4* HvlHeap::GetLocalCell(uint32_t handle) const noexcept {
   return (handle > 0u && handle < local_cells_.size()) ? &local_cells_[handle] : nullptr;
 }
 
-void HvlHeap::CancelWaiter(ProcessId pid) noexcept {
-  for (EventSlot& ev : events_) {
-    std::erase(ev.waiters, pid);
-  }
-  for (SemaphoreSlot& sem : semaphores_) {
-    std::erase_if(sem.waiters, [pid](const SemaphoreSlot::Waiter& w) { return w.proc == pid; });
-  }
-  for (MailboxSlot& mb : mailboxes_) {
-    std::erase(mb.get_waiters, pid);
-    std::erase(mb.put_waiters, pid);
+void HvlHeap::RegisterWaiterRef(ProcessId pid, WaiterRef ref) {
+  if (!pid.IsValid()) return;
+  auto& refs = waiter_index_[pid.raw];
+  if (std::ranges::find(refs, ref) == refs.end()) refs.push_back(ref);
+}
+void HvlHeap::UnregisterWaiterRef(ProcessId pid, WaiterRef ref) noexcept {
+  if (!pid.IsValid()) return;
+  if (const auto it = waiter_index_.find(pid.raw); it != waiter_index_.end()) {
+    std::erase(it->second, ref);
+    if (it->second.empty()) waiter_index_.erase(it);
   }
 }
+void HvlHeap::AddEventWaiter(uint32_t handle, ProcessId pid) {
+  if (auto* ev = GetEvent(handle); ev != nullptr) {
+    ev->waiters.push_back(pid);
+    RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kEvent, handle});
+  }
+}
+std::vector<ProcessId> HvlHeap::TakeEventWaiters(uint32_t handle) {
+  auto* ev = GetEvent(handle);
+  if (ev == nullptr || ev->waiters.empty()) return {};
+  std::vector<ProcessId> out = std::move(ev->waiters);
+  ev->waiters.clear();
+  for (ProcessId pid : out) UnregisterWaiterRef(pid, WaiterRef{IpcWaitKind::kEvent, handle});
+  return out;
+}
+void HvlHeap::AddSemaphoreWaiter(uint32_t handle, ProcessId pid, int64_t requested) {
+  auto* sem = GetSemaphore(handle);
+  if (sem == nullptr) return;
+  if (!std::ranges::any_of(sem->waiters, [pid](const auto& w) { return w.proc == pid; }))
+    sem->waiters.push_back(SemaphoreSlot::Waiter{.proc = pid, .requested = requested});
+  RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kSemaphore, handle});
+}
+void HvlHeap::PopSemaphoreWaiter(uint32_t handle) noexcept {
+  auto* sem = GetSemaphore(handle);
+  if (sem == nullptr || sem->waiters.empty()) return;
+  const ProcessId pid = sem->waiters.front().proc;
+  sem->waiters.pop_front();
+  UnregisterWaiterRef(pid, WaiterRef{IpcWaitKind::kSemaphore, handle});
+}
+void HvlHeap::AddMailboxGetWaiter(uint32_t handle, ProcessId pid) {
+  auto* mb = GetMailbox(handle);
+  if (mb == nullptr) return;
+  if (std::ranges::find(mb->get_waiters, pid) == mb->get_waiters.end()) mb->get_waiters.push_back(pid);
+  RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kMailboxGet, handle});
+}
+void HvlHeap::AddMailboxPutWaiter(uint32_t handle, ProcessId pid) {
+  auto* mb = GetMailbox(handle);
+  if (mb == nullptr) return;
+  if (std::ranges::find(mb->put_waiters, pid) == mb->put_waiters.end()) mb->put_waiters.push_back(pid);
+  RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kMailboxPut, handle});
+}
+void HvlHeap::PopMailboxGetWaiter(uint32_t handle) noexcept {
+  auto* mb = GetMailbox(handle);
+  if (mb == nullptr || mb->get_waiters.empty()) return;
+  const ProcessId pid = mb->get_waiters.front();
+  mb->get_waiters.pop_front();
+  UnregisterWaiterRef(pid, WaiterRef{IpcWaitKind::kMailboxGet, handle});
+}
+void HvlHeap::PopMailboxPutWaiter(uint32_t handle) noexcept {
+  auto* mb = GetMailbox(handle);
+  if (mb == nullptr || mb->put_waiters.empty()) return;
+  const ProcessId pid = mb->put_waiters.front();
+  mb->put_waiters.pop_front();
+  UnregisterWaiterRef(pid, WaiterRef{IpcWaitKind::kMailboxPut, handle});
+}
+void HvlHeap::RebuildWaiterIndex() noexcept {
+  waiter_index_.clear();
+  for (uint32_t h = 1u; h < events_.size(); ++h)
+    for (ProcessId pid : events_[h].waiters) RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kEvent, h});
+  for (uint32_t h = 1u; h < semaphores_.size(); ++h)
+    for (const auto& w : semaphores_[h].waiters) RegisterWaiterRef(w.proc, WaiterRef{IpcWaitKind::kSemaphore, h});
+  for (uint32_t h = 1u; h < mailboxes_.size(); ++h) {
+    for (ProcessId pid : mailboxes_[h].get_waiters) RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kMailboxGet, h});
+    for (ProcessId pid : mailboxes_[h].put_waiters) RegisterWaiterRef(pid, WaiterRef{IpcWaitKind::kMailboxPut, h});
+  }
+}
+void HvlHeap::CancelWaiterCollectingSemaphores(ProcessId pid,
+                                               std::vector<uint32_t>* out_semaphores) noexcept {
+  if (!pid.IsValid()) return;
+  const auto it = waiter_index_.find(pid.raw);
+  if (it == waiter_index_.end()) return;
+  std::vector<WaiterRef> refs = std::move(it->second);
+  waiter_index_.erase(it);
+  for (const WaiterRef& ref : refs) {
+    if (ref.kind == IpcWaitKind::kEvent) {
+      if (auto* ev = GetEvent(ref.handle)) std::erase(ev->waiters, pid);
+    } else if (ref.kind == IpcWaitKind::kSemaphore) {
+      if (auto* sem = GetSemaphore(ref.handle)) {
+        if (std::erase_if(sem->waiters, [pid](const auto& w) { return w.proc == pid; }) > 0u &&
+            out_semaphores != nullptr)
+          out_semaphores->push_back(ref.handle);
+      }
+    } else if (ref.kind == IpcWaitKind::kMailboxGet) {
+      if (auto* mb = GetMailbox(ref.handle)) std::erase(mb->get_waiters, pid);
+    } else if (auto* mb = GetMailbox(ref.handle)) {
+      std::erase(mb->put_waiters, pid);
+    }
+  }
+}
+void HvlHeap::CancelWaiter(ProcessId pid) noexcept { CancelWaiterCollectingSemaphores(pid, nullptr); }
 
 }  // namespace svpp::sim

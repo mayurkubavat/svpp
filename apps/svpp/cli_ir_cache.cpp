@@ -258,16 +258,8 @@ std::string_view IrCacheStatusName(IrCacheStatus status) noexcept {
   return "disabled";
 }
 
-std::string_view BinaryIrCacheIneligibilityReason(const svpp::ir::SimDesign& design) noexcept {
-  if (!design.gls.Empty()) {
-    return "design contains GLS specify/timing IR features";
-  }
-  if (!design.gls.udp_defs.empty()) {
-    return "design contains user-defined primitive (UDP) IR features";
-  }
-  if (design.gate_switch.HasActiveFeatures()) {
-    return "design contains gate/switch-level IR features";
-  }
+std::string_view BinaryIrCacheIneligibilityReason(
+    const svpp::ir::SimDesign& /*design*/) noexcept {
   return {};
 }
 
@@ -461,8 +453,10 @@ void EmitIrCacheVerboseNote(const CliIrCacheReport& report, const ParsedInputs& 
     return;
   }
   if (report.status == IrCacheStatus::kMissSaveFailed) {
+    const std::string_view detail =
+        report.reason.empty() ? std::string_view("unknown I/O error") : report.reason;
     CliPrintStderr(fmt::format("[sv++ ir-cache] warning: failed to save '{}': {}\n",
-                               report.cache_path.string(), report.reason));
+                               report.cache_path.string(), detail));
     return;
   }
   if (!IsIrCacheVerboseEnabled()) {

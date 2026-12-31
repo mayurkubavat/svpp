@@ -198,15 +198,6 @@ std::string BytesToHex(std::span<const uint8_t> bytes) {
 }
 
 Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
-  const bool has_unsupported_gs = !d.gate_switch.switches.empty() || !d.gate_switch.pulls.empty() ||
-                                  !d.gate_switch.aliases.empty() ||
-                                  !d.gate_switch.net_meta.empty() ||
-                                  !d.gate_switch.driver_meta.empty();
-  if (!d.gls.Empty() || !d.gls.udp_defs.empty() || has_unsupported_gs) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kUnsupportedConstruct,
-        "IR cache serialization does not support GLS timing/UDP or gate/switch IR features"));
-  }
   w.I32(d.timescale.unit_exp);
   w.I32(d.timescale.precision_exp);
   w.U32(static_cast<uint32_t>(d.files.size()));
@@ -388,14 +379,8 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
   for (const auto& p : d.processes) {
     SVPP_RETURN_IF_ERROR(WriteProcess(w, p));
   }
-  w.U32(static_cast<uint32_t>(d.gate_switch.array_bridges.size()));
-  for (const auto& b : d.gate_switch.array_bridges) {
-    w.U32(b.array.raw);
-    w.U32(b.linear_index);
-    w.U32(b.proxy_signal.raw);
-    w.U32(b.proxy_net.raw);
-    w.U32(b.array_driver.raw);
-  }
+  SVPP_RETURN_IF_ERROR(WriteGlsTiming(w, d.gls));
+  SVPP_RETURN_IF_ERROR(WriteGateSwitch(w, d.gate_switch));
   return OkStatus();
 }
 
@@ -629,18 +614,8 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
   SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.process_templates, "invalid process_templates count",
                                      ReadProcessTemplate));
   SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.processes, "invalid processes count", ReadProcess));
-  SVPP_ASSIGN_OR_RETURN(const uint32_t nab,
-                        ReadCount(r, kMaxCacheElements, "invalid array_bridges count"));
-  d.gate_switch.array_bridges.reserve(nab);
-  for (uint32_t i = 0; i < nab && r.ok; ++i) {
-    ir::ArrayElemNetBridgeIR b;
-    b.array = ArrayId(r.U32());
-    b.linear_index = r.U32();
-    b.proxy_signal = SignalId(r.U32());
-    b.proxy_net = NetId(r.U32());
-    b.array_driver = DriverId(r.U32());
-    d.gate_switch.array_bridges.push_back(b);
-  }
+  SVPP_ASSIGN_OR_RETURN(d.gls, ReadGlsTiming(r));
+  SVPP_ASSIGN_OR_RETURN(d.gate_switch, ReadGateSwitch(r));
   if (!r.ok || r.pos != r.data.size()) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "corrupt, truncated, or trailing bytes in IR cache payload"));

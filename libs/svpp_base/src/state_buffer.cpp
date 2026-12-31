@@ -36,6 +36,47 @@ void StateBuffer::EnsureForcePlanesAllocated() {
     force_val_.resize(val_words_.size(), 0u);
     force_xz_.resize(val_words_.size(), 0u);
   }
+  signal_forced_valid_ = false;
+}
+
+void StateBuffer::EnsureForcePlanesAndBitmapAllocated() {
+  if (force_mask_.size() < val_words_.size()) {
+    force_mask_.resize(val_words_.size(), 0u);
+    force_val_.resize(val_words_.size(), 0u);
+    force_xz_.resize(val_words_.size(), 0u);
+  }
+  const size_t need_words = (signals_.size() + 63u) / 64u;
+  if (active_force_words_ == 0u) {
+    signal_forced_bits_.assign(need_words, 0ULL);
+    forced_signal_count_ = 0u;
+    signal_forced_sig_count_ = signals_.size();
+    signal_forced_word_count_ = val_words_.size();
+    signal_forced_valid_ = true;
+  } else if (!IsForceBitmapValid()) {
+    RebuildForceBitmapFromPlanes();
+  } else if (signal_forced_bits_.size() < need_words) {
+    signal_forced_bits_.resize(need_words, 0ULL);
+  }
+}
+
+void StateBuffer::RebuildForceBitmapFromPlanes() {
+  signal_forced_bits_.assign((signals_.size() + 63u) / 64u, 0ULL);
+  forced_signal_count_ = 0u;
+  if (active_force_words_ != 0u && !force_mask_.empty()) {
+    for (size_t i = 0u; i < signals_.size(); ++i) {
+      const SignalLayout& lay = signals_[i];
+      for (uint32_t w = 0u; w < lay.word_count; ++w) {
+        if (force_mask_[static_cast<size_t>(lay.word_offset) + w] != 0u) {
+          signal_forced_bits_[i >> 6u] |= (1ULL << (i & 63u));
+          ++forced_signal_count_;
+          break;
+        }
+      }
+    }
+  }
+  signal_forced_sig_count_ = signals_.size();
+  signal_forced_word_count_ = val_words_.size();
+  signal_forced_valid_ = true;
 }
 
 SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
@@ -77,6 +118,17 @@ SignalId StateBuffer::AddSignal(uint32_t width, bool is_signed, bool four_state,
       .is_signed = is_signed,
       .four_state = four_state,
   });
+  if (signal_forced_valid_ && signal_forced_sig_count_ + 1u == signals_.size() &&
+      signal_forced_word_count_ + wc == val_words_.size()) {
+    signal_forced_sig_count_ = signals_.size();
+    signal_forced_word_count_ = val_words_.size();
+    if (!signal_forced_bits_.empty()) {
+      const size_t need_words = (signals_.size() + 63u) / 64u;
+      if (signal_forced_bits_.size() < need_words) {
+        signal_forced_bits_.resize(need_words, 0ULL);
+      }
+    }
+  }
   if (dirty_tracking_enabled_) {
     const size_t need_words = (signals_.size() + 63u) / 64u;
     if (dirty_sig_bits_.size() < need_words) {
@@ -177,7 +229,7 @@ Result<Logic4> StateBuffer::ReadEffective(SignalId id) const {
     return std::unexpected(
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
-  if (active_force_words_ == 0u || force_mask_.empty()) {
+  if (!IsSignalForcedFast(id)) {
     return ReadDriven(id);
   }
   const SignalLayout& lay = signals_[id.Index()];
@@ -224,7 +276,7 @@ Bit4 StateBuffer::ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept 
   const uint32_t bi = ub % 32u;
   uint32_t eff_v = val_words_[idx];
   uint32_t eff_x = xz_words_[idx];
-  if (active_force_words_ != 0u && !force_mask_.empty()) {
+  if (IsSignalForcedFast(id)) {
     const uint32_t fm = force_mask_[idx];
     eff_v = (eff_v & ~fm) | (force_val_[idx] & fm);
     eff_x = (eff_x & ~fm) | (force_xz_[idx] & fm);
@@ -257,7 +309,7 @@ bool StateBuffer::HasUnknown(SignalId id) const noexcept {
     return false;
   }
   const SignalLayout& lay = signals_[id.Index()];
-  if (active_force_words_ == 0u || force_mask_.empty()) {
+  if (!IsSignalForcedFast(id)) {
     for (uint32_t i = 0; i < lay.word_count; ++i) {
       if (xz_words_[static_cast<size_t>(lay.word_offset) + i] != 0u) {
         return true;
@@ -281,6 +333,9 @@ bool StateBuffer::IsForced(SignalId id) const noexcept {
       id.Index() >= signals_.size()) {
     return false;
   }
+  if (IsForceBitmapValid()) [[likely]] {
+    return IsSignalForcedBit(id.Index());
+  }
   const SignalLayout& lay = signals_[id.Index()];
   for (uint32_t i = 0; i < lay.word_count; ++i) {
     if (force_mask_[static_cast<size_t>(lay.word_offset) + i] != 0u) {
@@ -293,6 +348,9 @@ bool StateBuffer::IsForced(SignalId id) const noexcept {
 size_t StateBuffer::ForcedSignalCount() const noexcept {
   if (active_force_words_ == 0u || force_mask_.empty()) {
     return 0u;
+  }
+  if (IsForceBitmapValid()) [[likely]] {
+    return forced_signal_count_;
   }
   size_t count = 0;
   for (uint32_t i = 0; i < signals_.size(); ++i) {
@@ -324,7 +382,7 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
   bool driven_mutated = false;
   const auto new_v = src->ValWords();
   const auto new_x = src->XzWords();
-  if (active_force_words_ == 0u || force_mask_.empty()) {
+  if (!IsSignalForcedFast(id)) {
     for (uint32_t i = 0; i < lay.word_count; ++i) {
       const size_t idx = static_cast<size_t>(lay.word_offset) + i;
       if (val_words_[idx] != new_v[i] || xz_words_[idx] != new_x[i]) {
@@ -380,7 +438,7 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
   }
   const auto new_v = src->ValWords();
   const auto new_x = src->XzWords();
-  const bool has_forces = (active_force_words_ != 0u && !force_mask_.empty());
+  const bool has_forces = IsSignalForcedFast(id);
   if (lay.word_count == 1u) {
     const size_t idx = lay.word_offset;
     const uint32_t prev_v = val_words_[idx];
@@ -472,7 +530,7 @@ Result<bool> StateBuffer::Force(SignalId id, const Logic4& value) {
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
-  EnsureForcePlanesAllocated();
+  EnsureForcePlanesAndBitmapAllocated();
   Logic4 sized = value.Resize(lay.width, lay.is_signed);
   if (!lay.four_state) {
     sized = sized.ToTwoState();
@@ -500,6 +558,7 @@ Result<bool> StateBuffer::Force(SignalId id, const Logic4& value) {
       changed = true;
     }
   }
+  UpdateSignalForceBit(id, true);
   if (dirty_tracking_enabled_) {
     MarkSignalDirty(id);
   }
@@ -516,7 +575,7 @@ Result<bool> StateBuffer::ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
   if (width == 0u || lsb >= lay.width) {
     return false;
   }
-  EnsureForcePlanesAllocated();
+  EnsureForcePlanesAndBitmapAllocated();
   const uint32_t eff_w = std::min(width, lay.width - lsb);
   Logic4 sized = value.Resize(eff_w, false);
   if (!lay.four_state) {
@@ -557,6 +616,7 @@ Result<bool> StateBuffer::ForceSlice(SignalId id, uint32_t lsb, uint32_t width,
       changed = true;
     }
   }
+  UpdateSignalForceBit(id, true);
   if (dirty_tracking_enabled_) {
     MarkSignalDirty(id);
   }
@@ -568,8 +628,11 @@ Result<bool> StateBuffer::Release(SignalId id, bool hold_forced_value) {
     return std::unexpected(
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
-  if (active_force_words_ == 0u || force_mask_.empty()) {
+  if (!IsSignalForcedFast(id)) {
     return false;
+  }
+  if (!IsForceBitmapValid()) {
+    RebuildForceBitmapFromPlanes();
   }
   const SignalLayout& lay = signals_[id.Index()];
   bool changed = false;
@@ -595,6 +658,9 @@ Result<bool> StateBuffer::Release(SignalId id, bool hold_forced_value) {
       changed = true;
     }
   }
+  if (any_released) {
+    UpdateSignalForceBit(id, false);
+  }
   if (dirty_tracking_enabled_ && any_released) {
     MarkSignalDirty(id);
   }
@@ -608,8 +674,11 @@ Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
-  if (width == 0u || lsb >= lay.width || active_force_words_ == 0u || force_mask_.empty()) {
+  if (width == 0u || lsb >= lay.width || !IsSignalForcedFast(id)) {
     return false;
+  }
+  if (!IsForceBitmapValid()) {
+    RebuildForceBitmapFromPlanes();
   }
   const uint32_t eff_w = std::min(width, lay.width - lsb);
   bool changed = false;
@@ -640,6 +709,12 @@ Result<bool> StateBuffer::ReleaseSlice(SignalId id, uint32_t lsb, uint32_t width
     if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
       changed = true;
     }
+  }
+  if (any_released) {
+    bool still_forced = false;
+    for (uint32_t i = 0u; i < lay.word_count && !still_forced; ++i)
+      still_forced = (force_mask_[static_cast<size_t>(lay.word_offset) + i] != 0u);
+    UpdateSignalForceBit(id, still_forced);
   }
   if (dirty_tracking_enabled_ && any_released) {
     MarkSignalDirty(id);

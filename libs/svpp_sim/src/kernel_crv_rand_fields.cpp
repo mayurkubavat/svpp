@@ -632,4 +632,169 @@ ir::ConstraintBlockIR RewriteSparseAssocConstraintBlock(const ir::ConstraintBloc
   return out;
 }
 
+namespace {
+
+void RecordSubObjPathPrefixes(std::string_view owner_prefix, std::string_view raw_path,
+                              CrvSubObjRefSet& out, bool mark_leaf_wildcard = false) {
+  if (raw_path.empty()) return;
+  std::string full =
+      owner_prefix.empty() ? std::string(raw_path)
+                           : (std::string(owner_prefix) + "." + std::string(raw_path));
+  for (size_t pos = 0u; (pos = full.find('.', pos)) != std::string::npos; ++pos) {
+    out.prefixes.emplace(full.substr(0u, pos));
+  }
+  for (size_t pos = 0u; (pos = full.find("__elem_", pos)) != std::string::npos; pos += 7u) {
+    out.prefixes.emplace(full.substr(0u, pos));
+  }
+  if (mark_leaf_wildcard) {
+    out.prefixes.emplace(full);
+    out.wildcard_arrays.emplace(std::move(full));
+  }
+}
+
+void CollectSubObjRefsFromExpr(const ir::ConstraintExprPtr& ep, std::string_view owner_prefix,
+                               CrvSubObjRefSet& out) {
+  if (ep == nullptr) return;
+  std::visit(
+      [&](const auto& nd) {
+        using T = std::decay_t<decltype(nd)>;
+        if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
+          RecordSubObjPathPrefixes(owner_prefix, nd.name, out);
+        } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
+          RecordSubObjPathPrefixes(owner_prefix, nd.array_name, out, !nd.field_suffix.empty());
+          CollectSubObjRefsFromExpr(nd.index, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
+          RecordSubObjPathPrefixes(owner_prefix, nd.array_name, out);
+        } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
+          RecordSubObjPathPrefixes(owner_prefix, nd.array_name, out, nd.is_obj_array);
+          CollectSubObjRefsFromExpr(nd.with_expr, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> || std::is_same_v<T, ir::CCastExpr>) {
+          CollectSubObjRefsFromExpr(nd.operand, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
+          CollectSubObjRefsFromExpr(nd.lhs, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.rhs, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
+          CollectSubObjRefsFromExpr(nd.cond, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.then_expr, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.else_expr, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
+          CollectSubObjRefsFromExpr(nd.base, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
+          CollectSubObjRefsFromExpr(nd.arg, owner_prefix, out);
+        } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
+          CollectSubObjRefsFromExpr(nd.value, owner_prefix, out);
+          for (const ir::CInsideRange& r : nd.ranges) {
+            CollectSubObjRefsFromExpr(r.low, owner_prefix, out);
+            CollectSubObjRefsFromExpr(r.high, owner_prefix, out);
+          }
+        } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
+          CollectSubObjRefsFromExpr(nd.init_expr, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.limit_expr, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.step_expr, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.init_acc, owner_prefix, out);
+          CollectSubObjRefsFromExpr(nd.body_expr, owner_prefix, out);
+        }
+      },
+      ep->node);
+}
+
+void CollectSubObjRefsFromItems(const std::vector<ir::ConstraintItem>& items,
+                                std::string_view owner_prefix, CrvSubObjRefSet& out) {
+  for (const ir::ConstraintItem& item : items) {
+    std::visit(
+        [&](const auto& nd) {
+          using T = std::decay_t<decltype(nd)>;
+          if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
+            CollectSubObjRefsFromExpr(nd.expr, owner_prefix, out);
+          } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
+            CollectSubObjRefsFromExpr(nd.target, owner_prefix, out);
+            for (const ir::DistItemIR& di : nd.items) {
+              CollectSubObjRefsFromExpr(di.low, owner_prefix, out);
+              CollectSubObjRefsFromExpr(di.high, owner_prefix, out);
+              CollectSubObjRefsFromExpr(di.weight, owner_prefix, out);
+            }
+          } else if constexpr (std::is_same_v<T, ir::SolveOrderItem>) {
+            for (const std::string& b : nd.before) RecordSubObjPathPrefixes(owner_prefix, b, out);
+            for (const std::string& a : nd.after) RecordSubObjPathPrefixes(owner_prefix, a, out);
+            for (const auto& e : nd.before_exprs) CollectSubObjRefsFromExpr(e, owner_prefix, out);
+            for (const auto& e : nd.after_exprs) CollectSubObjRefsFromExpr(e, owner_prefix, out);
+          } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+            CollectSubObjRefsFromExpr(nd.cond, owner_prefix, out);
+            CollectSubObjRefsFromItems(nd.body, owner_prefix, out);
+          } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+            CollectSubObjRefsFromExpr(nd.cond, owner_prefix, out);
+            CollectSubObjRefsFromItems(nd.then_body, owner_prefix, out);
+            CollectSubObjRefsFromItems(nd.else_body, owner_prefix, out);
+          } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
+            for (const auto& t : nd.targets) CollectSubObjRefsFromExpr(t, owner_prefix, out);
+          } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
+            RecordSubObjPathPrefixes(owner_prefix, nd.array_name, out, true);
+            CollectSubObjRefsFromItems(nd.body, owner_prefix, out);
+          }
+        },
+        item.node);
+  }
+}
+
+}  // namespace
+
+bool CrvSubObjRefSet::IsReferenced(std::string_view pfx) const {
+  if (pfx.empty()) return true;
+  if (prefixes.contains(std::string(pfx))) return true;
+  if (!wildcard_arrays.empty()) {
+    for (size_t pos = 0u; (pos = pfx.find("__elem_", pos)) != std::string_view::npos; pos += 7u) {
+      if (wildcard_arrays.contains(std::string(pfx.substr(0u, pos)))) return true;
+    }
+  }
+  return false;
+}
+
+void CollectCrvConstraintSubObjRefs(const ir::ConstraintBlockIR& blk, std::string_view owner_prefix,
+                                    CrvSubObjRefSet& out) {
+  CollectSubObjRefsFromItems(blk.items, owner_prefix, out);
+}
+
+void CollectClassEnabledConstraintSubObjRefs(const ir::SimDesign& design, ClassId cid,
+                                             const ClassObjectSlot& obj,
+                                             std::string_view owner_prefix, CrvSubObjRefSet& out) {
+  for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+    if (cc.class_id != cid) continue;
+    for (const ir::ConstraintBlockIR& blk : cc.constraints) {
+      bool enabled = blk.enabled_by_default;
+      if (const auto mit = obj.constraint_mode.find(blk.name); mit != obj.constraint_mode.end()) {
+        enabled = mit->second;
+      }
+      if (enabled) CollectCrvConstraintSubObjRefs(blk, owner_prefix, out);
+    }
+    break;
+  }
+}
+
+bool ClassHasActiveRandOrConstraint(const ir::SimDesign& design, const ClassObjectSlot& obj,
+                                    ClassId cid) noexcept {
+  if (!cid.IsValid() || cid.Index() >= design.classes.size()) return false;
+  const ir::SimClassDef& cdef = design.classes[cid.Index()];
+  for (size_t i = 0u; i < cdef.fields.size(); ++i) {
+    const ir::ClassFieldMeta& fm = cdef.fields[i];
+    if (IsCrvShadowedField(cdef, fm, i) || fm.class_id.IsValid() ||
+        fm.rand_qual == ir::RandQualifier::kNone) {
+      continue;
+    }
+    const auto mit = obj.field_rand_mode.find(fm.name);
+    if (mit == obj.field_rand_mode.end() || mit->second) return true;
+  }
+  for (const ir::ConstraintClassIR& cc : design.constraint_classes) {
+    if (cc.class_id != cid) continue;
+    for (const ir::ConstraintBlockIR& blk : cc.constraints) {
+      bool enabled = blk.enabled_by_default;
+      if (const auto mit = obj.constraint_mode.find(blk.name); mit != obj.constraint_mode.end()) {
+        enabled = mit->second;
+      }
+      if (enabled && !blk.items.empty()) return true;
+    }
+    break;
+  }
+  return false;
+}
+
 }  // namespace svpp::sim::detail

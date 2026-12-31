@@ -775,21 +775,12 @@ HvlGcStats Kernel::Impl::CollectGarbageNow() {
   if (reclaimed_strs > 0u)
     hvl_heap.RecordReclaimedStrings(reclaimed_strs);
   const HvlGcStats stats = hvl_heap.GcStats();
-  const RunOptions& opts = owner_kernel_->options_;
-  if (opts.hvl_gc_threshold == kDefaultHvlGcThreshold) {
-    const uint64_t live_slots = stats.live_objects + stats.live_containers;
-    const uint64_t cap = hvl_heap.MemoryCapBytes();
-    const bool near_cap = (cap > 0u && hvl_heap.EstimatedBytes() * 2u >= cap);
-    gc_next_threshold_ = near_cap ? static_cast<uint64_t>(opts.hvl_gc_threshold)
-                                  : std::max<uint64_t>(opts.hvl_gc_threshold, live_slots * 2u);
-  } else {
-    gc_next_threshold_ = opts.hvl_gc_threshold;
-  }
+  UpdateGcThresholdsAfterCollect(stats);
   if (phase_profile_enabled_) [[unlikely]] {
-    const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                              std::chrono::steady_clock::now() - gc_t0)
-                                              .count());
-    phase_stats_.hvl_gc_ns += dt;
+    phase_stats_.hvl_gc_ns += static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(
+            std::chrono::steady_clock::now() - gc_t0)
+            .count());
     ++phase_stats_.hvl_gc_calls;
     ++phase_stats_.total_gc_runs;
   }

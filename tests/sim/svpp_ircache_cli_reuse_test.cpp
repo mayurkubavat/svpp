@@ -483,8 +483,8 @@ endmodule
   (void)std::filesystem::remove_all(dir, ec);
 }
 
-TEST(SvppIrCacheCliReuseTest, DirectCliReportsIneligibilityWhenGateSwitchPresent) {
-  const auto dir = MakeTempDir("ineligible");
+TEST(SvppIrCacheCliReuseTest, DirectCliCachesGateSwitchAndReportsSaveFailureAndLibmapInelig) {
+  const auto dir = MakeTempDir("gs_and_save_err");
   const auto sv = dir / "pull_top.sv";
   const auto cache = dir / "pull_top.ircache";
   WriteTextFile(sv, R"(
@@ -498,24 +498,58 @@ module pull_top;
 endmodule
 )");
 
-  const auto r_json = RunSvpp({"--ir-cache", cache.string(), "--json", sv.string()});
-  ASSERT_EQ(r_json.exit_code, 0) << r_json.Combined();
-  EXPECT_EQ(ExtractJsonBoolField(r_json.stdout_text, "used_binary_cache"),
-            std::optional<bool>(false))
-      << r_json.stdout_text;
-  EXPECT_EQ(ExtractJsonStringField(r_json.stdout_text, "ir_cache_status"),
-            std::optional<std::string>("miss_ineligible"))
-      << r_json.stdout_text;
-  const auto reason = ExtractJsonStringField(r_json.stdout_text, "ir_cache_reason");
-  ASSERT_TRUE(reason.has_value());
-  EXPECT_NE(reason->find("gate/switch"), std::string::npos) << *reason;
+  // 1. Gate/switch designs are eligible in `.ircache` v17: miss_saved then hit.
+  const auto r1 = RunSvpp({"--ir-cache", cache.string(), "--json", sv.string()});
+  ASSERT_EQ(r1.exit_code, 0) << r1.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r1.stdout_text, "used_binary_cache"), std::optional<bool>(false))
+      << r1.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r1.stdout_text;
+  EXPECT_NE(ExtractJsonStringField(r1.stdout_text, "stdout").value_or("").find("PULL_W=1"),
+            std::string::npos);
   std::error_code ec;
-  EXPECT_FALSE(std::filesystem::exists(cache, ec));
+  EXPECT_TRUE(std::filesystem::is_regular_file(cache, ec));
 
-  // Human mode logs ineligibility reason to stderr.
-  const auto r_human = RunSvpp({"--ir-cache", cache.string(), sv.string()});
-  ASSERT_EQ(r_human.exit_code, 0) << r_human.Combined();
-  EXPECT_NE(r_human.stderr_text.find("ineligible"), std::string::npos) << r_human.stderr_text;
+  const auto r2 =
+      RunSvpp({"--ir-cache", cache.string(), "--require-ir-cache", "--json", sv.string()});
+  ASSERT_EQ(r2.exit_code, 0) << r2.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2.stdout_text, "used_binary_cache"), std::optional<bool>(true))
+      << r2.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("hit"))
+      << r2.stdout_text;
+  EXPECT_NE(ExtractJsonStringField(r2.stdout_text, "stdout").value_or("").find("PULL_W=1"),
+            std::string::npos);
+
+  // 2. Save error surfaces clearly in both human stderr and JSON telemetry.
+  const auto blocker = dir / "not_a_dir";
+  WriteTextFile(blocker, "blocker");
+  const auto bad_cache = blocker / "child.ircache";
+  const auto r_save_err_human = RunSvpp({"--ir-cache", bad_cache.string(), sv.string()});
+  ASSERT_EQ(r_save_err_human.exit_code, 0) << r_save_err_human.Combined();
+  EXPECT_NE(r_save_err_human.stderr_text.find("failed to save"), std::string::npos)
+      << r_save_err_human.stderr_text;
+
+  const auto r_save_err_json = RunSvpp({"--ir-cache", bad_cache.string(), "--json", sv.string()});
+  ASSERT_EQ(r_save_err_json.exit_code, 0) << r_save_err_json.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r_save_err_json.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_save_failed"))
+      << r_save_err_json.stdout_text;
+  const auto err_reason = ExtractJsonStringField(r_save_err_json.stdout_text, "ir_cache_reason");
+  ASSERT_TRUE(err_reason.has_value());
+  EXPECT_FALSE(err_reason->empty());
+
+  // 3. `-libmap` remains ineligible and logs ineligibility reason.
+  const auto libmap = dir / "lib.map";
+  WriteTextFile(libmap, "library work *.sv;\n");
+  const auto lib_cache = dir / "libmap.ircache";
+  const auto r_libmap =
+      RunSvpp({"--ir-cache", lib_cache.string(), "-libmap", libmap.string(), "--json", sv.string()});
+  ASSERT_EQ(r_libmap.exit_code, 0) << r_libmap.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r_libmap.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_ineligible"))
+      << r_libmap.stdout_text;
 
   (void)std::filesystem::remove_all(dir, ec);
 }

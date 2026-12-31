@@ -248,7 +248,7 @@ SvaPropEvalStatus Kernel::Impl::McEvalCtx::StepProp(McPropState& p) const {
     }
     case ir::SvaPropNode::Kind::kIfElse: {
       if (!p.initialized_ifelse) {
-        if (!SvaClockFired(ctx.fired, p.clk)) {
+        if (!ctx.impl.HasFiredSvaClock(p.clk)) {
           return SvaPropEvalStatus::kPending;
         }
         p.initialized_ifelse = true;
@@ -271,7 +271,7 @@ SvaPropEvalStatus Kernel::Impl::McEvalCtx::StepProp(McPropState& p) const {
                               n->kind == ir::SvaPropNode::Kind::kSyncAcceptOn);
       const bool is_async = (n->kind == ir::SvaPropNode::Kind::kAcceptOn ||
                              n->kind == ir::SvaPropNode::Kind::kRejectOn);
-      if (n->cond != nullptr && (is_async || SvaClockFired(ctx.fired, p.clk)) &&
+      if (n->cond != nullptr && (is_async || ctx.impl.HasFiredSvaClock(p.clk)) &&
           ctx.EvalBool(*n->cond, p.locals, is_async)) {
         return is_accept ? SvaPropEvalStatus::kPass : SvaPropEvalStatus::kFail;
       }
@@ -574,7 +574,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
   const ir::SimConcurrentAssert& a = design.assertions[aid];
   SvaMonitorState& mon = sva_monitors[aid];
   const ir::SvaClockEvent lead_clk{.sig = a.clock_sig, .edge = a.clock_edge};
-  const bool lead_fired = SvaClockFired(fired_sva_clocks, lead_clk);
+  const bool lead_fired = HasFiredSvaClock(lead_clk);
   if (lead_fired) {
     ++mon.cycle;
   }

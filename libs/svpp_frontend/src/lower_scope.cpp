@@ -161,6 +161,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
     }
     RecordLowerError(st.error());
   }
+  ClearHierResolutionCaches();
 
   // Pass 2: Pre-register all package, class & instance subprogram signatures so
   // mutually recursive, cross-instance, constraint, and coverpoint calls resolve cleanly.

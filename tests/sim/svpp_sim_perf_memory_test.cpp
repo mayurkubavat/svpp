@@ -1,0 +1,1189 @@
+// =============================================================================
+// tests/sim/svpp_sim_perf_memory_test.cpp — Sim Performance & Memory Suite
+// =============================================================================
+
+/// @file svpp_sim_perf_memory_test.cpp
+/// @brief Unit and end-to-end verification of simulation performance and memory
+///        optimizations:
+///        1. O(1) dedup tables (`fired_sva_clocks`, `pending_cov_samples`,
+///           `pending_ff_batches_`, init-time `static_fanout`).
+///        2. Mixed GLS/RTL batched FF wakeup (unannotated RTL FFs batched,
+///           timing-annotated GLS FFs kept on exact GLS path, dynamic SDF demotion).
+///        3. Per-net `GateSwitch` active-feature bypass equivalence & strength queries.
+///        4. O(1) named-block disable and O(k) per-waiter IPC cancellation.
+///        5. `StateBuffer` per-signal force bitmap & bounded non-fail SVA event retention.
+///        6. Fresh temporary dynarray move (`elem_four_state` aware), CRV sub-object
+///           graph pruning with `pre_randomize`/`post_randomize`, active-phase
+///           sub-bucket telemetry, byte-pressure GC trigger, and memoized XMR/interface
+///           resolution during lowering.
+
+#include <fmt/format.h>
+#include <gtest/gtest.h>
+#include <yyjson.h>
+
+#include <algorithm>
+#include <cstdint>
+#include <memory>
+#include <string>
+#include <string_view>
+#include <unordered_set>
+#include <vector>
+
+#include "svpp/base/logic4.hpp"
+#include "svpp/base/state_buffer.hpp"
+#include "svpp/frontend/lower.hpp"
+#include "svpp/sim/crv_port.hpp"
+#include "svpp/sim/hvl_heap.hpp"
+#include "svpp/sim/kernel.hpp"
+#include "svpp/sim/profiler_debug.hpp"
+
+namespace {
+
+using svpp::Bit4;
+using svpp::Error;
+using svpp::Logic4;
+using svpp::ObjectId;
+using svpp::OkStatus;
+using svpp::ProcessId;
+using svpp::Result;
+using svpp::SignalId;
+using svpp::StateBuffer;
+using svpp::Status;
+using svpp::frontend::CompileString;
+using svpp::sim::AssertionEvent;
+using svpp::sim::AssertionOutcome;
+using svpp::sim::BackendKind;
+using svpp::sim::ConstraintSolver;
+using svpp::sim::HvlHeap;
+using svpp::sim::Kernel;
+using svpp::sim::PhaseHook;
+using svpp::sim::ProfileReport;
+using svpp::sim::RunOptions;
+using svpp::sim::SolveOutcome;
+using svpp::sim::SolveRequest;
+using svpp::sim::SolverSnapshotData;
+
+struct AssertionHookCounter final : PhaseHook {
+  uint64_t total_events = 0;
+  uint64_t pass_events = 0;
+  uint64_t fail_events = 0;
+
+  void OnAssertionEvent(const AssertionEvent& ev) override {
+    ++total_events;
+    if (ev.outcome == AssertionOutcome::kFail) {
+      ++fail_events;
+    } else if (ev.outcome == AssertionOutcome::kPass) {
+      ++pass_events;
+    }
+  }
+};
+
+class RecordingConstraintSolver final : public ConstraintSolver {
+ public:
+  std::vector<SolveRequest> requests;
+
+  [[nodiscard]] std::string_view BackendName() const noexcept override { return "mock:recording"; }
+
+  [[nodiscard]] Status RegisterClass(const svpp::ir::ConstraintClassIR& cls) noexcept override {
+    registered_.push_back(cls);
+    return OkStatus();
+  }
+
+  [[nodiscard]] Result<SolveOutcome> Solve(const SolveRequest& req) noexcept override {
+    requests.push_back(req);
+    SolveOutcome out;
+    out.sat = true;
+    for (const auto& cc : registered_) {
+      if (cc.class_id == req.class_id) {
+        for (const auto& f : cc.fields) {
+          if (f.qual != svpp::ir::RandQualifier::kNone && !f.is_array) {
+            out.assignments.emplace(f.name, Logic4::FromU64(f.width, 7u, f.is_signed));
+          }
+        }
+      }
+    }
+    for (const auto& f : req.adhoc_fields) {
+      if (f.qual != svpp::ir::RandQualifier::kNone && !f.is_array) {
+        out.assignments.emplace(f.name, Logic4::FromU64(f.width, 5u, f.is_signed));
+      }
+    }
+    return out;
+  }
+
+  void SetSeed(uint32_t seed) noexcept override { seed_ = seed; }
+  [[nodiscard]] uint32_t Seed() const noexcept override { return seed_; }
+  void ResetObjectState(ObjectId) noexcept override {}
+  [[nodiscard]] std::shared_ptr<const SolverSnapshotData> CaptureSnapshot() const noexcept override {
+    return nullptr;
+  }
+  void RestoreSnapshot(const std::shared_ptr<const SolverSnapshotData>&) noexcept override {}
+  [[nodiscard]] const std::vector<SolveOutcome>& RecentUnsatDiagnostics() const noexcept override {
+    return empty_unsat_;
+  }
+
+ private:
+  uint32_t seed_ = 1u;
+  std::vector<svpp::ir::ConstraintClassIR> registered_;
+  std::vector<SolveOutcome> empty_unsat_;
+};
+
+// =============================================================================
+// 1. StateBuffer Per-Signal Force Bitmap
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, StateBufferForceBitmapAndFastDeposit) {
+  StateBuffer buf;
+  constexpr uint32_t kNumSigs = 512u;
+  std::vector<SignalId> sigs;
+  sigs.reserve(kNumSigs);
+  for (uint32_t i = 0u; i < kNumSigs; ++i) {
+    const uint32_t w = (i % 5u == 0u) ? 96u : ((i % 2u == 0u) ? 32u : 8u);
+    const bool four_state = (i % 3u != 0u);
+    const SignalId sid = buf.AddSignal(w, false, four_state, Logic4::Zero(w, false));
+    ASSERT_TRUE(sid.IsValid());
+    sigs.push_back(sid);
+  }
+
+  EXPECT_FALSE(buf.HasAnyActiveForce());
+  EXPECT_EQ(buf.ForcedSignalCount(), 0u);
+
+  // Force one narrow signal and one wide multi-word signal slice.
+  ASSERT_TRUE(buf.Force(sigs[10], Logic4::FromU64(96u, 0xCAFEu, false)).value());
+  ASSERT_TRUE(buf.ForceSlice(sigs[77], 2u, 4u, Logic4::FromU64(4u, 0xAu, false)).value());
+  EXPECT_TRUE(buf.HasAnyActiveForce());
+  EXPECT_EQ(buf.ForcedSignalCount(), 2u);
+  EXPECT_TRUE(buf.IsForced(sigs[10]));
+  EXPECT_TRUE(buf.IsForced(sigs[77]));
+  EXPECT_FALSE(buf.IsForced(sigs[0]));
+  EXPECT_FALSE(buf.IsForced(sigs[511]));
+
+  // DepositWithChange on an unforced signal takes the fast unforced path and returns exact change.
+  Logic4 prev_eff;
+  Logic4 cur_eff;
+  const auto ch_unforced =
+      buf.DepositWithChange(sigs[12], Logic4::FromU64(32u, 0x12345678u, false), prev_eff, cur_eff);
+  ASSERT_TRUE(ch_unforced.has_value());
+  EXPECT_TRUE(*ch_unforced);
+  EXPECT_EQ(prev_eff.ToU64().value_or(1u), 0u);
+  EXPECT_EQ(cur_eff.ToU64().value_or(0u), 0x12345678u);
+
+  // DepositWithChange on fully forced signal does not change effective value.
+  const auto ch_forced =
+      buf.DepositWithChange(sigs[10], Logic4::FromU64(96u, 0x9999u, false), prev_eff, cur_eff);
+  ASSERT_TRUE(ch_forced.has_value());
+  EXPECT_FALSE(*ch_forced);
+  EXPECT_EQ(buf.ReadEffective(sigs[10])->ToU64().value_or(0u), 0xCAFEu);
+  EXPECT_EQ(buf.ReadDriven(sigs[10])->ToU64().value_or(0u), 0x9999u);
+
+  // Sync into a secondary buffer (via state_buffer_dirty.cpp) preserves exact force visibility.
+  StateBuffer shadow;
+  shadow.CopySignalPlanesFrom(buf);
+  EXPECT_TRUE(shadow.IsForced(sigs[10]));
+  EXPECT_TRUE(shadow.IsForced(sigs[77]));
+  EXPECT_FALSE(shadow.IsForced(sigs[12]));
+  EXPECT_EQ(shadow.ForcedSignalCount(), 2u);
+  EXPECT_EQ(shadow.ReadEffective(sigs[10])->ToU64().value_or(0u), 0xCAFEu);
+
+  // Release slice partially, then fully, verifying bitmap updates accurately.
+  ASSERT_TRUE(buf.ReleaseSlice(sigs[77], 2u, 2u).has_value());
+  EXPECT_TRUE(buf.IsForced(sigs[77]));
+  EXPECT_EQ(buf.ForcedSignalCount(), 2u);
+  ASSERT_TRUE(buf.ReleaseSlice(sigs[77], 4u, 2u).has_value());
+  EXPECT_FALSE(buf.IsForced(sigs[77]));
+  EXPECT_EQ(buf.ForcedSignalCount(), 1u);
+
+  // Release remaining forced signal and verify underlying driven value surfaces.
+  ASSERT_TRUE(buf.Release(sigs[10]).value());
+  EXPECT_FALSE(buf.IsForced(sigs[10]));
+  EXPECT_EQ(buf.ForcedSignalCount(), 0u);
+  EXPECT_FALSE(buf.HasAnyActiveForce());
+  EXPECT_EQ(buf.ReadEffective(sigs[10])->ToU64().value_or(0u), 0x9999u);
+}
+
+// =============================================================================
+// 2. Bounded Non-Fail SVA Event Retention (Exact Counters, All Fails, All Hooks)
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, BoundedNonFailSvaEventRetentionAndExactCounters) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk = 0;
+  logic en = 1;
+  logic ok = 1;
+  int cyc = 0;
+
+  always #5 clk = ~clk;
+
+  always @(posedge clk) begin
+    cyc <= cyc + 1;
+    ok <= !((cyc == 100) || (cyc == 1500) || (cyc == 3000) || (cyc == 4500) || (cyc == 4900));
+    if (cyc >= 5000) $finish;
+  end
+
+  p_ok: assert property (@(posedge clk) en |-> ok);
+endmodule
+)sv";
+
+  auto design = CompileString("sva_bounded.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  auto run_mode = [&](BackendKind backend) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = (backend == BackendKind::kCpuParallel) ? 2u : 1u;
+    Kernel k(*design, opts);
+    AssertionHookCounter hook;
+    k.SetPhaseHook(&hook);
+    auto res = k.Run();
+    return std::make_pair(std::move(res), hook);
+  };
+
+  auto [scalar_res, scalar_hook] = run_mode(BackendKind::kCpuScalar);
+  auto [par_res, par_hook] = run_mode(BackendKind::kCpuParallel);
+  ASSERT_TRUE(scalar_res.has_value()) << scalar_res.error().message;
+  ASSERT_TRUE(par_res.has_value()) << par_res.error().message;
+
+  EXPECT_GE(scalar_res->assertions_passed, 4990u);
+  EXPECT_EQ(scalar_res->assertions_failed, 5u);
+  EXPECT_EQ(scalar_res->assertions_passed, par_res->assertions_passed);
+  EXPECT_EQ(scalar_res->assertions_failed, par_res->assertions_failed);
+
+  // Hook must see every single pass and fail event.
+  EXPECT_EQ(scalar_hook.pass_events, scalar_res->assertions_passed);
+  EXPECT_EQ(scalar_hook.fail_events, 5u);
+  EXPECT_EQ(par_hook.pass_events, par_res->assertions_passed);
+  EXPECT_EQ(par_hook.fail_events, 5u);
+
+  // Retained non-fail events are bounded (<= 4096), while ALL failures are retained.
+  size_t retained_nonfail = 0u;
+  size_t retained_fail = 0u;
+  for (const AssertionEvent& ev : scalar_res->assertion_events) {
+    if (ev.outcome == AssertionOutcome::kFail) {
+      ++retained_fail;
+    } else {
+      ++retained_nonfail;
+    }
+  }
+  EXPECT_EQ(retained_nonfail, 4096u);
+  EXPECT_EQ(retained_fail, 5u);
+  EXPECT_EQ(scalar_res->assertion_events.size(), par_res->assertion_events.size());
+}
+
+// =============================================================================
+// 3. Mixed GLS/RTL Batched FF Wakeup (Specify + Timing Check + Unannotated FFs)
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, GlsBatchedFfWakeupMixedAnnotatedAndUnannotated) {
+  std::string sv = R"sv(
+`timescale 1ns/1ps
+module dff_gls (input logic clk, input logic d, output logic q);
+  reg q_int = 1'b0;
+  assign q = q_int;
+  always @(posedge clk) q_int <= d;
+  specify
+    (posedge clk => (q : d)) = (2, 2);
+    $setup(d, posedge clk, 3);
+  endspecify
+endmodule
+
+module rtl_bank #(parameter int N = 32) (
+  input logic clk,
+  input logic rst_n,
+  output logic [31:0] sum
+);
+  logic [7:0] reg_q [0:N-1];
+  genvar gi;
+  generate
+    for (gi = 0; gi < N; gi = gi + 1) begin : g_ff
+      always_ff @(posedge clk or negedge rst_n) begin
+        if (!rst_n) reg_q[gi] <= gi[7:0];
+        else        reg_q[gi] <= reg_q[gi] + 8'd1;
+      end
+    end
+  endgenerate
+  integer k;
+  always_comb begin
+    sum = 32'd0;
+    for (k = 0; k < N; k = k + 1) sum = sum + {24'd0, reg_q[k]};
+  end
+endmodule
+
+module top;
+  logic rtl_clk = 0;
+  logic gls_clk = 0;
+  logic rst_n = 0;
+  logic gls_d = 0;
+  wire gls_q;
+  logic [31:0] rtl_sum;
+  logic gls_q_before_delay = 0;
+  logic gls_q_after_delay = 0;
+
+  dff_gls u_gls (.clk(gls_clk), .d(gls_d), .q(gls_q));
+  rtl_bank #(32) u_rtl (.clk(rtl_clk), .rst_n(rst_n), .sum(rtl_sum));
+
+  always #5 rtl_clk = ~rtl_clk;
+
+  initial begin
+    #12 rst_n = 1;
+    // Clean setup: d changes 5ns before posedge gls_clk (limit is 3ns).
+    #10 gls_d = 1;
+    #5  gls_clk = 1;
+    #1  gls_q_before_delay = gls_q;  // Still 0 before 2ns specify delay.
+    #3  gls_q_after_delay = gls_q;   // Now 1 after 2ns specify delay.
+    #5  gls_clk = 0;
+    // Setup violation: d changes 1ns before posedge gls_clk (< 3ns).
+    #4  gls_d = 0;
+    #1  gls_clk = 1;
+    #20 $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("gls_mixed_batch_ff.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  auto run_mode = [&](BackendKind backend) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = (backend == BackendKind::kCpuParallel) ? 2u : 1u;
+    Kernel k(*design, opts);
+    auto res = k.Run();
+    const auto sum_sid = design->FindSignal("top.rtl_sum");
+    const auto before_sid = design->FindSignal("top.gls_q_before_delay");
+    const auto after_sid = design->FindSignal("top.gls_q_after_delay");
+    uint64_t sum_v = sum_sid ? k.State().ReadEffective(*sum_sid)->ToU64().value_or(0u) : 0u;
+    uint64_t bef_v = before_sid ? k.State().ReadEffective(*before_sid)->ToU64().value_or(2u) : 2u;
+    uint64_t aft_v = after_sid ? k.State().ReadEffective(*after_sid)->ToU64().value_or(2u) : 2u;
+    const auto gls_stats = k.GlsStats();
+    return std::tuple{std::move(res), sum_v, bef_v, aft_v, gls_stats};
+  };
+
+  auto [s_res, s_sum, s_bef, s_aft, s_gls] = run_mode(BackendKind::kCpuScalar);
+  auto [p_res, p_sum, p_bef, p_aft, p_gls] = run_mode(BackendKind::kCpuParallel);
+  ASSERT_TRUE(s_res.has_value()) << s_res.error().message;
+  ASSERT_TRUE(p_res.has_value()) << p_res.error().message;
+
+  EXPECT_EQ(s_bef, 0u);
+  EXPECT_EQ(s_aft, 1u);
+  EXPECT_GT(s_sum, 0u);
+  EXPECT_EQ(s_gls.timing_violations, 1u);
+  EXPECT_EQ(s_sum, p_sum);
+  EXPECT_EQ(s_bef, p_bef);
+  EXPECT_EQ(s_aft, p_aft);
+  EXPECT_EQ(s_gls.timing_violations, p_gls.timing_violations);
+  EXPECT_EQ(s_gls.path_delays_scheduled, p_gls.path_delays_scheduled);
+}
+
+// =============================================================================
+// 4. Per-Net GateSwitch Bypass Equivalence & Strength Reflection
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, GateSwitchPerNetBypassEquivalenceAndStrength) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  // Active gate/switch features (instantiates GateSwitchEngine).
+  wire pull_net;
+  pullup (weak1) u_pu(pull_net);
+
+  wire a_bus, b_bus;
+  alias a_bus = b_bus;
+  logic drv_a = 1'b1;
+  assign a_bus = drv_a;
+
+  // Ordinary single- and multi-driver wires that should bypass GateSwitchEngine cleanly.
+  logic [7:0] src0 = 8'h3C;
+  logic [7:0] src1 = 8'hA5;
+  wire [7:0] plain_w0 = src0;
+  wire [7:0] plain_w1;
+  assign plain_w1 = src1;
+
+  wand [7:0] wired_and;
+  assign wired_and = 8'hF0;
+  assign wired_and = 8'h3C;
+
+  wor [7:0] wired_or;
+  assign wired_or = 8'h0F;
+  assign wired_or = 8'h30;
+
+  logic [7:0] obs_w0, obs_w1, obs_and, obs_or;
+  logic obs_pull, obs_alias;
+
+  initial begin
+    #5;
+    obs_w0 = plain_w0;
+    obs_w1 = plain_w1;
+    obs_and = wired_and;
+    obs_or = wired_or;
+    obs_pull = pull_net;
+    obs_alias = b_bus;
+    #5;
+    src0 = 8'h55;
+    drv_a = 1'b0;
+    #5;
+    obs_w0 = plain_w0;
+    obs_alias = b_bus;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("gateswitch_bypass.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  auto read_u64 = [&](std::string_view name) -> uint64_t {
+    const auto sid = design->FindSignal(name);
+    EXPECT_TRUE(sid.has_value()) << name;
+    return sid ? k.State().ReadEffective(*sid)->ToU64().value_or(UINT64_MAX) : UINT64_MAX;
+  };
+  EXPECT_EQ(read_u64("top.obs_w0"), 0x55u);
+  EXPECT_EQ(read_u64("top.obs_w1"), 0xA5u);
+  EXPECT_EQ(read_u64("top.obs_and"), 0x30u);
+  EXPECT_EQ(read_u64("top.obs_or"), 0x3Fu);
+  EXPECT_EQ(read_u64("top.obs_pull"), 1u);
+  EXPECT_EQ(read_u64("top.obs_alias"), 0u);
+
+  // VPI strength reflection must work on BOTH active pullup nets AND bypassed plain wires.
+  const auto pull_sid = design->FindSignal("top.pull_net");
+  const auto plain_sid = design->FindSignal("top.plain_w0");
+  ASSERT_TRUE(pull_sid.has_value());
+  ASSERT_TRUE(plain_sid.has_value());
+  const auto pull_str = k.GetSignalBitStrength(*pull_sid, 0u);
+  const auto plain_str = k.GetSignalBitStrength(*plain_sid, 0u);
+  ASSERT_TRUE(pull_str.has_value());
+  ASSERT_TRUE(plain_str.has_value());
+  EXPECT_EQ(pull_str->val, Bit4::kOne);
+  EXPECT_EQ(plain_str->val, Bit4::kOne);
+  EXPECT_EQ(plain_str->s1, 6u);  // Strong1 on ordinary driven wire bit 0 of 0x55.
+}
+
+// =============================================================================
+// 5. O(1) DisableNamedBlock & Per-Waiter IPC CancelWaiter
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, HvlHeapPerWaiterCancelAndRebuildConsistency) {
+  HvlHeap heap;
+  constexpr uint32_t kNumObjects = 256u;
+  std::vector<uint32_t> evs, sems, mbs;
+  for (uint32_t i = 0u; i < kNumObjects; ++i) {
+    evs.push_back(heap.AllocEvent());
+    sems.push_back(heap.AllocSemaphore(0));
+    mbs.push_back(heap.AllocMailbox(1));
+  }
+  const ProcessId p1(10u);
+  const ProcessId p2(20u);
+  heap.AddEventWaiter(evs[17], p1);
+  heap.AddSemaphoreWaiter(sems[42], p1, 1);
+  heap.AddSemaphoreWaiter(sems[42], p2, 1);
+  heap.AddMailboxGetWaiter(mbs[99], p1);
+  heap.AddMailboxPutWaiter(mbs[123], p1);
+
+  std::vector<uint32_t> affected_sems;
+  heap.CancelWaiterCollectingSemaphores(p1, &affected_sems);
+  EXPECT_TRUE(heap.GetEvent(evs[17])->waiters.empty());
+  ASSERT_EQ(heap.GetSemaphore(sems[42])->waiters.size(), 1u);
+  EXPECT_EQ(heap.GetSemaphore(sems[42])->waiters.front().proc, p2);
+  EXPECT_TRUE(heap.GetMailbox(mbs[99])->get_waiters.empty());
+  EXPECT_TRUE(heap.GetMailbox(mbs[123])->put_waiters.empty());
+  ASSERT_EQ(affected_sems.size(), 1u);
+  EXPECT_EQ(affected_sems[0], sems[42]);
+
+  // Simulate checkpoint restore rebuilding the reverse index and cancelling p2.
+  heap.RebuildFreeListsAndStats();
+  heap.CancelWaiter(p2);
+  EXPECT_TRUE(heap.GetSemaphore(sems[42])->waiters.empty());
+}
+
+TEST(SvppSimPerfMemoryTest, DisableNamedBlockAndForkIpcCancelEndToEnd) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  semaphore sem;
+  mailbox #(int) mb;
+  event ev;
+  int disabled_count = 0;
+  int second_waiter_acquired = 0;
+  int after_named_disable = 0;
+
+  initial begin
+    sem = new(1);
+    mb = new(1);
+
+    // Spawn a named block that blocks on an event, then disable it from another process.
+    fork
+      begin : worker_blk
+        @(ev);
+        disabled_count = 999;
+      end
+      begin
+        #5;
+        disable worker_blk;
+        #5;
+        -> ev;
+        #5;
+        after_named_disable = 1;
+      end
+    join
+
+    // Acquire the sole semaphore key; queue waiter A (2 keys) then waiter B (1 key).
+    // Killing waiter A via `disable fork` must cancel A and allow B to acquire once released!
+    sem.get(1);
+    fork
+      begin
+        fork
+          begin
+            sem.get(2);
+          end
+        join_none
+        #2;
+        disable fork;
+      end
+      begin
+        #4;
+        sem.get(1);
+        second_waiter_acquired = 1;
+      end
+      begin
+        #6;
+        sem.put(1);
+      end
+    join
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("disable_ipc_cancel.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.disabled_count"))->ToU64().value_or(1),
+            0u);
+  EXPECT_EQ(
+      k.State().ReadEffective(*design->FindSignal("top.after_named_disable"))->ToU64().value_or(0),
+      1u);
+  EXPECT_EQ(
+      k.State().ReadEffective(*design->FindSignal("top.second_waiter_acquired"))->ToU64().value_or(0),
+      1u);
+}
+
+// =============================================================================
+// 6. Fresh Temp DynArray Move (4-State Aware & Alias Safe)
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, FreshTempDynArrayMoveFourStateAwareAndAliasSafe) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  bit [31:0] a2[];
+  bit [31:0] b2[];
+  logic [31:0] a4[];
+  logic [31:0] b4[];
+  int ok_move_2s = 0;
+  int ok_move_4s_x = 0;
+  int ok_cross_2s_fold = 0;
+  int ok_alias_safe = 0;
+  int ok_func_ret = 0;
+
+  function automatic bit [31:0] make_seq(int n);
+    bit [31:0] tmp[];
+    tmp = new[n];
+    for (int i = 0; i < n; i++) tmp[i] = i * 3 + 1;
+    return tmp[n - 1];
+  endfunction
+
+  initial begin
+    // Fresh 2-state new[] and literal move.
+    a2 = new[16];
+    a2[0] = 32'd11;
+    a2[15] = 32'd99;
+    b2 = '{32'd10, 32'd20, 32'd30};
+    ok_move_2s = (a2.size() == 16 && a2[0] == 11 && a2[15] == 99 && b2.size() == 3 && b2[2] == 30);
+
+    // Fresh 4-state new[] must retain X elements!
+    a4 = new[8];
+    ok_move_4s_x = (a4.size() == 8 && (a4[0] === 32'hxxxx_xxxx));
+
+    // Assigning 4-state dynarray into 2-state dynarray must fold X -> 0 (not steal 4-state slot).
+    a4[1] = 32'h0000_005A;
+    b2 = a4;
+    ok_cross_2s_fold = (b2.size() == 8 && b2[0] === 32'd0 && b2[1] === 32'h5A);
+
+    // Value-semantic alias safety: mutating `b4` after `b4 = a4` must not mutate `a4`.
+    b4 = a4;
+    b4[1] = 32'hDEAD_BEEF;
+    ok_alias_safe = (a4[1] === 32'h5A && b4[1] === 32'hDEAD_BEEF);
+
+    ok_func_ret = (make_seq(10) == 28);
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("dynarray_fresh_move.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  auto check_ok = [&](std::string_view name) {
+    const auto sid = design->FindSignal(name);
+    ASSERT_TRUE(sid.has_value()) << name;
+    EXPECT_EQ(k.State().ReadEffective(*sid)->ToU64().value_or(0u), 1u) << name;
+  };
+  check_ok("top.ok_move_2s");
+  check_ok("top.ok_move_4s_x");
+  check_ok("top.ok_cross_2s_fold");
+  check_ok("top.ok_alias_safe");
+  check_ok("top.ok_func_ret");
+}
+
+// =============================================================================
+// 7. Randomize Sub-Object Graph Pruning & IEEE §18.6.1 Hook Preservation
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, RandomizeSubObjectPruningWithPrePostHooks) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  class UnusedLeaf;
+    int heavy_a = 11;
+    int heavy_b = 22;
+  endclass
+
+  class UnusedEnv;
+    UnusedLeaf leaf;
+    int env_id = 77;
+    function new();
+      leaf = new();
+    endfunction
+  endclass
+
+  class UsedCfg;
+    int max_addr = 32;
+  endclass
+
+  class HookChild;
+    int pre_cnt = 0;
+    int post_cnt = 0;
+    function void pre_randomize();
+      pre_cnt = pre_cnt + 1;
+    endfunction
+    function void post_randomize();
+      post_cnt = post_cnt + 1;
+    endfunction
+  endclass
+
+  class Packet;
+    rand bit [7:0] addr;
+    UsedCfg used_cfg;
+    UnusedEnv unused_env;
+    rand HookChild hook_child;
+
+    constraint c_limit { addr < used_cfg.max_addr; }
+
+    function new();
+      used_cfg = new();
+      unused_env = new();
+      hook_child = new();
+    endfunction
+  endclass
+
+  int rand_ok = 0;
+  int hook_pre = 0;
+  int hook_post = 0;
+
+  initial begin
+    automatic Packet p = new();
+    rand_ok = p.randomize();
+    hook_pre = p.hook_child.pre_cnt;
+    hook_post = p.hook_child.post_cnt;
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto design = CompileString("crv_subobj_prune.sv", std::string(kSv), copts);
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  RecordingConstraintSolver solver;
+  k.SetConstraintSolver(&solver);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.rand_ok"))->ToU64().value_or(0u), 1u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.hook_pre"))->ToU64().value_or(0u), 1u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.hook_post"))->ToU64().value_or(0u),
+            1u);
+
+  ASSERT_EQ(solver.requests.size(), 1u);
+  const SolveRequest& req = solver.requests[0];
+  // Constraint-referenced `used_cfg.max_addr` MUST be snapshotted for the solver.
+  EXPECT_TRUE(req.state_values.contains("used_cfg.max_addr"));
+  // Unreferenced non-rand `unused_env` and its `leaf` MUST be pruned completely!
+  for (const auto& [kname, v] : req.state_values) {
+    (void)v;
+    EXPECT_EQ(kname.find("unused_env"), std::string::npos) << "leaked pruned field: " << kname;
+  }
+  for (const auto& f : req.adhoc_fields) {
+    EXPECT_EQ(f.name.find("unused_env"), std::string::npos) << "leaked pruned adhoc: " << f.name;
+  }
+}
+
+// =============================================================================
+// 8. Byte-Pressure GC Trigger (EstimatedBytes Watermark)
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, BytePressureGcTriggerReclaimsLargeTemporaries) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  byte buf_arr[];
+  int checksum = 0;
+
+  initial begin
+    for (int i = 0; i < 24; i++) begin
+      buf_arr = new[131072];
+      buf_arr[0] = i[7:0];
+      checksum = checksum + buf_arr[0];
+    end
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("gc_byte_pressure.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  RunOptions opts;
+  opts.enable_hvl_gc = true;
+  opts.hvl_gc_threshold = 100000u;                    // Never reached by only 24 allocations.
+  opts.max_mem_bytes_override = 2u * 1024u * 1024u;   // 2 MiB cap -> byte-pressure GC must reclaim!
+
+  Kernel k(*design, opts);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.checksum"))->ToU64().value_or(0u),
+            276u);
+
+  const ProfileReport rep = k.CaptureProfileReport();
+  EXPECT_GT(rep.gc_stats.collections, 0u);
+  EXPECT_GT(rep.gc_stats.reclaimed_containers, 0u);
+}
+
+// =============================================================================
+// 9. Active-Phase Sub-Bucket Telemetry & JSON Schema Compatibility
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, ActivePhaseSubBucketTelemetryAndJsonSchema) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk = 0;
+  logic [7:0] q = 0;
+  wire [7:0] w_sum;
+  wire [7:0] w_multi;
+  event ev;
+  int hvl_steps = 0;
+
+  always #5 clk = ~clk;
+  assign w_sum = q + 8'd1;
+  assign w_multi = q;
+  assign w_multi = q;
+
+  always_ff @(posedge clk) q <= w_sum;
+
+  initial begin
+    fork
+      begin
+        @(ev);
+        hvl_steps = hvl_steps + 1;
+      end
+      begin
+        #15;
+        -> ev;
+        #20;
+        $finish;
+      end
+    join
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("phase_sub_buckets.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  RunOptions opts;
+  opts.profile.phase_profile = true;
+  Kernel k(*design, opts);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  const ProfileReport rep = k.CaptureProfileReport();
+  EXPECT_TRUE(rep.phase_stats.enabled);
+  EXPECT_GT(rep.phase_stats.active_eval_calls, 0u);
+  EXPECT_GT(rep.phase_stats.active_comb_eval_calls, 0u);
+  EXPECT_GT(rep.phase_stats.active_ff_eval_calls, 0u);
+  EXPECT_GT(rep.phase_stats.active_hvl_exec_calls, 0u);
+  EXPECT_GT(rep.phase_stats.active_net_resolve_calls, 0u);
+  EXPECT_GT(rep.phase_stats.active_clocking_wakeup_calls, 0u);
+
+  // Verify JSON schema preserves all existing keys AND adds new active sub-bucket keys.
+  const std::string json = rep.ToJson();
+  yyjson_doc* doc = yyjson_read(json.data(), json.size(), 0);
+  ASSERT_NE(doc, nullptr);
+  yyjson_val* root = yyjson_doc_get_root(doc);
+  yyjson_val* ps = yyjson_obj_get(root, "phase_stats");
+  ASSERT_NE(ps, nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_eval_ns"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_eval_calls"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_comb_eval_ns"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_comb_eval_calls"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_ff_eval_ns"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_ff_eval_calls"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_hvl_exec_ns"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_hvl_exec_calls"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_net_resolve_ns"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_net_resolve_calls"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_clocking_wakeup_ns"), nullptr);
+  EXPECT_NE(yyjson_obj_get(ps, "active_clocking_wakeup_calls"), nullptr);
+  yyjson_doc_free(doc);
+
+  const std::string txt = rep.ToText();
+  EXPECT_NE(txt.find("comb_rtl:"), std::string::npos);
+  EXPECT_NE(txt.find("ff_wave:"), std::string::npos);
+  EXPECT_NE(txt.find("hvl_exec:"), std::string::npos);
+  EXPECT_NE(txt.find("net_resolve:"), std::string::npos);
+  EXPECT_NE(txt.find("clk_wakeup:"), std::string::npos);
+}
+
+// =============================================================================
+// 10. Memoized Hierarchical & Interface Member Lowering
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, MemoizedHierAndInterfaceResolutionLowering) {
+  constexpr std::string_view kSv = R"sv(
+interface bus_if;
+  logic [15:0] data;
+  logic valid;
+endinterface
+
+module producer (bus_if b);
+  initial begin
+    b.data = 16'h1234;
+    b.valid = 1'b1;
+    #10;
+    b.data = 16'h5678;
+  end
+endmodule
+
+module consumer (bus_if b, output logic [15:0] out_v);
+  wire [15:0] d0 = b.data;
+  wire [15:0] d1 = b.data;
+  wire [15:0] d2 = b.valid ? (d0 ^ d1 ^ b.data) : 16'h0000;
+  assign out_v = d2;
+endmodule
+
+module top;
+  bus_if u_bus();
+  logic [15:0] out_v;
+  logic [15:0] xmr_obs;
+
+  producer u_prod(.b(u_bus));
+  consumer u_cons(.b(u_bus), .out_v(out_v));
+
+  always @(*) begin
+    xmr_obs = u_bus.valid ? (u_bus.data + u_cons.out_v - u_bus.data) : 16'h0;
+  end
+
+  initial begin
+    #20;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("memoized_xmr_iface.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.out_v"))->ToU64().value_or(0u),
+            0x5678u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.xmr_obs"))->ToU64().value_or(0u),
+            0x5678u);
+}
+
+// =============================================================================
+// 11. Edge-Case Soundness Regression Tests
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, RandomizeAliasedSubObjectNotPruned) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  class CfgRand;
+    rand bit [7:0] val;
+    int pre_cnt = 0;
+    function void pre_randomize();
+      pre_cnt = pre_cnt + 1;
+    endfunction
+  endclass
+
+  class CfgRef;
+    int limit = 42;
+  endclass
+
+  class HolderRand;
+    CfgRand m_unused;
+    rand CfgRand m_cfg;
+    rand bit [7:0] x;
+    constraint c_x { x < 100; }
+    function new();
+      CfgRand c = new();
+      m_unused = c;
+      m_cfg = c;
+    endfunction
+  endclass
+
+  class HolderRef;
+    CfgRef m_unused;
+    CfgRef m_ref;
+    rand bit [7:0] y;
+    constraint c_y { y < m_ref.limit; }
+    function new();
+      CfgRef c = new();
+      m_unused = c;
+      m_ref = c;
+    endfunction
+  endclass
+
+  int ok_rand = 0;
+  int ok_ref = 0;
+  int pre_hits = 0;
+
+  initial begin
+    automatic HolderRand hr = new();
+    automatic HolderRef hf = new();
+    ok_rand = hr.randomize();
+    pre_hits = hr.m_cfg.pre_cnt;
+    ok_ref = hf.randomize();
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto design = CompileString("crv_aliased_subobj.sv", std::string(kSv), copts);
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  RecordingConstraintSolver solver;
+  k.SetConstraintSolver(&solver);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_rand"))->ToU64().value_or(0u), 1u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_ref"))->ToU64().value_or(0u), 1u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.pre_hits"))->ToU64().value_or(0u), 1u);
+
+  ASSERT_EQ(solver.requests.size(), 2u);
+  bool found_cfg_val = false;
+  for (const auto& f : solver.requests[0].adhoc_fields) {
+    if (f.name == "m_cfg.val") {
+      found_cfg_val = true;
+    }
+  }
+  EXPECT_TRUE(found_cfg_val) << "aliased rand field m_cfg.val was wrongly pruned";
+  EXPECT_TRUE(solver.requests[1].state_values.contains("m_ref.limit"))
+      << "aliased constraint-referenced m_ref.limit was wrongly pruned";
+}
+
+TEST(SvppSimPerfMemoryTest, MemoizedXmrPackageShadowingAndLocalImport) {
+  constexpr std::string_view kSv = R"sv(
+package pkg_a;
+  typedef struct {
+    int x;
+  } box_t;
+  box_t u = '{x: 111};
+  function automatic int read_pkg_a();
+    return u.x;
+  endfunction
+endpackage
+
+package pkg_b;
+  function automatic int read_pkg_b_local_import();
+    import pkg_a::*;
+    return u.x;
+  endfunction
+  function automatic int read_pkg_b_xmr();
+    return u.x;
+  endfunction
+endpackage
+
+module u;
+  int x = 222;
+endmodule
+
+module top;
+  int v_a = 0;
+  int v_b_imp = 0;
+  int v_b_xmr = 0;
+
+  initial begin
+    v_a = pkg_a::read_pkg_a();
+    v_b_imp = pkg_b::read_pkg_b_local_import();
+    v_b_xmr = pkg_b::read_pkg_b_xmr();
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("xmr_pkg_shadow_cache.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.v_a"))->ToU64().value_or(0u), 111u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.v_b_imp"))->ToU64().value_or(0u),
+            111u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.v_b_xmr"))->ToU64().value_or(0u),
+            222u);
+}
+
+TEST(SvppSimPerfMemoryTest, FreshTempDynArrayReturnEscapeForkJoinNone) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  typedef bit [31:0] u32_da_t[];
+  u32_da_t dst;
+  bit [31:0] child_seen = 0;
+  bit [31:0] caller_seen = 0;
+
+  function automatic u32_da_t make_escaped();
+    make_escaped = new[2];
+    make_escaped[0] = 32'h1111_2222;
+    make_escaped[1] = 32'h3333_4444;
+    fork
+      begin
+        #5;
+        child_seen = make_escaped[0];
+        make_escaped[0] = 32'h9999_AAAA;
+      end
+    join_none
+  endfunction
+
+  initial begin
+    dst = make_escaped();
+    dst[0] = 32'hDEAD_BEEF;
+    #10;
+    caller_seen = dst[0];
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("dynarray_ret_fork_escape.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.child_seen"))->ToU64().value_or(0u),
+            0x11112222u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.caller_seen"))->ToU64().value_or(0u),
+            0xDEADBEEFu);
+}
+
+TEST(SvppSimPerfMemoryTest, DynamicPutGateSwitchNetDelayOnBypassedNetTurnoff) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ns
+module top;
+  wire dummy_pull;
+  pullup u_pu(dummy_pull);
+
+  logic drv = 1'bz;
+  wire plain_w;
+  assign plain_w = drv;
+
+  initial begin
+    #5  drv = 1'b1;
+    #10 drv = 1'bz;
+    #10 drv = 1'b0;
+    #10 $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("gateswitch_dynamic_bypass_delay.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+  const auto w_sid = design->FindSignal("top.plain_w");
+  ASSERT_TRUE(w_sid.has_value());
+
+  Kernel k(*design);
+  // Run past t=5 (z -> 1 while plain_w is bypassed).
+  ASSERT_TRUE(k.RunUntil(10u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w_sid)->Bit(0u), Bit4::kOne);
+
+  // Dynamically install #(rise=2, fall=3, turnoff=4) net delay on previously bypassed net.
+  svpp::ir::DelayTuple tup;
+  tup.values.push_back(svpp::ir::DelayTriplet::Single(2.0));
+  tup.values.push_back(svpp::ir::DelayTriplet::Single(3.0));
+  tup.values.push_back(svpp::ir::DelayTriplet::Single(4.0));
+  ASSERT_TRUE(k.PutGateSwitchNetDelay(*w_sid, tup, 1.0, false));
+
+  // At t=15 drv goes 1 -> z; turnoff=4ns -> must still be 1 at t=17, then z at t=20!
+  ASSERT_TRUE(k.RunUntil(17u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w_sid)->Bit(0u), Bit4::kOne);
+  ASSERT_TRUE(k.RunUntil(20u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w_sid)->Bit(0u), Bit4::kZ);
+
+  // At t=25 drv goes z -> 0; fall=3ns -> still z at t=26, then 0 at t=30.
+  ASSERT_TRUE(k.RunUntil(26u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w_sid)->Bit(0u), Bit4::kZ);
+  ASSERT_TRUE(k.RunUntil(30u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w_sid)->Bit(0u), Bit4::kZero);
+}
+
+TEST(SvppSimPerfMemoryTest, StateBufferCopySignalPlanesSizeMismatchForceBitmap) {
+  auto make_buf = [](uint32_t n) {
+    StateBuffer b;
+    for (uint32_t i = 0u; i < n; ++i) {
+      EXPECT_TRUE(b.AddSignal(32u, false, true, Logic4::Zero(32u, false)).IsValid());
+    }
+    return b;
+  };
+
+  StateBuffer dst = make_buf(4u);
+  StateBuffer mid = make_buf(2u);
+  StateBuffer src_b = make_buf(4u);
+
+  const SignalId s0(0u);
+  const SignalId s1(1u);
+  ASSERT_TRUE(dst.Force(s0, Logic4::FromU64(32u, 0xAAu, false)).value());
+  ASSERT_TRUE(src_b.Force(s1, Logic4::FromU64(32u, 0xBBu, false)).value());
+
+  // (4, 4) -> (2, 2) -> (4, 4) with a different forced signal must never reuse stale bitmap!
+  dst.CopySignalPlanesFrom(mid);
+  EXPECT_FALSE(dst.HasAnyActiveForce());
+  EXPECT_EQ(dst.ForcedSignalCount(), 0u);
+
+  dst.CopySignalPlanesFrom(src_b);
+  EXPECT_TRUE(dst.HasAnyActiveForce());
+  EXPECT_FALSE(dst.IsForced(s0));
+  EXPECT_TRUE(dst.IsForced(s1));
+  EXPECT_EQ(dst.ForcedSignalCount(), 1u);
+  EXPECT_EQ(dst.ReadEffective(s0)->ToU64().value_or(1u), 0u);
+  EXPECT_EQ(dst.ReadEffective(s1)->ToU64().value_or(0u), 0xBBu);
+
+  // SyncSignalPlanesFrom clearing forces from forced -> unforced must also invalidate bitmap.
+  StateBuffer src_c = make_buf(4u);
+  src_c.EnableDirtyTracking(true);
+  ASSERT_TRUE(src_c.Deposit(s1, Logic4::FromU64(32u, 0x33u, false)).has_value());
+  dst.SyncSignalPlanesFrom(src_c);
+  EXPECT_FALSE(dst.HasAnyActiveForce());
+  EXPECT_FALSE(dst.IsForced(s1));
+  EXPECT_EQ(dst.ForcedSignalCount(), 0u);
+  EXPECT_EQ(dst.ReadEffective(s1)->ToU64().value_or(0u), 0x33u);
+}
+
+}  // namespace

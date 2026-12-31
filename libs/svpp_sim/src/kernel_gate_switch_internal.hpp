@@ -59,6 +59,15 @@ class GateSwitchEngine {
   /// topology into @p out (deduplicated).
   void CollectHookedSignals(std::vector<SignalId>& out) const;
 
+  /// Populates @p out_mask (sized to `design_.nets.size()`) with `1` for every net that
+  /// participates in switches, pulls, aliases, array bridges, trireg/supply/tri0/tri1,
+  /// non-default drive strength, or net/driver delays, and `0` for ordinary nets.
+  void CollectActiveNets(std::vector<uint8_t>& out_mask) const;
+
+  /// Seeds a previously bypassed net's driver strength vectors from @p drivers when dynamic VPI
+  /// mutation activates gate/switch handling for that net.
+  void SyncBypassedNetDrivers(NetId net_id, const std::vector<Logic4>& drivers);
+
   // Live VPI delay reflection & mutation (IEEE 1800-2023 §38.17 / §38.28).
   struct PrimitiveDelayView {
     ScopeId scope = ScopeId::Invalid();

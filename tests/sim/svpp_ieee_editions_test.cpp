@@ -2593,8 +2593,8 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
     push_u32(p, 0u);  // scope.subprograms
     push_u32(p, 0u);  // scope.template_sig_table
     push_u32(p, 0u);  // scope.template_arr_table
-    for (int i = 0; i < 19; ++i) {
-      push_u32(p, 0u);  // struct_field_layouts, signals..processes, array_bridges, signal_packed_dims
+    for (int i = 0; i < 32; ++i) {
+      push_u32(p, 0u);  // struct_field_layouts..processes (18) + gls (5) + gate_switch (9)
     }
     return p;
   };
@@ -2659,14 +2659,17 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
     EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
   }
 
-  // (e) Direct `SaveSimDesignCache` rejects designs with `gls.udp_defs` or `gate_switch`.
+  // (e) `.ircache` v17 natively serializes and round-trips `gls.udp_defs` and `gate_switch`.
   {
     svpp::ir::SimDesign udp_design;
     udp_design.gls.udp_defs.push_back(svpp::ir::UdpDefIR{.name = "u_comb"});
     ASSERT_TRUE(udp_design.gls.Empty());
     auto res = svpp::sim::SaveSimDesignCache(udp_design, tmp_path, "fp_udp");
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().code, svpp::ErrorCode::kUnsupportedConstruct);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    auto loaded = svpp::sim::LoadSimDesignCache(tmp_path, "fp_udp");
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    ASSERT_EQ(loaded->gls.udp_defs.size(), 1u);
+    EXPECT_EQ(loaded->gls.udp_defs[0].name, "u_comb");
   }
   {
     svpp::ir::SimDesign sw_design;
@@ -2674,8 +2677,12 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
         svpp::ir::PullPrimitiveIR{.is_pullup = true, .inst_name = "u_pu"});
     ASSERT_TRUE(sw_design.gate_switch.HasActiveFeatures());
     auto res = svpp::sim::SaveSimDesignCache(sw_design, tmp_path, "fp_sw");
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().code, svpp::ErrorCode::kUnsupportedConstruct);
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    auto loaded = svpp::sim::LoadSimDesignCache(tmp_path, "fp_sw");
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    ASSERT_EQ(loaded->gate_switch.pulls.size(), 1u);
+    EXPECT_TRUE(loaded->gate_switch.pulls[0].is_pullup);
+    EXPECT_EQ(loaded->gate_switch.pulls[0].inst_name, "u_pu");
   }
 
   std::filesystem::remove(tmp_path, ec);

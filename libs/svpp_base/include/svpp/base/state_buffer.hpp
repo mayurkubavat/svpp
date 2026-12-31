@@ -388,7 +388,7 @@ class StateBuffer {
   [[nodiscard]] std::pair<uint32_t, uint32_t> ReadEffectiveWordUnchecked(
       SignalId id) const noexcept {
     const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
-    if (active_force_words_ == 0u || force_mask_.empty()) {
+    if (!IsSignalForcedFast(id)) {
       return {val_words_[idx], xz_words_[idx]};
     }
     const uint32_t fm = force_mask_[idx];
@@ -403,7 +403,7 @@ class StateBuffer {
   /// @return Force-blended 32-bit value word.
   [[nodiscard]] uint32_t ReadTwoStateEffectiveWordUnchecked(SignalId id) const noexcept {
     const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
-    if (active_force_words_ == 0u || force_mask_.empty()) {
+    if (!IsSignalForcedFast(id)) {
       return val_words_[idx];
     }
     const uint32_t fm = force_mask_[idx];
@@ -416,7 +416,7 @@ class StateBuffer {
   /// @param val Driven 32-bit value word (masked to signal width).
   /// @return Force-blended effective 32-bit value word.
   [[nodiscard]] uint32_t BlendForcedWordUnchecked(SignalId id, uint32_t val) const noexcept {
-    if (active_force_words_ == 0u || force_mask_.empty()) {
+    if (!IsSignalForcedFast(id)) {
       return val;
     }
     const size_t idx = static_cast<size_t>(signals_[id.Index()].word_offset);
@@ -453,7 +453,7 @@ class StateBuffer {
   /// @param id Certified narrow (`width <= 64`) signal identifier.
   /// @return Effective (force-blended) 64-bit `(val, xz)` plane pair.
   [[nodiscard]] WordPair64 ReadEffectiveU64Unchecked(SignalId id) const noexcept {
-    if (active_force_words_ == 0u || force_mask_.empty()) {
+    if (!IsSignalForcedFast(id)) {
       return ReadUnforcedU64Unchecked(id);
     }
     const SignalLayout& lay = signals_[id.Index()];
@@ -476,8 +476,11 @@ class StateBuffer {
   /// @param id Certified narrow (`width <= 64`) signal identifier.
   /// @return True when any word of @p id has a non-zero `force_mask_`.
   [[nodiscard]] bool IsForcedUnchecked(SignalId id) const noexcept {
-    if (active_force_words_ == 0u || force_mask_.empty()) {
+    if (!IsSignalForcedFast(id)) {
       return false;
+    }
+    if (IsForceBitmapValid()) [[likely]] {
+      return true;
     }
     const SignalLayout& lay = signals_[id.Index()];
     const size_t off = static_cast<size_t>(lay.word_offset);
@@ -532,7 +535,7 @@ class StateBuffer {
     if (dirty_tracking_enabled_ && driven_changed) {
       MarkSignalDirty(id);
     }
-    if (active_force_words_ == 0u || force_mask_.empty()) {
+    if (!IsSignalForcedFast(id)) {
       return driven_changed;
     }
     const uint32_t fm = force_mask_[idx];
@@ -695,6 +698,46 @@ class StateBuffer {
 
  private:
   void EnsureForcePlanesAllocated();
+  void EnsureForcePlanesAndBitmapAllocated();
+  void RebuildForceBitmapFromPlanes();
+  void InvalidateForceBitmap() noexcept {
+    signal_forced_valid_ = false;
+    forced_signal_count_ = 0u;
+  }
+  void UpdateSignalForceBit(SignalId id, bool forced) noexcept {
+    const size_t sidx = id.Index();
+    const size_t w = sidx >> 6u;
+    if (w >= signal_forced_bits_.size()) {
+      return;
+    }
+    const uint64_t mask = 1ULL << (sidx & 63u);
+    const bool was_forced = (signal_forced_bits_[w] & mask) != 0ULL;
+    if (forced && !was_forced) {
+      signal_forced_bits_[w] |= mask;
+      ++forced_signal_count_;
+    } else if (!forced && was_forced) {
+      signal_forced_bits_[w] &= ~mask;
+      --forced_signal_count_;
+    }
+  }
+  [[nodiscard]] bool IsForceBitmapValid() const noexcept {
+    return signal_forced_valid_ && signal_forced_sig_count_ == signals_.size() &&
+           signal_forced_word_count_ == val_words_.size();
+  }
+  [[nodiscard]] bool IsSignalForcedBit(size_t sig_idx) const noexcept {
+    const size_t w = sig_idx >> 6u;
+    return w < signal_forced_bits_.size() &&
+           ((signal_forced_bits_[w] >> (sig_idx & 63u)) & 1ULL) != 0ULL;
+  }
+  [[nodiscard]] bool IsSignalForcedFast(SignalId id) const noexcept {
+    if (active_force_words_ == 0u || force_mask_.empty()) {
+      return false;
+    }
+    if (IsForceBitmapValid()) [[likely]] {
+      return IsSignalForcedBit(id.Index());
+    }
+    return true;
+  }
   [[nodiscard]] Status EnsureArrayAllocated(size_t array_idx);
   [[nodiscard]] static constexpr uint64_t MakeArrayForceKey(ArrayId id,
                                                             uint32_t flat_index) noexcept {
@@ -710,6 +753,11 @@ class StateBuffer {
   std::vector<uint32_t> force_val_;
   std::vector<uint32_t> force_xz_;
   uint64_t active_force_words_ = 0;
+  std::vector<uint64_t> signal_forced_bits_;
+  size_t forced_signal_count_ = 0;
+  size_t signal_forced_sig_count_ = 0;
+  size_t signal_forced_word_count_ = 0;
+  bool signal_forced_valid_ = true;
 
   std::vector<ArrayLayout> arrays_;
   std::vector<Logic4> array_init_vals_;

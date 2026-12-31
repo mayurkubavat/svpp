@@ -11,7 +11,6 @@
 ///        (`SyncRuntimeIndicesAfterRestore`).
 
 #include <fmt/format.h>
-#include <yyjson.h>
 
 #include <algorithm>
 #include <chrono>
@@ -301,7 +300,16 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
 
   // 2.3: Rebuild HVL-capable process list, cond subscriptions, and 1-byte signal hook bitmask.
   cached_static_edge_waiter_entries_.reset();
-  pending_ff_batches_.clear();
+  ClearPendingFfBatches();
+  ClearFiredSvaClocks();
+  (void)TakePendingCovSamples();
+  RebuildActiveNamedBlocks();
+  retained_nonfail_assertion_events_ = 0u;
+  for (const AssertionEvent& ev : assertion_events) {
+    if (ev.outcome != AssertionOutcome::kFail) {
+      ++retained_nonfail_assertion_events_;
+    }
+  }
   static_edges_armed_ = initialized;
   RecomputeBatchFfPerturbed(design);
   RebuildGcHvlProcs(design);
@@ -372,7 +380,8 @@ void Kernel::Impl::MaterializeFfBatches(std::vector<PendingFfBatch>& batches) {
 }
 
 void Kernel::Impl::MaterializePendingFfBatches() {
-  MaterializeFfBatches(pending_ff_batches_);
+  std::vector<PendingFfBatch> local = TakePendingFfBatches();
+  MaterializeFfBatches(local);
 }
 
 void Kernel::Impl::WakeStaticBatchProcsToVec(const std::vector<PendingFfBatch>& batches,
@@ -480,22 +489,32 @@ size_t Kernel::Impl::PrependBatchFfWaves(const ir::SimDesign& design,
 
 void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
   sva_by_clock.assign(design.signals.size(), {});
+  fired_sva_clock_gen_.assign(design.signals.size(), 0u);
+  fired_sva_clock_mask_.assign(design.signals.size(), 0u);
+  ClearFiredSvaClocks();
   auto reg_sva_clk = [&](uint32_t aid, SignalId c, ir::IrEdge edge) {
     if (!c.IsValid() || c.Index() >= sva_by_clock.size()) {
       return;
     }
     SvaClockBuckets& sb = sva_by_clock[c.Index()];
     if (edge == ir::IrEdge::kPosedge) {
-      if (std::ranges::find(sb.posedge, aid) == sb.posedge.end()) {
+      if (sb.posedge.empty() || sb.posedge.back() != aid) {
         sb.posedge.push_back(aid);
       }
     } else if (edge == ir::IrEdge::kNegedge) {
-      if (std::ranges::find(sb.negedge, aid) == sb.negedge.end()) {
+      if (sb.negedge.empty() || sb.negedge.back() != aid) {
         sb.negedge.push_back(aid);
       }
     } else {
       const std::pair<uint32_t, ir::IrEdge> entry{aid, edge};
-      if (std::ranges::find(sb.other, entry) == sb.other.end()) {
+      bool dup = false;
+      for (size_t k = sb.other.size(); k-- > 0 && sb.other[k].first == aid;) {
+        if (sb.other[k].second == edge) {
+          dup = true;
+          break;
+        }
+      }
+      if (!dup) {
         sb.other.push_back(entry);
       }
     }
@@ -508,13 +527,27 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     }
   }
 
+  std::vector<uint8_t> gls_hooked;
+  if (gls_timing != nullptr) {
+    gls_hooked.assign(design.signals.size(), 0u);
+    std::vector<SignalId> hooked;
+    gls_timing->CollectHookedSignals(hooked);
+    for (SignalId sid : hooked) {
+      if (sid.IsValid() && sid.Index() < gls_hooked.size()) {
+        gls_hooked[sid.Index()] = 1u;
+      }
+    }
+  }
+
   static_edge_fanout_.assign(design.signals.size(), {});
+  pending_ff_batch_gen_.assign(design.signals.size() * 2u, 0u);
+  pending_ff_batch_idx_.assign(design.signals.size() * 2u, 0u);
   is_batch_ff_proc_.assign(design.processes.size(), 0u);
   batch_ff_seen_gen_.assign(design.processes.size(), 0u);
   batch_ff_cur_gen_ = 0u;
   batch_ff_perturbed_ = false;
   static_edges_armed_ = false;
-  pending_ff_batches_.clear();
+  ClearPendingFfBatches();
   const bool warn_2s = owner_kernel_ != nullptr && owner_kernel_->options_.xprop.warn_two_state;
   for (size_t i = 0; i < design.processes.size(); ++i) {
     const ir::SimProcess& proc = design.processes[i];
@@ -535,8 +568,9 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     pr.uses_static_edge_fanout = true;
     pr.static_event_wait_stmt = pbody;
     const bool can_batch =
-        gls_timing == nullptr && ew->body != nullptr && i < plan.parallel_ff_eligible.size() &&
+        ew->body != nullptr && i < plan.parallel_ff_eligible.size() &&
         plan.parallel_ff_eligible[i] && !IsXPropEnabled(proc.id) && !warn_2s &&
+        !IsProcTouchedByGls(design, proc, *ew, gls_hooked) &&
         std::ranges::all_of(
             ew->events,
             [](const ir::Sensitivity& ev) {
@@ -633,60 +667,6 @@ void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
   ApplyGateSwitchHookFlags();
 }
 
-namespace detail {
-
-void AppendPhaseStatsToJson(yyjson_mut_doc* doc, yyjson_mut_val* root,
-                            const PhaseProfileStats& ps) {
-  if (!ps.enabled) {
-    return;
-  }
-  yyjson_mut_val* obj = yyjson_mut_obj(doc);
-  yyjson_mut_obj_add_bool(doc, obj, "enabled", ps.enabled);
-  yyjson_mut_obj_add_uint(doc, obj, "preponed_sync_ns", ps.preponed_sync_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "preponed_sync_calls", ps.preponed_sync_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "active_eval_ns", ps.active_eval_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "active_eval_calls", ps.active_eval_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "nba_commit_ns", ps.nba_commit_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "nba_commit_calls", ps.nba_commit_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "signal_fanout_ns", ps.signal_fanout_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "signal_fanout_calls", ps.signal_fanout_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "sva_eval_ns", ps.sva_eval_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "sva_eval_calls", ps.sva_eval_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "hvl_gc_ns", ps.hvl_gc_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "hvl_gc_calls", ps.hvl_gc_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "event_cov_ns", ps.event_cov_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "event_cov_calls", ps.event_cov_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "wave_dump_ns", ps.wave_dump_ns);
-  yyjson_mut_obj_add_uint(doc, obj, "wave_dump_calls", ps.wave_dump_calls);
-  yyjson_mut_obj_add_uint(doc, obj, "total_timesteps", ps.total_timesteps);
-  yyjson_mut_obj_add_uint(doc, obj, "total_dirty_signals_synced", ps.total_dirty_signals_synced);
-  yyjson_mut_obj_add_uint(doc, obj, "total_gc_runs", ps.total_gc_runs);
-  yyjson_mut_obj_add_val(doc, root, "phase_stats", obj);
-}
-
-void AppendPhaseStatsText(std::string& out, const PhaseProfileStats& ps) {
-  if (!ps.enabled) {
-    return;
-  }
-  out += fmt::format(
-      "Phase Profile (timesteps={}, dirty_signals_synced={}, gc_runs={}):\n"
-      "  preponed_sync: calls={} total_ns={}\n"
-      "  active_eval:   calls={} total_ns={}\n"
-      "  nba_commit:    calls={} total_ns={}\n"
-      "  signal_fanout: calls={} total_ns={}\n"
-      "  sva_eval:      calls={} total_ns={}\n"
-      "  hvl_gc:        calls={} total_ns={}\n"
-      "  event_cov:     calls={} total_ns={}\n"
-      "  wave_dump:     calls={} total_ns={}\n",
-      ps.total_timesteps, ps.total_dirty_signals_synced, ps.total_gc_runs, ps.preponed_sync_calls,
-      ps.preponed_sync_ns, ps.active_eval_calls, ps.active_eval_ns, ps.nba_commit_calls,
-      ps.nba_commit_ns, ps.signal_fanout_calls, ps.signal_fanout_ns, ps.sva_eval_calls,
-      ps.sva_eval_ns, ps.hvl_gc_calls, ps.hvl_gc_ns, ps.event_cov_calls, ps.event_cov_ns,
-      ps.wave_dump_calls, ps.wave_dump_ns);
-}
-
-}  // namespace detail
-
 std::string ProfileReport::FormatSummary() const {
   return ToText();
 }
@@ -774,7 +754,9 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->preponed_synced_once_ = false;
   state_.EnableDirtyTracking(impl_->NeedsDirtyTrackingForPreponed(state_));
   impl_->pending_sample_clock_ticks.clear();
-  impl_->pending_ff_batches_.clear();
+  impl_->ClearPendingFfBatches();
+  impl_->ClearFiredSvaClocks();
+  (void)impl_->TakePendingCovSamples();
   impl_->static_edges_armed_ = impl_->initialized;
   impl_->RecomputeBatchFfPerturbed(design_);
   impl_->clock_sva_history.clear();

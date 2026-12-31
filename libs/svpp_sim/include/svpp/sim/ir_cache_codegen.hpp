@@ -35,7 +35,7 @@ namespace svpp::sim {
 
 /// @brief Canonical binary `.ircache` format schema version shared by the core
 ///        serializer/deserializer and CLI cache key computation.
-inline constexpr uint32_t kIrCacheSchemaVersion = 16u;
+inline constexpr uint32_t kIrCacheSchemaVersion = 17u;
 
 /// @brief Highest valid `ir::HvlKind` enumerator for `.ircache` codec bounds and fingerprinting.
 inline constexpr ir::HvlKind kMaxHvlKind = ir::HvlKind::kFixedArrayRef;
@@ -50,10 +50,13 @@ inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStr
 /// @brief Computes the compile-time 64-bit FNV-1a structural layout fingerprint for `.ircache`.
 ///
 /// Folds `kIrCacheSchemaVersion`, core IR structure sizes (`SimSignal`, `SimArray`,
-/// `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`), maximum enum enumerators
-/// (`HvlKind`, `SysFuncKind`, `DpiTypeKind`), `IrExpr::node` and `IrStmt::node` variant
-/// alternative counts, and `SVPP_VERSION` (when defined) so any ABI or IR layout change
-/// automatically invalidates stale `.ircache` artifacts.
+/// `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`, `GlsTimingIR`, `UdpDefIR`,
+/// `UdpInstanceIR`, `SpecifyPathIR`, `TimingCheckIR`, `GateSwitchIR`, `SwitchPrimitiveIR`,
+/// `PullPrimitiveIR`, `NetAliasIR`, `NetStrengthDelayIR`, `DriverStrengthDelayIR`,
+/// `ArrayElemNetBridgeIR`), maximum enum enumerators (`HvlKind`, `SysFuncKind`, `DpiTypeKind`,
+/// `GlsEdgeKind`, `TimingCheckKind`, `SwitchPrimKind`, `StrengthLevel`), `IrExpr::node` and
+/// `IrStmt::node` variant alternative counts, and `SVPP_VERSION` (when defined) so any ABI or IR
+/// layout change automatically invalidates stale `.ircache` artifacts.
 /// @return Deterministic 64-bit structural layout fingerprint for the current build.
 [[nodiscard]] constexpr uint64_t ComputeIrCacheStructuralFingerprint() noexcept {
   uint64_t h = 14695981039346656037ULL;
@@ -70,9 +73,25 @@ inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStr
   mix_u64(static_cast<uint64_t>(sizeof(ir::SubprogramArgMeta)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::IrExpr)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::IrStmt)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::GlsTimingIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::UdpDefIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::UdpInstanceIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::SpecifyPathIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::TimingCheckIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::GateSwitchIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::SwitchPrimitiveIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::PullPrimitiveIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::NetAliasIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::NetStrengthDelayIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::DriverStrengthDelayIR)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::ArrayElemNetBridgeIR)));
   mix_u64(static_cast<uint64_t>(kMaxHvlKind));
   mix_u64(static_cast<uint64_t>(kMaxSysFuncKind));
   mix_u64(static_cast<uint64_t>(kMaxDpiTypeKind));
+  mix_u64(static_cast<uint64_t>(ir::GlsEdgeKind::kEdgex0));
+  mix_u64(static_cast<uint64_t>(ir::TimingCheckKind::kFullSkew));
+  mix_u64(static_cast<uint64_t>(ir::SwitchPrimKind::kRtranif1));
+  mix_u64(static_cast<uint64_t>(ir::StrengthLevel::kSupply));
   mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrExpr::node)>));
   mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrStmt::node)>));
 #ifdef SVPP_VERSION

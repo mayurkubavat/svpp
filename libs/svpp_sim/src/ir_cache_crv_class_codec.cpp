@@ -230,14 +230,16 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.is_user_nettype = r.Bool();
   s.is_const = r.Bool();
   s.ip_protected = r.Bool();
-  SVPP_ASSIGN_OR_RETURN(const uint32_t n_eo,
-                        ReadCount(r, 65536u, "invalid signal embedded_handle_offsets count"));
+  SVPP_ASSIGN_OR_RETURN(
+      const uint32_t n_eo,
+      ReadCount(r, kMaxCacheElements, "invalid signal embedded_handle_offsets count", 4u));
   s.embedded_handle_offsets.reserve(n_eo);
   for (uint32_t i = 0; i < n_eo && r.ok; ++i) {
     s.embedded_handle_offsets.push_back(r.U32());
   }
-  SVPP_ASSIGN_OR_RETURN(const uint32_t n_ek,
-                        ReadCount(r, 65536u, "invalid signal embedded_handle_kinds count"));
+  SVPP_ASSIGN_OR_RETURN(
+      const uint32_t n_ek,
+      ReadCount(r, kMaxCacheElements, "invalid signal embedded_handle_kinds count", 1u));
   s.embedded_handle_kinds.reserve(n_ek);
   for (uint32_t i = 0; i < n_ek && r.ok; ++i) {
     s.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
@@ -679,7 +681,7 @@ namespace {
 
 Status WriteDpiStructField(BinWriter& w, const ir::DpiStructFieldLayout& f) {
   WriteDepthGuard dg{w};
-  if (w.depth > kMaxCacheDepth) {
+  if (!dg.entered) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "DPI struct field nesting exceeds IR cache depth limit"));
   }
@@ -704,7 +706,7 @@ Status WriteDpiStructField(BinWriter& w, const ir::DpiStructFieldLayout& f) {
 
 Result<ir::DpiStructFieldLayout> ReadDpiStructField(BinReader& r) {
   ReadDepthGuard dg{r};
-  if (r.depth > kMaxCacheDepth) {
+  if (!dg.entered) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, "DPI struct field nesting exceeds IR cache depth limit"));
   }

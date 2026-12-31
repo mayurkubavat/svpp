@@ -785,7 +785,7 @@ void Kernel::Impl::EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuf
     }
   }
   EvaluateSvaTicksWithFastpath(design, state, ticks, now);
-  fired_sva_clocks.clear();
+  ClearFiredSvaClocks();
 }
 
 }  // namespace svpp::sim

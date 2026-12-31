@@ -20,6 +20,7 @@ add_library(
   src/ir_cache_crv_class_codec.cpp
   src/ir_cache_crv_codec.cpp
   src/ir_cache_sva_cov_codec.cpp
+  src/ir_cache_gls_gateswitch_codec.cpp
   src/ir_cache_validate.cpp
   src/ir_cache_serialize.cpp
   src/ir_native_codegen.cpp
@@ -85,6 +86,7 @@ add_library(
   src/kernel_hdl_xmr.cpp
   src/kernel_profiler_debug.cpp
   src/kernel_phase_profile.cpp
+  src/kernel_perf_helpers.cpp
   src/kernel_dump_tr.cpp
   src/checkpoint.cpp
   src/checkpoint_load.cpp

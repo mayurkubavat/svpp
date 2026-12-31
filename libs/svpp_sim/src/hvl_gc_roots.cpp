@@ -109,12 +109,16 @@ void Kernel::Impl::InitGcRoots(const ir::SimDesign& design, const RunOptions& op
   }
 
   gc_next_threshold_ = opts.hvl_gc_threshold;
+  const uint64_t cap = hvl_heap.MemoryCapBytes();
+  gc_next_byte_threshold_ =
+      (cap > 0u) ? std::min<uint64_t>(kDefaultHvlGcByteThreshold, std::max<uint64_t>(cap / 2u, 4096u))
+                 : kDefaultHvlGcByteThreshold;
   RebuildGcHvlProcs(design);
 }
 
 void Kernel::Impl::RebuildGcHvlProcs(const ir::SimDesign& design) {
   if (owner_kernel_ != nullptr) {
-    gc_next_threshold_ = owner_kernel_->options_.hvl_gc_threshold;
+    UpdateGcThresholdsAfterCollect(hvl_heap.GcStats());
   }
   gc_hvl_procs_.clear();
   for (size_t pi = 0; pi < procs.size(); ++pi) {

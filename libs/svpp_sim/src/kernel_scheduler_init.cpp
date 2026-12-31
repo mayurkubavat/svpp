@@ -231,16 +231,19 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
         proc.kind == ir::SimProcessKind::kAlwaysComb ||
         proc.kind == ir::SimProcessKind::kAlwaysLatch) {
       for (const ir::Sensitivity& s : proc.sensitivity) {
-        impl_->static_fanout[s.signal.Index()].push_back(proc.id);
+        auto& fan = impl_->static_fanout[s.signal.Index()];
+        if (fan.empty() || fan.back() != proc.id) fan.push_back(proc.id);
       }
       for (SignalId wsig : proc.write_signals) {
         if (wsig.IsValid() && wsig.Index() < impl_->continuous_writers.size()) {
-          impl_->continuous_writers[wsig.Index()].push_back(proc.id);
+          auto& cw = impl_->continuous_writers[wsig.Index()];
+          if (cw.empty() || cw.back() != proc.id) cw.push_back(proc.id);
         }
       }
       for (ArrayId aid : proc.read_arrays) {
         if (aid.IsValid() && aid.Index() < impl_->array_fanout.size()) {
-          impl_->array_fanout[aid.Index()].push_back(proc.id);
+          auto& af = impl_->array_fanout[aid.Index()];
+          if (af.empty() || af.back() != proc.id) af.push_back(proc.id);
         }
       }
     }
@@ -453,7 +456,7 @@ Status Kernel::Impl::EnsureInitialized() {
     pr.pending_definite_edge = false;
     pr.waiting_on_static_event = true;
   }
-  pending_ff_batches_.clear();
+  ClearPendingFfBatches();
   static_edges_armed_ = true;
   RecomputeBatchFfPerturbed(design);
   return OkStatus();
@@ -555,11 +558,8 @@ Result<Logic4> Kernel::InvokeSubprogram(uint32_t subprogram_id, std::vector<Logi
 
 Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffer& state,
                                          uint64_t now, const RunOptions& options) {
-  std::vector<PendingFfBatch> wave_ff_batches;
-  if (!pending_ff_batches_.empty()) {
-    wave_ff_batches = std::move(pending_ff_batches_);
-    pending_ff_batches_.clear();
-  }
+  std::vector<PendingFfBatch> wave_ff_batches =
+      pending_ff_batches_.empty() ? std::vector<PendingFfBatch>{} : TakePendingFfBatches();
   std::vector<ProcessId> comb_wave;
   std::vector<ProcessId> fallback_comb_wave;
   std::vector<ProcessId> ff_wave;
@@ -618,21 +618,25 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     serial_wave.push_back(pid);
   }
 
+  const bool need_timing = profiler_enabled || phase_profile_enabled_;
   // Evaluate pure combinational wave (adaptive scalar / persistent spin-barrier parallel).
   if (!comb_wave.empty()) {
-    const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
+    const auto t0 = need_timing ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
     if (Status st = RunParallelCombWave(design, state, comb_wave, now); !st.has_value()) {
       MaterializeFfBatches(wave_ff_batches);
       return st;
     }
-    if (profiler_enabled) {
+    if (need_timing) {
       const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - t0)
-                                                .count());
-      const uint64_t per_p = dt / std::max<size_t>(1u, comb_wave.size());
-      for (ProcessId cpid : comb_wave) {
-        RecordProcessProfile(cpid, per_p);
+                                                std::chrono::steady_clock::now() - t0).count());
+      if (phase_profile_enabled_) [[unlikely]] {
+        phase_stats_.active_comb_eval_ns += dt;
+        ++phase_stats_.active_comb_eval_calls;
+      }
+      if (profiler_enabled) {
+        const uint64_t per_p = dt / std::max<size_t>(1u, comb_wave.size());
+        for (ProcessId cpid : comb_wave) RecordProcessProfile(cpid, per_p);
       }
     }
     if (runtime_error.has_value()) {
@@ -640,16 +644,10 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
       return std::unexpected(*runtime_error);
     }
     if (ShouldHaltExecution() || pending_stop.has_value()) {
-      for (ProcessId rem : fallback_comb_wave) {
-        EnqueueActive(rem);
-      }
-      for (ProcessId rem : ff_wave) {
-        EnqueueActive(rem);
-      }
+      for (ProcessId rem : fallback_comb_wave) EnqueueActive(rem);
+      for (ProcessId rem : ff_wave) EnqueueActive(rem);
       MaterializeFfBatches(wave_ff_batches);
-      for (ProcessId rem : serial_wave) {
-        EnqueueActive(rem);
-      }
+      for (ProcessId rem : serial_wave) EnqueueActive(rem);
       return OkStatus();
     }
   }
@@ -719,25 +717,24 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
     ff_slice = &ff_wave;
   }
   if (ff_slice != nullptr && !ff_slice->empty()) {
-    const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
+    const auto t0 = need_timing ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
     SVPP_RETURN_IF_ERROR(RunParallelFfWave(design, state, *ff_slice, now, ff_rearm_begin));
-    if (profiler_enabled) {
+    if (need_timing) {
       const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                                std::chrono::steady_clock::now() - t0)
-                                                .count());
-      const uint64_t per_p = dt / std::max<size_t>(1u, ff_slice->size());
-      for (ProcessId fpid : *ff_slice) {
-        RecordProcessProfile(fpid, per_p);
+                                                std::chrono::steady_clock::now() - t0).count());
+      if (phase_profile_enabled_) [[unlikely]] {
+        phase_stats_.active_ff_eval_ns += dt;
+        ++phase_stats_.active_ff_eval_calls;
+      }
+      if (profiler_enabled) {
+        const uint64_t per_p = dt / std::max<size_t>(1u, ff_slice->size());
+        for (ProcessId fpid : *ff_slice) RecordProcessProfile(fpid, per_p);
       }
     }
-    if (runtime_error.has_value()) {
-      return std::unexpected(*runtime_error);
-    }
+    if (runtime_error.has_value()) return std::unexpected(*runtime_error);
     if (ShouldHaltExecution() || pending_stop.has_value()) {
-      for (ProcessId rem : serial_wave) {
-        EnqueueActive(rem);
-      }
+      for (ProcessId rem : serial_wave) EnqueueActive(rem);
       return OkStatus();
     }
   }
@@ -762,14 +759,17 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
         }
       }
     }
-    const auto t0 = profiler_enabled ? std::chrono::steady_clock::now()
-                                     : std::chrono::steady_clock::time_point{};
+    const auto t0 = need_timing ? std::chrono::steady_clock::now()
+                                : std::chrono::steady_clock::time_point{};
     SVPP_RETURN_IF_ERROR(RunProceduralProcess(design, state, pid, now, options.work_dir));
-    if (profiler_enabled) {
-      RecordProcessProfile(
-          pid, static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                         std::chrono::steady_clock::now() - t0)
-                                         .count()));
+    if (need_timing) {
+      const auto dt = static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                std::chrono::steady_clock::now() - t0).count());
+      if (phase_profile_enabled_) [[unlikely]] {
+        phase_stats_.active_hvl_exec_ns += dt;
+        ++phase_stats_.active_hvl_exec_calls;
+      }
+      if (profiler_enabled) RecordProcessProfile(pid, dt);
     }
     if (runtime_error.has_value()) {
       return std::unexpected(*runtime_error);

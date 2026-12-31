@@ -105,6 +105,9 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
           DetachAutoLocalSlots(design, pid, node.auto_local_slots);
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kBlock, .stmt = cur_stmt, .index = 0});
+          if (!node.label.empty()) {
+            RegisterActiveNamedBlock(node.label, pid);
+          }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
           ExecAssignStmt(design, state, pid, cur_stmt, node, now, suspended);
         } else if constexpr (std::is_same_v<T, ir::ForceReleaseIrStmt>) {
@@ -318,8 +321,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                       cdef.fields[fit->second].hvl_kind == ir::HvlKind::kEvent) {
                     const auto ev_h =
                         static_cast<uint32_t>(obj->fields[fit->second].bits.ToU64().value_or(0));
-                    if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
-                      ev->waiters.push_back(pid);
+                    if (hvl_heap.GetEvent(ev_h) != nullptr) {
+                      hvl_heap.AddEventWaiter(ev_h, pid);
                     }
                   }
                 }
@@ -329,8 +332,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                   EvalExpr(design, state, *dev.target_expr, procs[pid.Index()].locals, now, 0);
               if (ResolveReceiverHvlKind(design, ev_val, *dev.target_expr) == ir::HvlKind::kEvent) {
                 const auto ev_h = static_cast<uint32_t>(ev_val.logic.ToU64().value_or(0));
-                if (auto* ev = hvl_heap.GetEvent(ev_h); ev != nullptr) {
-                  ev->waiters.push_back(pid);
+                if (hvl_heap.GetEvent(ev_h) != nullptr) {
+                  hvl_heap.AddEventWaiter(ev_h, pid);
                 }
               }
             }
@@ -438,7 +441,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
         } else if constexpr (std::is_same_v<T, ir::ReturnIrStmt>) {
           while (!procs[pid.Index()].frames.empty() &&
                  procs[pid.Index()].frames.back().kind != ExecFrame::Kind::kTaskCall) {
-            procs[pid.Index()].PopFrame();
+            PopFrameTrackingNamedBlock(pid);
           }
           if (!procs[pid.Index()].frames.empty() &&
               procs[pid.Index()].frames.back().kind == ExecFrame::Kind::kTaskCall) {
@@ -455,7 +458,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
                 procs[pid.Index()].locals[sub.return_slot] = CloneContainerIfNeeded(
                     rm.hvl_kind, ResolveReceiverHvlKind(design, rv, *node.value), rv.logic,
-                    rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state);
+                    rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state,
+                    {}, rv.is_fresh_temp_container);
               } else if (sub.return_is_real) {
                 const double dv = EvalValAsDouble(rv);
                 procs[pid.Index()].locals[sub.return_slot] =
@@ -470,7 +474,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
         } else if constexpr (std::is_same_v<T, ir::BreakIrStmt>) {
           while (!procs[pid.Index()].frames.empty()) {
             const auto k = procs[pid.Index()].frames.back().kind;
-            procs[pid.Index()].PopFrame();
+            PopFrameTrackingNamedBlock(pid);
             if (k == ExecFrame::Kind::kFor || k == ExecFrame::Kind::kWhile ||
                 k == ExecFrame::Kind::kRepeat || k == ExecFrame::Kind::kForever) {
               break;
@@ -483,7 +487,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 k == ExecFrame::Kind::kRepeat || k == ExecFrame::Kind::kForever) {
               break;
             }
-            procs[pid.Index()].PopFrame();
+            PopFrameTrackingNamedBlock(pid);
           }
         } else if constexpr (std::is_same_v<T, ir::DisplayIrStmt>) {
           if (node.kind == ir::DisplayKind::kStrobe) {
@@ -628,8 +632,8 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
             procs[pid.Index()].frames.push_back(
                 ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = node.body.get()});
           }
-          if (auto* ev = hvl_heap.GetEvent(h); ev != nullptr) {
-            ev->waiters.push_back(pid);
+          if (hvl_heap.GetEvent(h) != nullptr) {
+            hvl_heap.AddEventWaiter(h, pid);
             BlockProcess(pid, ProcWaitKind::kEvent);
             procs[pid.Index()].pending_ambiguous_edge = false;
             procs[pid.Index()].pending_definite_edge = false;

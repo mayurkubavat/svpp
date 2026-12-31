@@ -190,7 +190,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                         const ir::IrLvalue& lv, const Logic4& rhs,
                                         std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
                                         std::optional<std::string_view> rhs_str,
-                                        ir::HvlKind rhs_hvl_kind) {
+                                        ir::HvlKind rhs_hvl_kind, bool rhs_is_fresh_temp) {
   auto make_slice_rhs = [&]() -> Logic4 {
     if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
       return Logic4::FromU64(64, InternLocalString(*rhs_str), false);
@@ -218,7 +218,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
             (ssig != nullptr) ? std::optional<bool>(ssig->hvl_elem_four_state) : std::nullopt;
         Logic4 val_to_write = CloneContainerIfNeeded(
             shk, rhs_hvl_kind, rhs, shk == ir::HvlKind::kQueue ? ssig->queue_capacity : 0u,
-            s_bounds, 0u, s_four_state);
+            s_bounds, 0u, s_four_state, {}, rhs_is_fresh_temp);
         if (ssig != nullptr && shk == ir::HvlKind::kNone && !ssig->embedded_handle_kinds.empty()) {
           val_to_write = CloneEmbeddedStructContainers(val_to_write, ssig->embedded_handle_offsets,
                                                        ssig->embedded_handle_kinds);
@@ -335,7 +335,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
         Logic4 lval = target.slice.has_value()
                           ? CloneContainerIfNeeded(lv.hvl_kind, rhs_hvl_kind, rhs)
                           : CloneContainerIfNeeded(lhk, rhs_hvl_kind, rhs, capacity, l_bounds, 0u,
-                                                   l_four_state);
+                                                   l_four_state, {}, rhs_is_fresh_temp);
         if (!target.slice.has_value() && lhk == ir::HvlKind::kNone && lm != nullptr &&
             !lm->embedded_handle_kinds.empty()) {
           lval = CloneEmbeddedStructContainers(lval, lm->embedded_handle_offsets,
@@ -537,9 +537,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 }
                 string_signals[sid.Index()] = std::string(*rhs_str);
               } else {
-                Logic4 val_to_write =
-                    CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
-                                           FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state);
+                Logic4 val_to_write = CloneContainerIfNeeded(
+                    ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity, FixedArrayBoundsOf(ssig),
+                    0u, ssig.hvl_elem_four_state, {}, rhs_is_fresh_temp);
                 if (ssig.hvl_kind == ir::HvlKind::kNone && !ssig.embedded_handle_kinds.empty()) {
                   val_to_write = CloneEmbeddedStructContainers(
                       val_to_write, ssig.embedded_handle_offsets, ssig.embedded_handle_kinds);
@@ -589,7 +589,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                                               : rhs.Resize(fm.width, fm.is_signed).ToTwoState())
                              : CloneContainerIfNeeded(fhk, rhs_hvl_kind, rhs, fm.queue_capacity,
                                                       FixedArrayBoundsOf(fm), 0u, fm.four_state,
-                                                      fm.unpacked_dims));
+                                                      fm.unpacked_dims, rhs_is_fresh_temp));
               if (!rhs_str.has_value() && fhk == ir::HvlKind::kNone &&
                   !fm.embedded_handle_kinds.empty())
                 fval = CloneEmbeddedStructContainers(fval, fm.embedded_handle_offsets,
@@ -613,7 +613,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               CommitSignalWrite(
                   design, state, ssid,
                   CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
-                                         FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state),
+                                         FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state, {},
+                                         rhs_is_fresh_temp),
                   driver);
             }
           }
@@ -631,7 +632,7 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                                      const ir::IrLvalue& lv, const Logic4& rhs,
                                      const std::vector<Logic4>& locals, uint64_t now,
                                      ProcessId driver, uint64_t delay_ticks,
-                                     ir::HvlKind rhs_hvl_kind) {
+                                     ir::HvlKind rhs_hvl_kind, bool rhs_is_fresh_temp) {
   const bool is_reactive_driver =
       driver.IsValid() && driver.Index() < procs.size() && procs[driver.Index()].is_reactive;
   auto* sig_q_ptr = is_reactive_driver ? &re_nba_signal_queue : &nba_signal_queue;
@@ -666,7 +667,8 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
       if (!target.slice.has_value() && rs.Index() < design.signals.size()) {
         const ir::SimSignal& ssig = design.signals[rs.Index()];
         write_val = CloneContainerIfNeeded(ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
-                                           FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state);
+                                           FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state,
+                                           {}, rhs_is_fresh_temp);
       } else if (target.slice.has_value()) {
         const uint32_t sig_w = design.signals[rs.Index()].width;
         const ResolvedBitSlice r = ResolveBitSliceChain(
@@ -719,7 +721,8 @@ void Kernel::Impl::ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuf
                                    ? rhs
                                    : CloneContainerIfNeeded(
                                          ssig.hvl_kind, rhs_hvl_kind, rhs, ssig.queue_capacity,
-                                         FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state);
+                                         FixedArrayBoundsOf(ssig), 0u, ssig.hvl_elem_four_state, {},
+                                         rhs_is_fresh_temp);
             if (target.slice.has_value() &&
                 !ResolveClockingSliceWrite(design, state, sid, target.slice, rhs, locals, now,
                                            slice, write_val))

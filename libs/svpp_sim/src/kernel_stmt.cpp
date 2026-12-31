@@ -153,6 +153,9 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
       case ExecFrame::Kind::kBlock: {
         const auto& blk = std::get<ir::BlockIrStmt>(top.stmt->node);
         if (top.index >= blk.stmts.size()) {
+          if (!blk.label.empty()) {
+            UnregisterActiveNamedBlock(blk.label, pid);
+          }
           pr.frames.pop_back();
           continue;
         }

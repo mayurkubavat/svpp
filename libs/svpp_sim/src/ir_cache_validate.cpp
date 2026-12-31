@@ -16,6 +16,8 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
+#include <cstring>
 #include <fstream>
 #include <unordered_set>
 
@@ -724,24 +726,19 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
           Error::Make(ErrorCode::kIo, "tagged template slot or OOB ID in concurrent assertion"));
     }
   }
-  for (const ir::ArrayElemNetBridgeIR& b : d.gate_switch.array_bridges) {
-    if (!b.array.IsValid() || b.array.Index() >= d.arrays.size() ||
-        b.linear_index >= d.arrays[b.array.Index()].total_elems || !b.proxy_signal.IsValid() ||
-        b.proxy_signal.Index() >= d.signals.size() || !b.proxy_net.IsValid() ||
-        b.proxy_net.Index() >= d.nets.size() || !b.array_driver.IsValid() ||
-        b.array_driver.Index() >= d.nets[b.proxy_net.Index()].drivers.size()) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kIo, "out-of-bounds ID in array_bridges table"));
-    }
-  }
-  return OkStatus();
+  return ValidateDeserializedGlsAndGateSwitch(d);
 }
 
 Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const uint8_t> header,
                               std::span<const uint8_t> payload) {
+  std::error_code ec;
   if (path.has_parent_path()) {
-    std::error_code dir_ec;
-    std::filesystem::create_directories(path.parent_path(), dir_ec);
+    std::filesystem::create_directories(path.parent_path(), ec);
+    if (ec) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, fmt::format("failed to create IR cache parent directory '{}': {}",
+                                      path.parent_path().string(), ec.message())));
+    }
   }
   static std::atomic<uint64_t> tmp_seq{0u};
   const uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
@@ -752,46 +749,49 @@ Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const
 #endif
   std::filesystem::path tmp_path = path;
   tmp_path += fmt::format(".tmp.{}.{}", pid, seq);
+  auto io_err = [](std::string_view verb, const std::filesystem::path& p, int err) {
+    return Error::Make(ErrorCode::kIo,
+                       err != 0 ? fmt::format("{} '{}': {}", verb, p.string(), std::strerror(err))
+                                : fmt::format("{} '{}'", verb, p.string()));
+  };
   {
+    errno = 0;
     std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
     if (!ofs.is_open()) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kIo, fmt::format("failed to open IR cache '{}'", tmp_path.string())));
+      return std::unexpected(io_err("failed to open IR cache", tmp_path, errno));
     }
-    if (!header.empty()) {
-      ofs.write(reinterpret_cast<const char*>(header.data()),
-                static_cast<std::streamsize>(header.size()));
-    }
-    if (!payload.empty()) {
-      ofs.write(reinterpret_cast<const char*>(payload.data()),
-                static_cast<std::streamsize>(payload.size()));
-    }
+    auto write_span = [&](std::span<const uint8_t> sp) {
+      if (!sp.empty()) {
+        ofs.write(reinterpret_cast<const char*>(sp.data()), static_cast<std::streamsize>(sp.size()));
+      }
+    };
+    write_span(header);
+    write_span(payload);
     ofs.flush();
     const bool write_ok = ofs.good();
+    const int write_err = errno;
     ofs.close();
     if (!write_ok || ofs.fail()) {
-      std::error_code rm_ec;
-      std::filesystem::remove(tmp_path, rm_ec);
-      return std::unexpected(
-          Error::Make(ErrorCode::kIo, fmt::format("failed writing IR cache '{}'", path.string())));
+      std::filesystem::remove(tmp_path, ec);
+      return std::unexpected(io_err("failed writing IR cache", path, write_err));
     }
   }
-  std::error_code rename_ec;
-  std::filesystem::rename(tmp_path, path, rename_ec);
+  ec.clear();
+  std::filesystem::rename(tmp_path, path, ec);
 #ifdef _WIN32
-  if (rename_ec) {
+  if (ec) {
     std::error_code rm_ec;
     std::filesystem::remove(path, rm_ec);
-    rename_ec.clear();
-    std::filesystem::rename(tmp_path, path, rename_ec);
+    ec.clear();
+    std::filesystem::rename(tmp_path, path, ec);
   }
 #endif
-  if (rename_ec) {
+  if (ec) {
     std::error_code rm_ec;
     std::filesystem::remove(tmp_path, rm_ec);
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("failed atomically installing IR cache '{}': {}",
-                                                path.string(), rename_ec.message())));
+    return std::unexpected(Error::Make(
+        ErrorCode::kIo,
+        fmt::format("failed atomically installing IR cache '{}': {}", path.string(), ec.message())));
   }
   return OkStatus();
 }

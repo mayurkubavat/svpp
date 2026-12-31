@@ -157,7 +157,7 @@ void Kernel::Impl::SpawnForkChildren(const ir::ForkIrStmt& node, ProcessId paren
   }
 }
 
-void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
+void Kernel::Impl::CancelAllProcessWaits(ProcessId pid, std::vector<uint32_t>* out_affected_sems) {
   if (!pid.IsValid() || pid.Index() >= procs.size()) {
     return;
   }
@@ -168,7 +168,7 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
     case ProcWaitKind::kNone:
       break;
     case ProcWaitKind::kEvent:
-      hvl_heap.CancelWaiter(pid);
+      hvl_heap.CancelWaiterCollectingSemaphores(pid, out_affected_sems);
       for (SignalId sig : pr.waiting_signals) {
         if (sig.IsValid() && sig.Index() < dynamic_waiters.size()) {
           std::erase_if(dynamic_waiters[sig.Index()],
@@ -212,7 +212,7 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
       break;
     case ProcWaitKind::kSemaphore:
     case ProcWaitKind::kMailbox:
-      hvl_heap.CancelWaiter(pid);
+      hvl_heap.CancelWaiterCollectingSemaphores(pid, out_affected_sems);
       break;
     case ProcWaitKind::kCondWait:
       std::erase(cond_waiters, pid);
@@ -247,17 +247,24 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid) {
 }
 
 void Kernel::Impl::DrainSemaphoreWaiters(SemaphoreSlot& sem) {
+  const auto& sems = hvl_heap.Semaphores();
+  const auto sem_h =
+      (&sem >= sems.data() && &sem < sems.data() + sems.size())
+          ? static_cast<uint32_t>(&sem - sems.data())
+          : 0u;
   while (!sem.waiters.empty()) {
     const SemaphoreSlot::Waiter& front = sem.waiters.front();
     if (!front.proc.IsValid() || front.proc.Index() >= procs.size() ||
         !procs[front.proc.Index()].IsBlockedOn(ProcWaitKind::kSemaphore)) {
-      sem.waiters.pop_front();
+      if (sem_h > 0u) hvl_heap.PopSemaphoreWaiter(sem_h);
+      else sem.waiters.pop_front();
       continue;
     }
     if (sem.keys >= front.requested) {
       const ProcessId w = front.proc;
       sem.keys -= front.requested;
-      sem.waiters.pop_front();
+      if (sem_h > 0u) hvl_heap.PopSemaphoreWaiter(sem_h);
+      else sem.waiters.pop_front();
       (void)WakeBlockedProcess(w, ProcWaitKind::kSemaphore);
     } else {
       break;  // IEEE §15.3.2 strict FIFO fairness.
@@ -265,31 +272,29 @@ void Kernel::Impl::DrainSemaphoreWaiters(SemaphoreSlot& sem) {
   }
 }
 
-void Kernel::Impl::DrainAllSemaphores() {
-  for (SemaphoreSlot& sem : hvl_heap.Semaphores()) {
-    if (!sem.waiters.empty()) {
-      DrainSemaphoreWaiters(sem);
-    }
-  }
-}
-
 void Kernel::Impl::WakeNextMailboxGetter(MailboxSlot& mb) {
+  const auto& mbs = hvl_heap.Mailboxes();
+  const auto mb_h = (&mb >= mbs.data() && &mb < mbs.data() + mbs.size())
+                        ? static_cast<uint32_t>(&mb - mbs.data())
+                        : 0u;
   while (!mb.get_waiters.empty()) {
     const ProcessId w = mb.get_waiters.front();
-    mb.get_waiters.pop_front();
-    if (WakeBlockedProcess(w, ProcWaitKind::kMailbox)) {
-      return;
-    }
+    if (mb_h > 0u) hvl_heap.PopMailboxGetWaiter(mb_h);
+    else mb.get_waiters.pop_front();
+    if (WakeBlockedProcess(w, ProcWaitKind::kMailbox)) return;
   }
 }
 
 void Kernel::Impl::WakeNextMailboxPutter(MailboxSlot& mb) {
+  const auto& mbs = hvl_heap.Mailboxes();
+  const auto mb_h = (&mb >= mbs.data() && &mb < mbs.data() + mbs.size())
+                        ? static_cast<uint32_t>(&mb - mbs.data())
+                        : 0u;
   while (!mb.put_waiters.empty()) {
     const ProcessId w = mb.put_waiters.front();
-    mb.put_waiters.pop_front();
-    if (WakeBlockedProcess(w, ProcWaitKind::kMailbox)) {
-      return;
-    }
+    if (mb_h > 0u) hvl_heap.PopMailboxPutWaiter(mb_h);
+    else mb.put_waiters.pop_front();
+    if (WakeBlockedProcess(w, ProcWaitKind::kMailbox)) return;
   }
 }
 
@@ -321,7 +326,9 @@ void Kernel::Impl::KillProcess(ProcessId target) {
   if (target.Index() < is_batch_ff_proc_.size() && is_batch_ff_proc_[target.Index()] != 0u) {
     batch_ff_perturbed_ = true;
   }
-  CancelAllProcessWaits(target);
+  std::vector<uint32_t> affected_sems;
+  CancelAllProcessWaits(target, &affected_sems);
+  UnregisterAllNamedBlocksForProc(target);
   pr.lifecycle = ProcLifecycle::kKilled;
   pr.wait_kind = ProcWaitKind::kNone;
   pr.suspended = false;
@@ -335,88 +342,25 @@ void Kernel::Impl::KillProcess(ProcessId target) {
   }
   pr.frames.clear();
   pr.active_task_frame_idx = -1;
-  DrainAllSemaphores();
+  DrainSemaphoresByHandles(affected_sems);
   // IEEE 1800-2023 §9.7: `kill()` terminates the target process and all its subprocesses.
   DisableDescendants(target);
   NotifyProcessFinished(target);
 }
 
-void Kernel::Impl::DisableNamedBlock(const ir::SimDesign& design, ProcessId caller_pid,
-                                     std::string_view target_block) {
-  (void)design;
-  // IEEE 1800-2023 §9.6.2: terminate all active executions of the named block across processes.
-  for (size_t pi = 0; pi < procs.size(); ++pi) {
-    if (procs[pi].IsTerminal()) {
-      continue;
-    }
-    auto& fstack = procs[pi].frames;
-    std::optional<size_t> match_idx;
-    for (size_t fi = fstack.size(); fi-- > 0;) {
-      if (fstack[fi].kind == ExecFrame::Kind::kBlock && fstack[fi].stmt != nullptr) {
-        if (const auto* blk = std::get_if<ir::BlockIrStmt>(&fstack[fi].stmt->node);
-            blk != nullptr && blk->label == target_block) {
-          match_idx = fi;
-          break;
-        }
-      }
-    }
-    if (!match_idx.has_value()) {
-      continue;
-    }
-    if (pi < is_batch_ff_proc_.size() && is_batch_ff_proc_[pi] != 0u) {
-      batch_ff_perturbed_ = true;
-    }
-    const ProcessId target_pid(static_cast<uint32_t>(pi));
-    const bool was_waiting_fork = procs[pi].IsBlockedOn(ProcWaitKind::kFork);
-    const uint32_t wait_group = procs[pi].waiting_fork_group;
-    while (fstack.size() > *match_idx) {
-      ExecFrame popped = std::move(fstack.back());
-      fstack.pop_back();
-      if (popped.payload != nullptr && popped.payload->dpi_fiber != nullptr) {
-        popped.payload->dpi_fiber->Abort();
-        popped.payload->dpi_fiber.reset();
-      }
-      if (popped.kind == ExecFrame::Kind::kTaskCall && popped.payload != nullptr) {
-        procs[pi].locals = std::move(popped.payload->saved_locals);
-        procs[pi].shared_local_cells = std::move(popped.payload->saved_shared_local_cells);
-        procs[pi].current_this = popped.payload->saved_this;
-      }
-    }
-    procs[pi].RecomputeActiveTaskFrameIdx();
-    CancelAllProcessWaits(target_pid);
-    DrainAllSemaphores();
-    if (was_waiting_fork && procs[pi].child_procs != nullptr && !procs[pi].child_procs->empty()) {
-      std::vector<ProcessId> to_kill;
-      for (ProcessId cid : *procs[pi].child_procs) {
-        if (cid.IsValid() && cid.Index() < procs.size() && !procs[cid.Index()].IsTerminal() &&
-            (wait_group == 0u || procs[cid.Index()].fork_group_id == wait_group)) {
-          to_kill.push_back(cid);
-        }
-      }
-      for (ProcessId cid : to_kill) {
-        KillProcess(cid);
-      }
-    }
-    if (target_pid != caller_pid) {
-      if (procs[pi].frames.empty()) {
-        MarkProcessFinished(target_pid);
-        NotifyProcessFinished(target_pid);
-      } else if (procs[pi].suspended) {
-        procs[pi].resume_pending = true;
-      } else {
-        EnqueueActive(target_pid);
-      }
-    }
-  }
-}
-
 void Kernel::Impl::TriggerEventHandle(uint32_t handle, uint64_t now) {
   if (auto* ev = hvl_heap.GetEvent(handle); ev != nullptr) {
     ev->last_triggered_time = now;
-    std::vector<ProcessId> waiters = std::move(ev->waiters);
-    ev->waiters.clear();
-    for (ProcessId w : waiters) {
-      (void)WakeBlockedProcess(w, ProcWaitKind::kEvent);
+    const auto cw_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                              : std::chrono::steady_clock::time_point{};
+    std::vector<ProcessId> waiters = hvl_heap.TakeEventWaiters(handle);
+    for (ProcessId w : waiters) (void)WakeBlockedProcess(w, ProcWaitKind::kEvent);
+    if (phase_profile_enabled_ && !waiters.empty()) [[unlikely]] {
+      phase_stats_.active_clocking_wakeup_ns += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - cw_t0)
+              .count());
+      ++phase_stats_.active_clocking_wakeup_calls;
     }
   }
 

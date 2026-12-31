@@ -581,7 +581,7 @@ bool Kernel::ApplyAssertionControl(AssertionControlOp op, std::optional<uint32_t
         if (record_kill) {
           ++impl_->assertions_killed;
           ++st.killed_count;
-          impl_->assertion_events.push_back(AssertionEvent{
+          impl_->PushAssertionEventBounded(AssertionEvent{
               .time = now,
               .cycle = mon.cycle,
               .scope = a.scope,
@@ -606,7 +606,7 @@ bool Kernel::ApplyAssertionControl(AssertionControlOp op, std::optional<uint32_t
         for (size_t k = 0; k < mc_count; ++k) {
           ++impl_->assertions_killed;
           ++st.killed_count;
-          impl_->assertion_events.push_back(AssertionEvent{
+          impl_->PushAssertionEventBounded(AssertionEvent{
               .time = now,
               .cycle = mon.cycle,
               .scope = a.scope,
@@ -647,7 +647,7 @@ bool Kernel::ApplyAssertionControl(AssertionControlOp op, std::optional<uint32_t
           ++impl_->assertions_killed;
           const char* kstr = SvaAssertKindStr(as->kind);
           ++impl_->EnsureAssertionStats(lbl, kstr, false).killed_count;
-          impl_->assertion_events.push_back(AssertionEvent{
+          impl_->PushAssertionEventBounded(AssertionEvent{
               .time = now,
               .cycle = 0,
               .scope = eff_sc,

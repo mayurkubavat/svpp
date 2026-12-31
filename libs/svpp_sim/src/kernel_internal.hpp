@@ -313,11 +313,57 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     bool is_ambiguous = false;
   };
   std::vector<PendingFfBatch> pending_ff_batches_;
+  std::vector<uint32_t> pending_ff_batch_gen_;
+  std::vector<uint32_t> pending_ff_batch_idx_;
+  uint32_t pending_ff_batch_cur_gen_ = 1u;
   std::vector<uint8_t> is_batch_ff_proc_;
   std::vector<uint32_t> batch_ff_seen_gen_;
   uint32_t batch_ff_cur_gen_ = 0u;
   bool batch_ff_perturbed_ = false;
   bool static_edges_armed_ = false;
+
+  void ClearPendingFfBatches() noexcept {
+    pending_ff_batches_.clear();
+    if (++pending_ff_batch_cur_gen_ == 0u) {
+      std::fill(pending_ff_batch_gen_.begin(), pending_ff_batch_gen_.end(), 0u);
+      pending_ff_batch_cur_gen_ = 1u;
+    }
+  }
+
+  [[nodiscard]] std::vector<PendingFfBatch> TakePendingFfBatches() noexcept {
+    std::vector<PendingFfBatch> out = std::move(pending_ff_batches_);
+    ClearPendingFfBatches();
+    return out;
+  }
+
+  void QueuePendingFfBatch(SignalId sig, ir::IrEdge edge, bool pre_ambig) {
+    if (!sig.IsValid()) {
+      return;
+    }
+    if (pending_ff_batches_.empty()) {
+      if (++pending_ff_batch_cur_gen_ == 0u) {
+        std::fill(pending_ff_batch_gen_.begin(), pending_ff_batch_gen_.end(), 0u);
+        pending_ff_batch_cur_gen_ = 1u;
+      }
+    }
+    const size_t slot = sig.Index() * 2u + (edge == ir::IrEdge::kNegedge ? 1u : 0u);
+    if (slot >= pending_ff_batch_gen_.size()) {
+      pending_ff_batch_gen_.resize(slot + 2u, 0u);
+      pending_ff_batch_idx_.resize(slot + 2u, 0u);
+    }
+    if (pending_ff_batch_gen_[slot] == pending_ff_batch_cur_gen_) {
+      PendingFfBatch& existing = pending_ff_batches_[pending_ff_batch_idx_[slot]];
+      existing.is_ambiguous = existing.is_ambiguous && pre_ambig;
+      return;
+    }
+    pending_ff_batch_gen_[slot] = pending_ff_batch_cur_gen_;
+    pending_ff_batch_idx_[slot] = static_cast<uint32_t>(pending_ff_batches_.size());
+    pending_ff_batches_.push_back(PendingFfBatch{
+        .sig = sig,
+        .edge = edge,
+        .is_ambiguous = pre_ambig,
+    });
+  }
 
   [[nodiscard]] bool HasActiveWork() const noexcept {
     return !active_queue.empty() || !pending_ff_batches_.empty();
@@ -796,6 +842,110 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::vector<EventCovTrigger> event_cov_triggers;
   std::vector<std::vector<EventCovTrigger>> event_cov_by_signal_;
   std::vector<uint32_t> pending_cov_samples;
+  std::vector<uint32_t> pending_cov_sample_gen_;
+  uint32_t pending_cov_cur_gen_ = 1u;
+
+  void QueuePendingCovSample(uint32_t cg_handle) {
+    if (pending_cov_samples.empty()) {
+      if (++pending_cov_cur_gen_ == 0u) {
+        std::fill(pending_cov_sample_gen_.begin(), pending_cov_sample_gen_.end(), 0u);
+        pending_cov_cur_gen_ = 1u;
+      }
+    }
+    if (cg_handle >= pending_cov_sample_gen_.size()) {
+      pending_cov_sample_gen_.resize(static_cast<size_t>(cg_handle) + 1u, 0u);
+    }
+    if (pending_cov_sample_gen_[cg_handle] != pending_cov_cur_gen_) {
+      pending_cov_sample_gen_[cg_handle] = pending_cov_cur_gen_;
+      pending_cov_samples.push_back(cg_handle);
+    }
+  }
+
+  [[nodiscard]] std::vector<uint32_t> TakePendingCovSamples() noexcept {
+    std::vector<uint32_t> out = std::move(pending_cov_samples);
+    pending_cov_samples.clear();
+    if (++pending_cov_cur_gen_ == 0u) {
+      std::fill(pending_cov_sample_gen_.begin(), pending_cov_sample_gen_.end(), 0u);
+      pending_cov_cur_gen_ = 1u;
+    }
+    return out;
+  }
+
+  // O(1) active named-block index: block label (pointing into immutable IR) -> active processes.
+  std::unordered_map<std::string_view, std::vector<ProcessId>> active_named_blocks_;
+
+  void RegisterActiveNamedBlock(std::string_view label, ProcessId pid) {
+    if (!label.empty() && pid.IsValid()) {
+      active_named_blocks_[label].push_back(pid);
+    }
+  }
+
+  void UnregisterActiveNamedBlock(std::string_view label, ProcessId pid) noexcept {
+    if (label.empty() || !pid.IsValid()) {
+      return;
+    }
+    const auto it = active_named_blocks_.find(label);
+    if (it == active_named_blocks_.end()) {
+      return;
+    }
+    auto& vec = it->second;
+    for (size_t i = vec.size(); i-- > 0;) {
+      if (vec[i] == pid) {
+        vec[i] = vec.back();
+        vec.pop_back();
+        break;
+      }
+    }
+    if (vec.empty()) {
+      active_named_blocks_.erase(it);
+    }
+  }
+
+  void UnregisterAllNamedBlocksForProc(ProcessId pid) noexcept {
+    if (!pid.IsValid() || pid.Index() >= procs.size()) {
+      return;
+    }
+    for (const ExecFrame& f : procs[pid.Index()].frames) {
+      if (f.kind == ExecFrame::Kind::kBlock && f.stmt != nullptr) {
+        if (const auto* blk = std::get_if<ir::BlockIrStmt>(&f.stmt->node);
+            blk != nullptr && !blk->label.empty()) {
+          UnregisterActiveNamedBlock(blk->label, pid);
+        }
+      }
+    }
+  }
+
+  void PopFrameTrackingNamedBlock(ProcessId pid) noexcept {
+    ProcRuntime& pr = procs[pid.Index()];
+    if (!pr.frames.empty()) {
+      const ExecFrame& top = pr.frames.back();
+      if (top.kind == ExecFrame::Kind::kBlock && top.stmt != nullptr) {
+        if (const auto* blk = std::get_if<ir::BlockIrStmt>(&top.stmt->node);
+            blk != nullptr && !blk->label.empty()) {
+          UnregisterActiveNamedBlock(blk->label, pid);
+        }
+      }
+      pr.PopFrame();
+    }
+  }
+
+  void RebuildActiveNamedBlocks() {
+    active_named_blocks_.clear();
+    for (size_t pi = 0u; pi < procs.size(); ++pi) {
+      if (procs[pi].IsTerminal()) {
+        continue;
+      }
+      const ProcessId pid(static_cast<uint32_t>(pi));
+      for (const ExecFrame& f : procs[pi].frames) {
+        if (f.kind == ExecFrame::Kind::kBlock && f.stmt != nullptr) {
+          if (const auto* blk = std::get_if<ir::BlockIrStmt>(&f.stmt->node);
+              blk != nullptr && !blk->label.empty()) {
+            RegisterActiveNamedBlock(blk->label, pid);
+          }
+        }
+      }
+    }
+  }
 
   // Precomputed GC root tables (populated once in `InitGcRoots`).
   struct GcRootSignal {
@@ -812,6 +962,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::vector<uint32_t> gc_sva_monitors_with_locals_;
   std::vector<uint32_t> gc_hvl_procs_;
   uint64_t gc_next_threshold_ = kDefaultHvlGcThreshold;
+  static constexpr uint64_t kDefaultHvlGcByteThreshold = 32ULL * 1024ULL * 1024ULL;
+  uint64_t gc_next_byte_threshold_ = kDefaultHvlGcByteThreshold;
 
   VcdWriter vcd;
   std::string stdout_buf;
@@ -1127,7 +1279,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     if (!opts.enable_hvl_gc || opts.hvl_gc_threshold == 0u) {
       return;
     }
-    if (hvl_heap.AllocsSinceGc() >= gc_next_threshold_) [[unlikely]] {
+    if (hvl_heap.AllocsSinceGc() >= gc_next_threshold_ ||
+        (gc_next_byte_threshold_ > 0u && hvl_heap.EstimatedBytes() >= gc_next_byte_threshold_))
+        [[unlikely]] {
       (void)CollectGarbageNow();
     }
   }
@@ -1328,6 +1482,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   struct EvalVal {
     bool is_string = false;
     bool is_real = false;
+    bool is_fresh_temp_container = false;
     double real_val = 0.0;
     Logic4 logic = Logic4::Zero(1);
     std::string str;
@@ -2006,7 +2161,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity = 0,
       std::optional<std::pair<int64_t, bool>> dst_fixed_bounds = std::nullopt, uint32_t depth = 0u,
       std::optional<bool> dst_elem_four_state = std::nullopt,
-      std::span<const ir::ClassFieldDim> dst_dims = {});
+      std::span<const ir::ClassFieldDim> dst_dims = {}, bool src_is_fresh_temp = false);
   [[nodiscard]] HvlValue PrepareContainerElemWrite(ir::HvlKind elem_kind, uint32_t elem_max_bound,
                                                    const std::vector<uint32_t>& offs,
                                                    const std::vector<ir::HvlKind>& kinds,
@@ -2038,11 +2193,13 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                             const Logic4& rhs, std::vector<Logic4>& locals, uint64_t now,
                             ProcessId driver,
                             std::optional<std::string_view> rhs_str = std::nullopt,
-                            ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
+                            ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone,
+                            bool rhs_is_fresh_temp = false);
   void ScheduleNbaLvalue(const ir::SimDesign& design, const StateBuffer& state,
                          const ir::IrLvalue& lv, const Logic4& rhs,
                          const std::vector<Logic4>& locals, uint64_t now, ProcessId driver,
-                         uint64_t delay_ticks = 0u, ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
+                         uint64_t delay_ticks = 0u, ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone,
+                         bool rhs_is_fresh_temp = false);
   Logic4 EvalGateOutput(const ir::SimDesign& design, const StateBuffer& state,
                         const ir::GateEvalSpec& spec, uint64_t now);
   void EvalCombinationalIntoLog(const ir::SimDesign& design, const StateBuffer& state,
@@ -2110,8 +2267,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                              bool wake_in_observed = false);
   [[nodiscard]] int64_t ProcessStatusCode(ProcessId tpid) const noexcept;
   void ClearProcessDynamicWaitsAfterWake(ProcessId pid);
-  void CancelAllProcessWaits(ProcessId pid);
+  void CancelAllProcessWaits(ProcessId pid, std::vector<uint32_t>* out_affected_sems = nullptr);
   void DrainSemaphoreWaiters(SemaphoreSlot& sem);
+  void DrainSemaphoresByHandles(std::span<const uint32_t> handles);
   void DrainAllSemaphores();
   void WakeNextMailboxGetter(MailboxSlot& mb);
   void WakeNextMailboxPutter(MailboxSlot& mb);
@@ -2342,6 +2500,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] bool CheckHeapBudget(uint64_t extra_bytes, SourceLoc loc = SourceLoc::Unknown());
   void ReportHeapLimitIfExceeded(SourceLoc loc = SourceLoc::Unknown());
   void FlushAndCloseOutputs() noexcept;
+  void UpdateGcThresholdsAfterCollect(const HvlGcStats& stats) noexcept;
   HvlGcStats CollectGarbageNow();
   struct StagedCheckpoint {
     StateBuffer state;
@@ -2454,6 +2613,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   bool in_gls_commit_ = false;
   void InitGlsTiming(const ir::SimDesign& design);
   void ApplyGlsHookFlags();
+  [[nodiscard]] bool IsProcTouchedByGls(const ir::SimDesign& design, const ir::SimProcess& proc,
+                                        const ir::EventWaitIrStmt& ew,
+                                        const std::vector<uint8_t>& gls_hooked) const noexcept;
+  void DemoteGlsTouchedBatchFfs(const ir::SimDesign& design,
+                                const std::vector<uint8_t>& gls_hooked);
   GlsTimingEngine& EnsureGlsTimingEngine(const ir::SimDesign& design);
   [[nodiscard]] bool InterceptGlsWrite(const ir::SimDesign& design, StateBuffer& state,
                                        SignalId sig, const Logic4& new_val, ProcessId driver);
@@ -2478,6 +2642,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   // Gate/Switch/Strength/Trireg/Alias Engine (`kernel_gate_switch*.cpp`)
   std::unique_ptr<GateSwitchEngine> gate_switch;
   bool in_gate_switch_commit_ = false;
+  std::vector<uint8_t> net_needs_gate_switch_;
   std::unordered_map<uint64_t, size_t> array_bridge_by_elem_;
   std::unordered_map<uint32_t, size_t> array_bridge_by_proxy_sig_;
   std::vector<Logic4> array_bridge_local_drive_;

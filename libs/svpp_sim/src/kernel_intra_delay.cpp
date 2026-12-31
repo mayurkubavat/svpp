@@ -422,12 +422,12 @@ void Kernel::Impl::ExecAssignStmt(const ir::SimDesign& design, StateBuffer& stat
     }
     const ir::HvlKind rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
     ScheduleNbaLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now, pid,
-                      nba_delay_ticks, rhs_hk);
+                      nba_delay_ticks, rhs_hk, rhs.is_fresh_temp_container);
   } else {
     const ir::HvlKind rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
     CommitBlockingLvalue(design, state, node.lhs, rhs.logic, procs[pid.Index()].locals, now, pid,
                          rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt,
-                         rhs_hk);
+                         rhs_hk, rhs.is_fresh_temp_container);
   }
 }
 

@@ -9,6 +9,7 @@
 #pragma once
 
 #include <algorithm>
+#include <bit>
 #include <cstdint>
 #include <filesystem>
 #include <memory>
@@ -26,8 +27,9 @@
 
 namespace svpp::sim::ir_cache_detail {
 
-inline constexpr size_t kMaxCacheElements = 1'000'000u;
-inline constexpr uint32_t kMaxCacheDepth = 256u;
+inline constexpr size_t kMaxCacheElements = 32'000'000u;
+inline constexpr uint32_t kMaxCacheDepth = 4096u;
+inline constexpr uint32_t kMaxLogic4Words = 1'048'576u;  ///< 33,554,432-bit wide vector cap.
 using svpp::sim::kMaxHvlKind;
 using svpp::sim::kMaxSysFuncKind;
 inline constexpr uint8_t kMaxHvlKindRaw = static_cast<uint8_t>(kMaxHvlKind);
@@ -50,6 +52,7 @@ struct BinWriter {
     }
   }
   void I64(int64_t v) { U64(static_cast<uint64_t>(v)); }
+  void F64(double v) { U64(std::bit_cast<uint64_t>(v)); }
   void Str(std::string_view s) {
     U32(static_cast<uint32_t>(s.size()));
     buf.insert(buf.end(), s.begin(), s.end());
@@ -116,6 +119,7 @@ struct BinReader {
     return v;
   }
   int64_t I64() noexcept { return static_cast<int64_t>(U64()); }
+  double F64() noexcept { return std::bit_cast<double>(U64()); }
   std::string Str() {
     const uint32_t n = U32();
     if (!Need(n)) {
@@ -136,8 +140,8 @@ struct BinReader {
     const uint32_t w = U32();
     const bool sg = Bool();
     const uint32_t wc = U32();
-    if (!ok || w == 0u || wc == 0u || wc > 4096u || WordCount(w) != wc || pos > data.size() ||
-        static_cast<size_t>(wc) * 8u > data.size() - pos) {
+    if (!ok || w == 0u || wc == 0u || wc > kMaxLogic4Words || WordCount(w) != wc ||
+        !Need(static_cast<size_t>(wc) * 8u)) {
       ok = false;
       return Logic4::Zero(1);
     }
@@ -205,9 +209,11 @@ template <typename Enum, Enum MaxVal>
 }
 
 inline Result<uint32_t> ReadCount(BinReader& r, size_t max_elems = kMaxCacheElements,
-                                  const char* msg = "IR cache element count invalid") {
+                                  const char* msg = "IR cache element count invalid",
+                                  size_t min_elem_bytes = 1u) {
   const uint32_t n = r.U32();
-  if (!r.ok || r.pos > r.data.size() || n > max_elems || n > (r.data.size() - r.pos)) {
+  const size_t step = (min_elem_bytes == 0u) ? 1u : min_elem_bytes;
+  if (!r.ok || r.pos > r.data.size() || n > max_elems || n > (r.data.size() - r.pos) / step) {
     r.ok = false;
     return std::unexpected(Error::Make(ErrorCode::kIo, msg));
   }
@@ -268,6 +274,20 @@ inline std::optional<int64_t> ReadOptI64(BinReader& r) noexcept {
     return std::nullopt;
   }
   return r.I64();
+}
+
+inline void WriteOptF64(BinWriter& w, const std::optional<double>& v) {
+  w.Bool(v.has_value());
+  if (v.has_value()) {
+    w.F64(*v);
+  }
+}
+
+inline std::optional<double> ReadOptF64(BinReader& r) noexcept {
+  if (!r.Bool()) {
+    return std::nullopt;
+  }
+  return r.F64();
 }
 
 inline void WriteOptStr(BinWriter& w, const std::optional<std::string>& v) {
@@ -379,5 +399,12 @@ Status WriteCovergroup(BinWriter& w, const ir::SimCovergroup& cg);
 Result<ir::SimCovergroup> ReadCovergroup(BinReader& r);
 Status WriteConcurrentAssert(BinWriter& w, const ir::SimConcurrentAssert& a);
 Result<ir::SimConcurrentAssert> ReadConcurrentAssert(BinReader& r);
+
+// GLS Timing & Gate/Switch codecs & validation (`ir_cache_gls_gateswitch_codec.cpp`)
+Status WriteGlsTiming(BinWriter& w, const ir::GlsTimingIR& gls);
+Result<ir::GlsTimingIR> ReadGlsTiming(BinReader& r);
+Status WriteGateSwitch(BinWriter& w, const ir::GateSwitchIR& gs);
+Result<ir::GateSwitchIR> ReadGateSwitch(BinReader& r);
+Status ValidateDeserializedGlsAndGateSwitch(const ir::SimDesign& d);
 
 }  // namespace svpp::sim::ir_cache_detail

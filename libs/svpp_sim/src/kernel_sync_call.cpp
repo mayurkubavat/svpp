@@ -47,7 +47,8 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
                        uint64_t now, uint32_t rec_depth, bool switch_scope,
                        std::optional<ObjectId> callee_this,
                        std::span<const ir::HvlKind> override_arg_hvl_kinds = {},
-                       bool args_pre_marshaled = false, SourceLoc call_loc = SourceLoc::Unknown()) {
+                       bool args_pre_marshaled = false, SourceLoc call_loc = SourceLoc::Unknown(),
+                       bool* out_return_slot_escaped = nullptr) {
   const ir::SimSubprogram& sub = design.subprograms[sub_id];
   ScopedDepth depth_guard{self.sync_call_depth};
   flocs.reserve(sub.locals.size());
@@ -158,6 +159,11 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
   }
   if (!shared_cells.empty()) {
     flocs = self.SnapshotEffectiveLocals(flocs, shared_cells);
+  }
+  if (out_return_slot_escaped != nullptr) {
+    *out_return_slot_escaped =
+        (!sub.returns_void && sub.return_slot < shared_cells.size() &&
+         shared_cells[sub.return_slot] != 0u);
   }
   const bool proc_after =
       self.current_proc_.IsValid() && self.current_proc_.Index() < self.procs.size();
@@ -334,9 +340,11 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
   const auto& effective_lvals =
       (override_arg_lvals != nullptr) ? *override_arg_lvals : call.arg_lvals;
   std::vector<Logic4> flocs;
+  bool return_slot_escaped = false;
   if (!RunSyncSubprogram(*this, design, state, call.subprogram_id, call.args, effective_lvals,
                          caller_locals, nullptr, flocs, now, rec_depth, true, callee_this,
-                         override_arg_hvl_kinds, args_pre_marshaled)) {
+                         override_arg_hvl_kinds, args_pre_marshaled, SourceLoc::Unknown(),
+                         &return_slot_escaped)) {
     return EvalVal{.is_string = false, .logic = Logic4::AllX(32)};
   }
   if (sub.returns_void || sub.return_slot >= flocs.size()) {
@@ -361,8 +369,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalPureOrMutatingFunc(
                    .logic = flocs[sub.return_slot],
                    .runtime_hvl_kind = ir::HvlKind::kNone};
   }
+  const Logic4 ret_bits = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed);
   return EvalVal{.is_string = false,
-                 .logic = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed),
+                 .is_fresh_temp_container =
+                     (!return_slot_escaped && ret_hk == ir::HvlKind::kDynArray &&
+                      ret_bits.ToU64().value_or(0) != 0u),
+                 .logic = ret_bits,
                  .runtime_hvl_kind = ret_hk};
 }
 
@@ -454,7 +466,8 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
             } else if (mut_state_for_calls_ != nullptr) {
               CommitBlockingLvalue(
                   design, *mut_state_for_calls_, node.lhs, rhs.logic, locals, now, current_proc_,
-                  rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt, rhs_hk);
+                  rhs.is_string ? std::optional<std::string_view>(rhs.str) : std::nullopt, rhs_hk,
+                  rhs.is_fresh_temp_container);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
@@ -568,7 +581,8 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
               const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
               MutLocalSlot(sub.return_slot, locals) = CloneContainerIfNeeded(
                   rm.hvl_kind, ResolveReceiverHvlKind(design, rv, *node.value), rv.logic,
-                  rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state);
+                  rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state, {},
+                  rv.is_fresh_temp_container);
             } else if (sub.return_is_real) {
               const double dv = EvalValAsDouble(rv);
               MutLocalSlot(sub.return_slot, locals) =

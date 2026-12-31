@@ -1028,10 +1028,60 @@ class HvlHeap {
                      const std::vector<uint8_t>& marked_dyn_arrays,
                      const std::vector<uint8_t>& marked_assoc_arrays) noexcept;
 
-  /// @brief Removes @p pid from all pending semaphore, mailbox, and event wait queues (used by
-  ///        `disable fork`).
+  /// @brief Removes @p pid from all pending semaphore, mailbox, and event wait queues in O(k)
+  ///        using the per-process reverse waiter index (used by `disable fork` / `kill()`).
   /// @param pid Process identifier to cancel from wait queues.
   void CancelWaiter(ProcessId pid) noexcept;
+
+  /// @brief Removes @p pid from all pending IPC wait queues and appends any affected 1-based
+  ///        semaphore handles into @p out_semaphores (if non-null).
+  /// @param pid Process identifier to cancel from wait queues.
+  /// @param out_semaphores Optional output vector receiving affected semaphore handles.
+  void CancelWaiterCollectingSemaphores(ProcessId pid,
+                                        std::vector<uint32_t>* out_semaphores) noexcept;
+
+  /// @brief Registers @p pid as waiting on named event @p handle and updates the reverse index.
+  /// @param handle 1-based event handle.
+  /// @param pid Waiting process identifier.
+  void AddEventWaiter(uint32_t handle, ProcessId pid);
+
+  /// @brief Drains and returns all waiters currently queued on named event @p handle.
+  /// @param handle 1-based event handle.
+  /// @return Vector of previously waiting process identifiers.
+  [[nodiscard]] std::vector<ProcessId> TakeEventWaiters(uint32_t handle);
+
+  /// @brief Appends @p pid to semaphore @p handle's FIFO wait queue (deduplicated) and updates
+  ///        the reverse waiter index.
+  /// @param handle 1-based semaphore handle.
+  /// @param pid Waiting process identifier.
+  /// @param requested Number of keys requested by @p pid.
+  void AddSemaphoreWaiter(uint32_t handle, ProcessId pid, int64_t requested);
+
+  /// @brief Pops the front waiter from semaphore @p handle and removes its reverse-index entry.
+  /// @param handle 1-based semaphore handle.
+  void PopSemaphoreWaiter(uint32_t handle) noexcept;
+
+  /// @brief Appends @p pid to mailbox @p handle's `get()`/`peek()` wait queue (deduplicated).
+  /// @param handle 1-based mailbox handle.
+  /// @param pid Waiting process identifier.
+  void AddMailboxGetWaiter(uint32_t handle, ProcessId pid);
+
+  /// @brief Appends @p pid to mailbox @p handle's `put()` wait queue (deduplicated).
+  /// @param handle 1-based mailbox handle.
+  /// @param pid Waiting process identifier.
+  void AddMailboxPutWaiter(uint32_t handle, ProcessId pid);
+
+  /// @brief Pops the front waiter from mailbox @p handle's `get()` wait queue.
+  /// @param handle 1-based mailbox handle.
+  void PopMailboxGetWaiter(uint32_t handle) noexcept;
+
+  /// @brief Pops the front waiter from mailbox @p handle's `put()` wait queue.
+  /// @param handle 1-based mailbox handle.
+  void PopMailboxPutWaiter(uint32_t handle) noexcept;
+
+  /// @brief Rebuilds the per-process reverse IPC waiter index from all event, semaphore, and
+  ///        mailbox wait queues (called automatically on checkpoint restore).
+  void RebuildWaiterIndex() noexcept;
 
   /// @brief Configures the dynamic HVL memory cap in bytes (`0` = unlimited).
   /// @param max_bytes Maximum allowed estimated heap bytes.
@@ -1074,6 +1124,20 @@ class HvlHeap {
   [[nodiscard]] static uint64_t EstimateValueBytes(const HvlValue& val) noexcept;
 
  private:
+  enum class IpcWaitKind : uint8_t {
+    kEvent,
+    kSemaphore,
+    kMailboxGet,
+    kMailboxPut,
+  };
+  struct WaiterRef {
+    IpcWaitKind kind = IpcWaitKind::kEvent;
+    uint32_t handle = 0;
+    bool operator==(const WaiterRef&) const noexcept = default;
+  };
+  void RegisterWaiterRef(ProcessId pid, WaiterRef ref);
+  void UnregisterWaiterRef(ProcessId pid, WaiterRef ref) noexcept;
+
   // Index 0 in every vector is a dummy sentinel so valid handles are always >= 1 (`0 == null`).
   std::vector<EventSlot> events_;
   std::vector<SemaphoreSlot> semaphores_;
@@ -1084,6 +1148,9 @@ class HvlHeap {
   std::vector<ClassObjectSlot> objects_;
   std::vector<CovergroupInstSlot> covergroups_;
   std::vector<Logic4> local_cells_;
+
+  // Reverse index from `ProcessId::raw` -> active IPC wait queues for O(k) `CancelWaiter`.
+  std::unordered_map<uint32_t, std::vector<WaiterRef>> waiter_index_;
 
   // GC occupancy flags & LIFO free lists for bounded-RSS slot reuse.
   std::vector<uint8_t> object_alive_;

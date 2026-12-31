@@ -1673,6 +1673,39 @@ class Lowerer {
   std::unordered_map<ProcessTemplateKey, ir::TemplateId, ProcessTemplateKeyHash>
       process_template_cache_;
   std::unordered_map<uint32_t, bool> template_pure_subprograms_;
+
+  // Memoized clocking-block and hierarchical/interface member resolution caches (`lower_xmr_hier.cpp`).
+  struct HierMemberCacheEntry {
+    ScopeBinding binding;
+    bool is_nonlocal = false;
+  };
+  struct CachedHierBase {
+    size_t scope_idx = 0u;
+    std::string gen_tail;
+  };
+  struct HierCacheEpoch {
+    size_t scopes = 0u;
+    size_t signals = 0u;
+    size_t pkg_signals = 0u;
+    size_t clockings = 0u;
+    size_t aliases = 0u;
+    bool operator==(const HierCacheEpoch&) const noexcept = default;
+  };
+  [[nodiscard]] HierCacheEpoch CurrentHierCacheEpoch() const noexcept {
+    return {scopes_.size(), design_.signals.size(), pkg_signals_.size(), design_.clockings.size(),
+            design_.gate_switch.aliases.size()};
+  }
+  void ClearHierResolutionCaches() const noexcept {
+    hier_member_binding_cache_.clear();
+    hier_base_cache_.clear();
+  }
+  mutable std::unordered_map<uint32_t, std::unordered_map<std::string, size_t>>
+      clocking_by_scope_name_;
+  mutable size_t clocking_index_size_ = 0u;
+  mutable std::unordered_map<std::string, HierMemberCacheEntry> hier_member_binding_cache_;
+  mutable HierCacheEpoch hier_member_cache_epoch_{};
+  mutable std::unordered_map<std::string, std::optional<CachedHierBase>> hier_base_cache_;
+  mutable HierCacheEpoch hier_base_cache_epoch_{};
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

@@ -528,14 +528,22 @@ void Kernel::Impl::InitGateSwitch(const ir::SimDesign& design) {
 }
 
 void Kernel::Impl::ApplyGateSwitchHookFlags() {
-  if (gate_switch == nullptr || signal_hook_flags_.empty()) {
+  if (gate_switch == nullptr) {
+    net_needs_gate_switch_.clear();
     return;
   }
+  std::vector<uint8_t> new_mask;
+  gate_switch->CollectActiveNets(new_mask);
+  for (size_t ni = 0u; ni < new_mask.size() && ni < net_drivers.size(); ++ni) {
+    const bool was_active = (ni < net_needs_gate_switch_.size() && net_needs_gate_switch_[ni] != 0u);
+    if (!was_active && new_mask[ni] != 0u && (initialized || !net_needs_gate_switch_.empty()))
+      gate_switch->SyncBypassedNetDrivers(NetId(static_cast<uint32_t>(ni)), net_drivers[ni]);
+  }
+  net_needs_gate_switch_ = std::move(new_mask);
+  if (signal_hook_flags_.empty()) return;
   std::vector<SignalId> hooked;
   gate_switch->CollectHookedSignals(hooked);
-  for (SignalId sid : hooked) {
-    SetSignalHookFlag(sid, kHookGlsOrGateSwitch);
-  }
+  for (SignalId sid : hooked) SetSignalHookFlag(sid, kHookGlsOrGateSwitch);
 }
 
 GateSwitchEngine& Kernel::Impl::EnsureGateSwitchEngine(const ir::SimDesign& design) {
@@ -770,10 +778,19 @@ bool Kernel::PutGateSwitchNetDelay(SignalId sig, const ir::DelayTuple& delays, d
 
 std::optional<ir::StrengthBit> Kernel::GetSignalBitStrength(SignalId sig,
                                                             uint32_t bit) const noexcept {
-  if (impl_->gate_switch != nullptr) {
-    return impl_->gate_switch->GetSignalBitStrength(sig, bit);
+  if (impl_->gate_switch == nullptr) return std::nullopt;
+  if (sig.IsValid() && sig.Index() < design_.signals.size()) {
+    const NetId nid = design_.signals[sig.Index()].backing_net;
+    if (nid.IsValid() && nid.Index() < impl_->net_needs_gate_switch_.size() &&
+        impl_->net_needs_gate_switch_[nid.Index()] == 0u) {
+      const auto v = state_.ReadEffective(sig);
+      return (v.has_value() && bit < v->Width())
+                 ? std::optional<ir::StrengthBit>(
+                       ir::StrengthBit::FromBit(v->Bit(bit), ir::DriveStrengthPair{}))
+                 : std::nullopt;
+    }
   }
-  return std::nullopt;
+  return impl_->gate_switch->GetSignalBitStrength(sig, bit);
 }
 
 }  // namespace svpp::sim

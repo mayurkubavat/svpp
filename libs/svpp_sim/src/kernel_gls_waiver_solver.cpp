@@ -366,8 +366,19 @@ void Kernel::Impl::ApplyGlsHookFlags() {
   }
   std::vector<SignalId> hooked;
   gls_timing->CollectHookedSignals(hooked);
+  std::vector<uint8_t> gls_mask;
+  const bool check_batch = (owner_kernel_ != nullptr && !is_batch_ff_proc_.empty());
+  if (check_batch) {
+    gls_mask.assign(signal_hook_flags_.size(), 0u);
+  }
   for (SignalId sid : hooked) {
     SetSignalHookFlag(sid, kHookGlsOrGateSwitch);
+    if (check_batch && sid.IsValid() && sid.Index() < gls_mask.size()) {
+      gls_mask[sid.Index()] = 1u;
+    }
+  }
+  if (check_batch) {
+    DemoteGlsTouchedBatchFfs(owner_kernel_->design_, gls_mask);
   }
 }
 

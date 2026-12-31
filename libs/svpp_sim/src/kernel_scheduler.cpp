@@ -238,8 +238,20 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
 
       // 1b. Re-evaluate level-sensitive `wait (expr)` waiters (IEEE 1800-2023 §9.4.3).
-      if (PollCondWaiters(design, state, now)) {
-        continue;
+      if (!cond_waiters.empty()) {
+        const auto cw_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+        const bool woke = PollCondWaiters(design, state, now);
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.active_clocking_wakeup_ns += static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - cw_t0)
+                  .count());
+          ++phase_stats_.active_clocking_wakeup_calls;
+        }
+        if (woke) {
+          continue;
+        }
       }
 
       // 2. INACTIVE REGION (`#0` resumptions)
@@ -330,8 +342,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       if (!pending_cov_samples.empty()) {
         const auto cov_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                                    : std::chrono::steady_clock::time_point{};
-        std::vector<uint32_t> cov_handles = std::move(pending_cov_samples);
-        pending_cov_samples.clear();
+        std::vector<uint32_t> cov_handles = TakePendingCovSamples();
         const std::vector<ir::IrExprPtr> empty_args;
         const std::vector<Logic4> empty_locals;
         for (uint32_t ch : cov_handles) {
@@ -349,7 +360,18 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         }
       }
       FlushObservedClockingSamples(design, state);
-      FlushObservedClockingWaiters();
+      if (!pending_clocking_event_waiters.empty()) {
+        const auto cw_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                  : std::chrono::steady_clock::time_point{};
+        FlushObservedClockingWaiters();
+        if (phase_profile_enabled_) [[unlikely]] {
+          phase_stats_.active_clocking_wakeup_ns += static_cast<uint64_t>(
+              std::chrono::duration_cast<std::chrono::nanoseconds>(
+                  std::chrono::steady_clock::now() - cw_t0)
+                  .count());
+          ++phase_stats_.active_clocking_wakeup_calls;
+        }
+      }
       if (HasActiveWork() || !inactive_queue.empty() || !nba_signal_queue.empty() ||
           !nba_array_queue.empty() || !nba_event_triggers.empty() || !pending_sva_ticks.empty() ||
           !observed_deferred_asserts.empty() || !pending_clocking_zero_samples.empty()) {
@@ -357,9 +379,18 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
 
       // 3b. REACTIVE / RE-INACTIVE / RE-NBA REGION SET (IEEE 1800-2023 §4.4.2.6–§4.4.2.8)
+      const auto hvl_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                                 : std::chrono::steady_clock::time_point{};
       SVPP_ASSIGN_OR_RETURN(const bool ran_reactive,
                             StepReactiveRegionSet(design, state, now, options.work_dir, slice,
                                                   deltas_this_slice, paused_by_step));
+      if (ran_reactive && phase_profile_enabled_) [[unlikely]] {
+        phase_stats_.active_hvl_exec_ns += static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(
+                std::chrono::steady_clock::now() - hvl_t0)
+                .count());
+        ++phase_stats_.active_hvl_exec_calls;
+      }
       if (pending_stop.has_value() || paused_by_step) {
         break;
       }

@@ -238,7 +238,7 @@ detail::SvaSeqStepResult Kernel::Impl::McEvalCtx::StepSeq(detail::McSeqState& s)
     }
 
     case ir::SvaSeqNode::Kind::kBool: {
-      if (!SvaClockFired(ctx.fired, s.clk)) {
+      if (!ctx.impl.HasFiredSvaClock(s.clk)) {
         res.alive = true;
         return res;
       }
@@ -266,7 +266,7 @@ detail::SvaSeqStepResult Kernel::Impl::McEvalCtx::StepSeq(detail::McSeqState& s)
 
     case ir::SvaSeqNode::Kind::kConcat: {
       const ir::SvaClockEvent rhs_clk = LeadingSeqClock(n->rhs.get(), s.clk);
-      const bool rhs_fired = SvaClockFired(ctx.fired, rhs_clk);
+      const bool rhs_fired = ctx.impl.HasFiredSvaClock(rhs_clk);
       const bool cross_clock = (rhs_clk != s.clk);
       auto mc_eq = [](auto&& self, const McSeqState* a_st, const McSeqState* b_st) -> bool {
         if (a_st == b_st) {
@@ -387,7 +387,7 @@ detail::SvaSeqStepResult Kernel::Impl::McEvalCtx::StepSeq(detail::McSeqState& s)
     }
 
     case ir::SvaSeqNode::Kind::kRepeat: {
-      if (!SvaClockFired(ctx.fired, s.clk)) {
+      if (!ctx.impl.HasFiredSvaClock(s.clk)) {
         res.alive = true;
         return res;
       }
@@ -450,7 +450,7 @@ detail::SvaSeqStepResult Kernel::Impl::McEvalCtx::StepSeq(detail::McSeqState& s)
       }
       if (n->kind == ir::SvaSeqNode::Kind::kThroughout &&
           (n->expr == nullptr ||
-           (SvaClockFired(ctx.fired, s.clk) && !ctx.EvalBool(*n->expr, s.locals)))) {
+           (ctx.impl.HasFiredSvaClock(s.clk) && !ctx.EvalBool(*n->expr, s.locals)))) {
         s.rhs.reset();
         return res;
       }

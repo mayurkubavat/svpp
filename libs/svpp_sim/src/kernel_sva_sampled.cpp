@@ -230,7 +230,7 @@ void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
   if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
     owner_kernel_->hook_->OnAssertionEvent(ev);
   }
-  assertion_events.push_back(std::move(ev));
+  PushAssertionEventBounded(std::move(ev));
 }
 
 void Kernel::Impl::ExecSvaActionStmt(const ir::SimDesign& design, StateBuffer& state,

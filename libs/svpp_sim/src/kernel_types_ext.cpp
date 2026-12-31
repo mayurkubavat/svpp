@@ -778,8 +778,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalCollectionLit(const ir::SimDesign& desig
       }
     }
   }
-  return EvalVal{
-      .is_string = false, .logic = Logic4::FromU64(64u, h, false), .runtime_hvl_kind = clit.kind};
+  return EvalVal{.is_string = false,
+                 .is_fresh_temp_container = (clit.kind == ir::HvlKind::kDynArray && h != 0u),
+                 .logic = Logic4::FromU64(64u, h, false),
+                 .runtime_hvl_kind = clit.kind};
 }
 
 }  // namespace svpp::sim

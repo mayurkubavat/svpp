@@ -183,6 +183,9 @@ struct SvaRuntimeState {
   std::vector<uint8_t> sva_fast_slot_eligible_;
   std::vector<StagedSvaOutcome> sva_staged_outcomes_;
   std::vector<ir::SvaClockEvent> fired_sva_clocks;
+  std::vector<uint32_t> fired_sva_clock_gen_;
+  std::vector<uint8_t> fired_sva_clock_mask_;
+  uint32_t fired_sva_clock_cur_gen_ = 1u;
   std::vector<QueuedSvaMatchCall> pending_sva_match_calls;
   const SvaHistoryRing* active_sva_history_ = nullptr;
   const SvaSampledSnapshot* sva_read_overlay_ = nullptr;
@@ -221,6 +224,53 @@ struct SvaRuntimeState {
     }
     pending_sva_ticks.clear();
   }
+
+  void ClearFiredSvaClocks() noexcept {
+    fired_sva_clocks.clear();
+    if (++fired_sva_clock_cur_gen_ == 0u) {
+      std::fill(fired_sva_clock_gen_.begin(), fired_sva_clock_gen_.end(), 0u);
+      fired_sva_clock_cur_gen_ = 1u;
+    }
+  }
+
+  void RecordFiredSvaClock(SignalId sig, ir::IrEdge edge) {
+    if (!sig.IsValid()) {
+      return;
+    }
+    if (fired_sva_clocks.empty()) {
+      if (++fired_sva_clock_cur_gen_ == 0u) {
+        std::fill(fired_sva_clock_gen_.begin(), fired_sva_clock_gen_.end(), 0u);
+        fired_sva_clock_cur_gen_ = 1u;
+      }
+    }
+    const size_t sidx = sig.Index();
+    if (sidx >= fired_sva_clock_gen_.size()) {
+      fired_sva_clock_gen_.resize(sidx + 1u, 0u);
+      fired_sva_clock_mask_.resize(sidx + 1u, 0u);
+    }
+    const auto bit = static_cast<uint8_t>(1u << (static_cast<uint8_t>(edge) & 7u));
+    if (fired_sva_clock_gen_[sidx] != fired_sva_clock_cur_gen_) {
+      fired_sva_clock_gen_[sidx] = fired_sva_clock_cur_gen_;
+      fired_sva_clock_mask_[sidx] = bit;
+      fired_sva_clocks.push_back(ir::SvaClockEvent{.sig = sig, .edge = edge});
+    } else if ((fired_sva_clock_mask_[sidx] & bit) == 0u) {
+      fired_sva_clock_mask_[sidx] |= bit;
+      fired_sva_clocks.push_back(ir::SvaClockEvent{.sig = sig, .edge = edge});
+    }
+  }
+
+  [[nodiscard]] bool HasFiredSvaClock(const ir::SvaClockEvent& clk) const noexcept {
+    if (!clk.IsValid() || fired_sva_clocks.empty()) {
+      return false;
+    }
+    const size_t sidx = clk.sig.Index();
+    if (sidx >= fired_sva_clock_gen_.size() ||
+        fired_sva_clock_gen_[sidx] != fired_sva_clock_cur_gen_) {
+      return false;
+    }
+    const auto bit = static_cast<uint8_t>(1u << (static_cast<uint8_t>(clk.edge) & 7u));
+    return (fired_sva_clock_mask_[sidx] & bit) != 0u;
+  }
   std::vector<GatedPastSite> gated_past_sites;
   std::unordered_map<uint64_t, std::vector<size_t>> gated_past_by_clock;
   std::unordered_map<const ir::SysFuncIrExpr*, size_t> gated_past_by_node;
@@ -233,7 +283,21 @@ struct SvaRuntimeState {
   uint64_t assertions_covered = 0;
   uint64_t assertions_disabled = 0;
   uint64_t assertions_killed = 0;
+  static constexpr size_t kMaxRetainedNonFailAssertionEvents = 4096u;
+  size_t retained_nonfail_assertion_events_ = 0u;
+  uint64_t dropped_nonfail_assertion_events_ = 0u;
   std::vector<AssertionEvent> assertion_events;
+
+  void PushAssertionEventBounded(AssertionEvent ev) {
+    if (ev.outcome != AssertionOutcome::kFail) {
+      if (retained_nonfail_assertion_events_ >= kMaxRetainedNonFailAssertionEvents) {
+        ++dropped_nonfail_assertion_events_;
+        return;
+      }
+      ++retained_nonfail_assertion_events_;
+    }
+    assertion_events.push_back(std::move(ev));
+  }
 };
 
 }  // namespace svpp::sim::detail

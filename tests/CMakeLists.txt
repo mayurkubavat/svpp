@@ -77,6 +77,16 @@ target_link_libraries(svpp_packed_hvl_test PRIVATE svpp::frontend svpp::sim GTes
 svpp_apply_test_cxx(svpp_packed_hvl_test)
 gtest_discover_tests(svpp_packed_hvl_test)
 
+add_executable(svpp_sim_perf_memory_test sim/svpp_sim_perf_memory_test.cpp)
+target_link_libraries(svpp_sim_perf_memory_test PRIVATE svpp::base svpp::ir svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
+svpp_apply_test_cxx(svpp_sim_perf_memory_test)
+gtest_discover_tests(svpp_sim_perf_memory_test)
+
+add_executable(svpp_ir_cache_gls_gateswitch_test sim/svpp_ir_cache_gls_gateswitch_test.cpp)
+target_link_libraries(svpp_ir_cache_gls_gateswitch_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_ir_cache_gls_gateswitch_test)
+gtest_discover_tests(svpp_ir_cache_gls_gateswitch_test)
+
 add_executable(svpp_sched_force_program_test
   sim/svpp_program_force_release_test.cpp
   sim/svpp_force_clocking_waitorder_test.cpp)

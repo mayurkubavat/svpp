@@ -291,16 +291,12 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                (!sem->waiters.front().proc.IsValid() ||
                 sem->waiters.front().proc.Index() >= procs.size() ||
                 !procs[sem->waiters.front().proc.Index()].IsBlockedOn(ProcWaitKind::kSemaphore))) {
-          sem->waiters.pop_front();
+          hvl_heap.PopSemaphoreWaiter(h);
         }
         if (sem->keys >= n && sem->waiters.empty()) {
           sem->keys -= n;
         } else {
-          const bool already_queued = std::ranges::any_of(
-              sem->waiters, [pid](const SemaphoreSlot::Waiter& w) { return w.proc == pid; });
-          if (!already_queued) {
-            sem->waiters.push_back(SemaphoreSlot::Waiter{.proc = pid, .requested = n});
-          }
+          hvl_heap.AddSemaphoreWaiter(h, pid, n);
           BlockProcess(pid, ProcWaitKind::kSemaphore);
           suspended = true;
         }
@@ -332,9 +328,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           mb->queue.push_back(std::move(hv));
           WakeNextMailboxGetter(*mb);
         } else if (node.method == "put") {
-          if (std::ranges::find(mb->put_waiters, pid) == mb->put_waiters.end()) {
-            mb->put_waiters.push_back(pid);
-          }
+          hvl_heap.AddMailboxPutWaiter(h, pid);
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
           BlockProcess(pid, ProcWaitKind::kMailbox);
@@ -357,9 +351,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                 val.is_string ? std::optional<std::string_view>(val.str) : std::nullopt);
           }
         } else {
-          if (std::ranges::find(mb->get_waiters, pid) == mb->get_waiters.end()) {
-            mb->get_waiters.push_back(pid);
-          }
+          hvl_heap.AddMailboxGetWaiter(h, pid);
           procs[pid.Index()].frames.push_back(
               ExecFrame{.kind = ExecFrame::Kind::kStmt, .stmt = cur_stmt});
           BlockProcess(pid, ProcWaitKind::kMailbox);

@@ -357,6 +357,7 @@ size_t StateBuffer::SyncSignalPlanesFrom(const StateBuffer& src) {
     std::fill(force_val_.begin(), force_val_.end(), 0u);
     std::fill(force_xz_.begin(), force_xz_.end(), 0u);
   }
+  if (sync_force) InvalidateForceBitmap();
   active_force_words_ = src.active_force_words_;
   src.dirty_sigs_.clear();
   src.dirty_sigs_overflow_ = false;
@@ -445,9 +446,7 @@ size_t StateBuffer::SyncAllPlanesFrom(const StateBuffer& src, bool include_array
 }
 
 void StateBuffer::CopySignalPlanesFrom(const StateBuffer& src) {
-  if (this == &src) {
-    return;
-  }
+  if (this == &src) return;
   if (signals_.size() != src.signals_.size() || val_words_.size() != src.val_words_.size()) {
     signals_ = src.signals_;
     val_words_ = src.val_words_;
@@ -461,6 +460,7 @@ void StateBuffer::CopySignalPlanesFrom(const StateBuffer& src) {
       force_val_ = src.force_val_;
       force_xz_ = src.force_xz_;
     }
+    InvalidateForceBitmap();
     active_force_words_ = src.active_force_words_;
     if (dirty_tracking_enabled_) {
       dirty_sig_bits_.assign((signals_.size() + 63u) / 64u, 0ULL);
@@ -487,10 +487,9 @@ void StateBuffer::CopySignalPlanesFrom(const StateBuffer& src) {
       std::memcpy(force_xz_.data(), src.force_xz_.data(), bytes);
     }
   }
+  if (active_force_words_ != 0u || src.active_force_words_ != 0u) InvalidateForceBitmap();
   active_force_words_ = src.active_force_words_;
-  if (dirty_tracking_enabled_) {
-    dirty_sigs_overflow_ = true;
-  }
+  if (dirty_tracking_enabled_) dirty_sigs_overflow_ = true;
 }
 
 void StateBuffer::CopyAllPlanesFrom(const StateBuffer& src) {
@@ -594,6 +593,7 @@ size_t StateBuffer::SyncSelectedSignalPlanesFrom(const StateBuffer& src,
     std::fill(force_val_.begin(), force_val_.end(), 0u);
     std::fill(force_xz_.begin(), force_xz_.end(), 0u);
   }
+  if (sync_force) InvalidateForceBitmap();
   active_force_words_ = src.active_force_words_;
   if (dirty_tracking_enabled_ && synced > 0u) dirty_sigs_overflow_ = true;
   return synced;

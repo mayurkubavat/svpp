@@ -408,7 +408,8 @@ Logic4 Kernel::Impl::CloneEmbeddedStructContainers(const Logic4& bits,
 Logic4 Kernel::Impl::CloneContainerIfNeeded(
     ir::HvlKind dst_hk, ir::HvlKind src_hk, const Logic4& rhs, uint32_t capacity,
     std::optional<std::pair<int64_t, bool>> dst_fixed_bounds, uint32_t depth,
-    std::optional<bool> dst_elem_four_state, std::span<const ir::ClassFieldDim> dst_dims) {
+    std::optional<bool> dst_elem_four_state, std::span<const ir::ClassFieldDim> dst_dims,
+    bool src_is_fresh_temp) {
   if (depth >= 32u || (dst_hk != ir::HvlKind::kAssocArray && dst_hk != ir::HvlKind::kQueue &&
                        dst_hk != ir::HvlKind::kDynArray)) {
     return rhs;
@@ -656,9 +657,23 @@ Logic4 Kernel::Impl::CloneContainerIfNeeded(
       return clone_da(src, true, dst_fixed_bounds ? dst_fixed_bounds->first : 0,
                       dst_fixed_bounds ? dst_fixed_bounds->second : false);
     }
-  } else if (const auto* src = hvl_heap.GetDynArray(src_h)) {
-    return clone_da(src, false, dst_fixed_bounds ? dst_fixed_bounds->first : src->index_lo,
-                    dst_fixed_bounds ? dst_fixed_bounds->second : src->index_descending);
+  } else if (auto* src = hvl_heap.GetDynArray(src_h)) {
+    const int64_t dst_lo = dst_fixed_bounds ? dst_fixed_bounds->first : src->index_lo;
+    const bool dst_desc = dst_fixed_bounds ? dst_fixed_bounds->second : src->index_descending;
+    if (src_is_fresh_temp && depth == 0u) {
+      const ir::HvlKind dst_ek = next_dst_kind(src->elem_kind);
+      const bool eh = src->elem_is_handle || is_container(dst_ek);
+      const bool e4s = (eh || src->elem_string) ? false : dst_elem_four_state.value_or(src->elem_four_state);
+      const bool no_nest = !is_container(src->elem_kind) && !is_container(dst_ek) &&
+                           (src->elem_handle_kinds.empty() || src->elem_handle_offsets.empty());
+      if (no_nest && dst_ek == src->elem_kind && next_queue_cap(src->elem_max_bound) == src->elem_max_bound &&
+          e4s == src->elem_four_state &&
+          src->ExpectedPackedKind() == ComputePackedElemKind(src->elem_width, e4s, src->elem_string, eh, dst_ek,
+                                                             !src->elem_handle_offsets.empty())) {
+        src->index_lo = dst_lo; src->index_descending = dst_desc; return rhs;
+      }
+    }
+    return clone_da(src, false, dst_lo, dst_desc);
   }
   return rhs;
 }

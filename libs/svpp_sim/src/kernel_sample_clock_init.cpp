@@ -515,7 +515,7 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     auto reg_abort = [&](SignalId s) {
       if (s.IsValid() && s.Index() < sva_by_async_abort.size()) {
         auto& vec = sva_by_async_abort[s.Index()];
-        if (std::ranges::find(vec, i) == vec.end()) {
+        if (vec.empty() || vec.back() != i) {
           vec.push_back(i);
         }
       }
@@ -529,7 +529,7 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
     auto reg_abort_arr = [&](ArrayId aid) {
       if (aid.IsValid() && aid.Index() < sva_by_async_abort_array.size()) {
         auto& vec = sva_by_async_abort_array[aid.Index()];
-        if (std::ranges::find(vec, i) == vec.end()) {
+        if (vec.empty() || vec.back() != i) {
           vec.push_back(i);
         }
       }
