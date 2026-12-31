@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <span>
@@ -220,7 +221,8 @@ bool Lowerer::TryExtractFixedRangeDim(const lang::RangeDim& ud, size_t eval_sidx
                                       uint32_t& out_size, int64_t& out_lo, bool& out_desc) const {
   if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
     const int64_t n = EvalStaticI64(*ud.msb, eval_sidx).value_or(0);
-    out_size = static_cast<uint32_t>(std::clamp<int64_t>(n, 0, 1'048'576));
+    out_size = static_cast<uint32_t>(
+        std::clamp<int64_t>(n, 0, static_cast<int64_t>(std::numeric_limits<uint32_t>::max())));
     out_lo = 0;
     out_desc = false;
     return true;
@@ -230,7 +232,8 @@ bool Lowerer::TryExtractFixedRangeDim(const lang::RangeDim& ud, size_t eval_sidx
     const int64_t r = EvalStaticI64(*ud.lsb, eval_sidx).value_or(0);
     const uint64_t diff = (l >= r) ? (static_cast<uint64_t>(l) - static_cast<uint64_t>(r))
                                    : (static_cast<uint64_t>(r) - static_cast<uint64_t>(l));
-    out_size = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
+    constexpr uint64_t kMaxDiff = static_cast<uint64_t>(std::numeric_limits<uint32_t>::max()) - 1u;
+    out_size = static_cast<uint32_t>(std::min<uint64_t>(diff, kMaxDiff) + 1u);
     out_lo = std::min(l, r);
     out_desc = (l > r);
     return true;
@@ -641,34 +644,31 @@ void Lowerer::PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lan
     base_e = ix->base.get();
   }
   uint32_t leaf_w = hn.elem_width;
-  bool leaf_sg = hn.elem_signed;
-  bool leaf_str = hn.elem_is_string;
-  bool leaf_gc = false;
+  bool leaf_sg = hn.elem_signed, leaf_4s = false, leaf_str = hn.elem_is_string, leaf_gc = false;
+  const lang::ResolvedType* leaf_rt = nullptr;
+  std::string leaf_name;
   size_t total_udims = 0u;
   auto apply_sig = [&](SignalId sid) {
-    if (!sid.IsValid() || sid.Index() >= design_.signals.size()) {
-      return;
-    }
+    if (!sid.IsValid() || sid.Index() >= design_.signals.size()) return;
     const ir::SimSignal& s = design_.signals[sid.Index()];
-    leaf_w = s.hvl_elem_width;
-    leaf_sg = s.hvl_elem_signed;
-    leaf_str = s.hvl_elem_is_string;
+    leaf_w = s.hvl_elem_width, leaf_sg = s.hvl_elem_signed, leaf_4s = s.hvl_elem_four_state;
+    leaf_str = s.hvl_elem_is_string, leaf_name = s.name;
     hn.elem_max_bound = s.elem_queue_capacity;
     hn.elem_handle_offsets = s.embedded_handle_offsets;
+    hn.elem_handle_kinds = s.embedded_handle_kinds;
     if (const auto dit = sig_unpacked_dim_count_.find(sid.raw);
-        dit != sig_unpacked_dim_count_.end() && dit->second > 0u) {
+        dit != sig_unpacked_dim_count_.end() && dit->second > 0u)
       total_udims = dit->second;
-    }
-    if (total_udims == 0u && fb != nullptr) {
+    if (total_udims == 0u && fb != nullptr)
       if (const auto dit = fb->static_sig_unpacked_dims.find(sid.raw);
-          dit != fb->static_sig_unpacked_dims.end()) {
+          dit != fb->static_sig_unpacked_dims.end())
         total_udims = dit->second;
-      }
-    }
-    const lang::ResolvedType* rt = FindPkgSignalType(sid);
-    if (rt != nullptr && total_udims == 0u) {
-      total_udims = rt->unpacked_dims.size();
-    }
+    const lang::ResolvedType* rt = FindSignalType(sid);
+    if (rt == nullptr && fb != nullptr)
+      if (const auto sit = fb->static_types.find(s.name); sit != fb->static_types.end())
+        rt = &sit->second;
+    leaf_rt = rt;
+    if (rt != nullptr && total_udims == 0u) total_udims = rt->unpacked_dims.size();
     if (s.class_id.IsValid() || s.covergroup_id.has_value()) {
       leaf_gc = true;
     } else if (rt != nullptr) {
@@ -686,33 +686,38 @@ void Lowerer::PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lan
     }
   };
   auto apply_local = [&](uint32_t slot) {
-    if (fb == nullptr || slot >= fb->slots->size()) {
-      return;
-    }
+    if (fb == nullptr || slot >= fb->slots->size()) return;
     const ir::LocalSlotMeta& lm = (*fb->slots)[slot];
-    leaf_w = lm.hvl_elem_width;
-    leaf_sg = lm.hvl_elem_signed;
-    leaf_str = lm.hvl_elem_is_string;
+    leaf_w = lm.hvl_elem_width, leaf_sg = lm.hvl_elem_signed, leaf_4s = lm.hvl_elem_four_state;
+    leaf_str = lm.hvl_elem_is_string, leaf_name = lm.name;
     hn.elem_max_bound = lm.elem_queue_capacity;
     hn.elem_handle_offsets = lm.embedded_handle_offsets;
-    if (const auto dit = fb->slot_unpacked_dims.find(slot); dit != fb->slot_unpacked_dims.end()) {
+    hn.elem_handle_kinds = lm.embedded_handle_kinds;
+    if (const auto dit = fb->slot_unpacked_dims.find(slot); dit != fb->slot_unpacked_dims.end())
       total_udims = dit->second;
-    }
+    const auto tit = fb->type_by_name.find(lm.name);
+    if (tit != fb->type_by_name.end()) leaf_rt = &tit->second;
     if (lm.class_id.IsValid() || lm.covergroup_id.has_value()) {
       leaf_gc = true;
-    } else if (const auto tit = fb->type_by_name.find(lm.name); tit != fb->type_by_name.end()) {
-      const ir::HvlKind lhk = ClassifyHvlKind(tit->second, {}, sidx);
+    } else if (leaf_rt != nullptr) {
+      const ir::HvlKind lhk = ClassifyHvlKind(*leaf_rt, {}, sidx);
       leaf_gc = IsGcTracedHvlKind(lhk) && lhk != ir::HvlKind::kString;
     }
   };
   auto apply_class_field = [&](const ir::ClassFieldMeta& fm) {
-    leaf_w = fm.elem_width;
-    leaf_sg = fm.elem_signed;
-    leaf_str = fm.hvl_elem_is_string;
+    leaf_w = fm.elem_width, leaf_sg = fm.elem_signed, leaf_4s = fm.four_state;
+    leaf_str = fm.hvl_elem_is_string, leaf_name = fm.name;
     hn.elem_max_bound = fm.elem_queue_capacity;
     hn.elem_handle_offsets = fm.embedded_handle_offsets;
+    hn.elem_handle_kinds = fm.embedded_handle_kinds;
     total_udims = fm.unpacked_dims.size();
     leaf_gc = fm.class_id.IsValid() || fm.hvl_elem_is_handle;
+    if (fm.owner_class.IsValid() && fm.owner_class.Index() < class_field_types_.size())
+      if (const auto cfit = class_field_types_[fm.owner_class.Index()].find(fm.name);
+          cfit != class_field_types_[fm.owner_class.Index()].end()) {
+        leaf_rt = &cfit->second;
+        leaf_4s = leaf_4s || leaf_rt->four_state;
+      }
   };
   if (hil->handle_sig.IsValid()) {
     apply_sig(hil->handle_sig);
@@ -773,6 +778,13 @@ void Lowerer::PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lan
   hn.elem_is_handle = has_deeper || leaf_gc;
   if (has_deeper) {
     hn.elem_handle_offsets.clear();
+    hn.elem_handle_kinds.clear();
+  } else if (!hn.elem_is_handle && !hn.elem_is_string) {
+    if (leaf_rt != nullptr && !leaf_rt->struct_fields.empty()) {
+      hn.elem_default_val = ComputeStructDefaultInit(nullptr, *leaf_rt, sidx, leaf_name);
+    } else if (leaf_4s) {
+      hn.elem_default_val = Logic4::AllX(hn.elem_width, hn.elem_signed);
+    }
   }
 }
 

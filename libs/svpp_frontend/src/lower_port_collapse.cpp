@@ -260,6 +260,56 @@ bool TryWalkWithGenPrefix(const lang::ElaboratedInstance& inst, std::string_view
   return try_unprefixed && WalkDownElab(inst, segs, 0u, false, saw_handle_access, emit);
 }
 
+bool ExprMentionsName(const lang::Expr* e, std::string_view name) noexcept {
+  if (e == nullptr) {
+    return false;
+  }
+  return std::visit(
+      [&](const auto& nd) -> bool {
+        using T = std::decay_t<decltype(nd)>;
+        if constexpr (std::is_same_v<T, lang::IdentExpr>) {
+          return nd.name == name;
+        } else if constexpr (std::is_same_v<T, lang::MemberExpr>) {
+          return nd.member == name || ExprMentionsName(nd.base.get(), name);
+        } else if constexpr (std::is_same_v<T, lang::IndexExpr>) {
+          return ExprMentionsName(nd.base.get(), name) || ExprMentionsName(nd.index.get(), name);
+        } else if constexpr (std::is_same_v<T, lang::SliceExpr>) {
+          return ExprMentionsName(nd.base.get(), name) || ExprMentionsName(nd.lhs.get(), name) ||
+                 ExprMentionsName(nd.rhs.get(), name);
+        } else if constexpr (std::is_same_v<T, lang::UnaryExpr>) {
+          return ExprMentionsName(nd.operand.get(), name);
+        } else if constexpr (std::is_same_v<T, lang::BinaryExpr>) {
+          return ExprMentionsName(nd.lhs.get(), name) || ExprMentionsName(nd.rhs.get(), name);
+        } else if constexpr (std::is_same_v<T, lang::TernaryExpr>) {
+          return ExprMentionsName(nd.cond.get(), name) ||
+                 ExprMentionsName(nd.then_expr.get(), name) ||
+                 ExprMentionsName(nd.else_expr.get(), name);
+        } else {
+          return false;
+        }
+      },
+      e->node);
+}
+
+bool ClockingRefsName(const lang::ElaboratedInstance& inst, std::string_view name) noexcept {
+  for (const lang::ClockingDecl* cb : inst.Clockings()) {
+    if (cb == nullptr) {
+      continue;
+    }
+    for (const lang::EventTerm& ev : cb->event.terms) {
+      if (ExprMentionsName(ev.expr.get(), name) || ExprMentionsName(ev.iff_expr.get(), name)) {
+        return true;
+      }
+    }
+    for (const lang::ClockingSignalDecl& cs : cb->signals) {
+      if (cs.name == name || ExprMentionsName(cs.target_expr.get(), name)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool StructFieldsEqual(std::span<const ir::StructFieldInfo> psig_fields,
                        const std::vector<lang::ResolvedStructField>& port_fields) noexcept {
   if (psig_fields.size() != port_fields.size()) {
@@ -574,7 +624,8 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
       MapHasKeyName(port_collapse_.clocking_inst_signals, ctx.elab, eff_port.name) ||
       MapHasKeyName(port_collapse_.has_strength_or_delay, inst.decl, eff_port.name) ||
       MapHasKeyName(port_collapse_.forced_local_names, inst.decl, eff_port.name) ||
-      MapHasKeyName(port_collapse_.clocking_local_names, inst.decl, eff_port.name)) {
+      MapHasKeyName(port_collapse_.clocking_local_names, inst.decl, eff_port.name) ||
+      ClockingRefsName(inst, eff_port.name)) {
     return false;
   }
 
@@ -647,9 +698,18 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   }
 
   // Direction-specific predicates.
+  const bool psig_has_gen_name = (psig.scope == pctx.scope_id && psig.name != parent_name);
+  const bool parent_in_clocking =
+      port_collapse_.clocking_xmr_leaf_names.contains(parent_name) ||
+      MapHasKeyName(port_collapse_.clocking_inst_signals, pctx.elab, parent_name) ||
+      (psig_has_gen_name &&
+       MapHasKeyName(port_collapse_.clocking_inst_signals, pctx.elab, psig.name)) ||
+      MapHasKeyName(port_collapse_.clocking_local_names, parent_inst.decl, parent_name) ||
+      ClockingRefsName(parent_inst, parent_name) ||
+      (psig_has_gen_name && ClockingRefsName(parent_inst, psig.name));
   if (eff_port.port_dir == lang::PortDir::kInput) {
-    // Input predicate 5: strictly read-only in child.
-    if (ctx.child_non_input_port_writers.contains(eff_port.name) ||
+    // Input predicate 5: strictly read-only in child and not backing a clocking signal/event wire.
+    if (parent_in_clocking || ctx.child_non_input_port_writers.contains(eff_port.name) ||
         MapHasKeyName(port_collapse_.body_written_local_names, inst.decl, eff_port.name) ||
         MapHasKeyName(port_collapse_.child_written_local_names, inst.decl, eff_port.name)) {
       return false;
@@ -681,24 +741,19 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
     }
     // Output predicate 6: parent signal not forced, no XMR/clocking ref, no net delay/strength,
     // no parent-body writer/init/input/inout, and strictly single child output writer.
-    const bool psig_has_gen_name = (psig.scope == pctx.scope_id && psig.name != parent_name);
-    if (port_collapse_.forced_xmr_leaf_names.contains(parent_name) ||
+    if (parent_in_clocking || port_collapse_.forced_xmr_leaf_names.contains(parent_name) ||
         port_collapse_.xmr_written_leaf_names.contains(parent_name) ||
-        port_collapse_.clocking_xmr_leaf_names.contains(parent_name) ||
         MapHasKeyName(port_collapse_.forced_inst_signals, pctx.elab, parent_name) ||
         MapHasKeyName(port_collapse_.xmr_written_inst_signals, pctx.elab, parent_name) ||
-        MapHasKeyName(port_collapse_.clocking_inst_signals, pctx.elab, parent_name) ||
         (psig_has_gen_name &&
          (MapHasKeyName(port_collapse_.forced_inst_signals, pctx.elab, psig.name) ||
-          MapHasKeyName(port_collapse_.xmr_written_inst_signals, pctx.elab, psig.name) ||
-          MapHasKeyName(port_collapse_.clocking_inst_signals, pctx.elab, psig.name))) ||
+          MapHasKeyName(port_collapse_.xmr_written_inst_signals, pctx.elab, psig.name))) ||
         HasPortDelayToken(psig.loc) ||
         MapHasKeyName(port_collapse_.has_strength_or_delay, parent_inst.decl, parent_name) ||
         pctx.signals_with_init.contains(parent_name) ||
         (psig_has_gen_name && pctx.signals_with_init.contains(psig.name)) ||
         MapHasKeyName(port_collapse_.forced_local_names, parent_inst.decl, parent_name) ||
-        MapHasKeyName(port_collapse_.body_written_local_names, parent_inst.decl, parent_name) ||
-        MapHasKeyName(port_collapse_.clocking_local_names, parent_inst.decl, parent_name)) {
+        MapHasKeyName(port_collapse_.body_written_local_names, parent_inst.decl, parent_name)) {
       return false;
     }
     for (const lang::ElaboratedSignal& pp : parent_inst.Ports()) {

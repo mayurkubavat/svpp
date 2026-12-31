@@ -264,7 +264,7 @@ TEST(SvppSchedForceProgramTest, Clocking1StepSkews_ActiveNba) {
         #1;
         $display("T6 dout=%0h", dout);
         #1;
-        $display("T7 din=%0h sk=%0h dout=%0h", cb.din, cb.din_sk, dout);
+        $strobe("T7 din=%0h sk=%0h dout=%0h", cb.din, cb.din_sk, dout);
         cb.dout <= ##2 8'hEE;
         @(cb);
         @(cb);

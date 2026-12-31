@@ -976,6 +976,27 @@ class Lowerer {
       const lang::Expr* cur, std::span<const lang::Expr* const> nodes,
       std::span<const std::string_view> chain, std::optional<size_t> sidx,
       const LocalFrameBuilder* fb) const;
+  struct UninstantiatedIfaceMemberInfo {
+    lang::ResolvedType leaf_rt;
+    std::vector<lang::ResolvedUnpackedDim> udims;
+    bool is_string = false;
+  };
+  [[nodiscard]] const lang::ResolvedType* InferCallReturnStructType(
+      const lang::CallExpr& call, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<uint32_t> TryResolveHierarchicalSubprogram(
+      const lang::MemberExpr& mem, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<UninstantiatedIfaceMemberInfo> TryResolveUninstantiatedIfaceMember(
+      const lang::Expr& base_expr, std::string_view member_name, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerMemberBitsCall(
+      const lang::Expr& arg, const lang::MemberExpr& mem, std::optional<size_t> sidx,
+      const LocalFrameBuilder* fb, SourceLoc loc) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerSingleEvalConstArrayIndex(
+      const lang::IndexExpr& node, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, SourceLoc loc);
+  void TryEmitMixedArrayInnerFixedInit(size_t ctx_idx, SignalId sid,
+                                       const std::vector<lang::ResolvedUnpackedDim>& eff_udims,
+                                       const lang::ResolvedType& sig_type, SourceLoc loc);
   std::optional<StructFieldChain> TryResolveStructMemberChain(const lang::Expr& expr,
                                                               std::optional<size_t> sidx,
                                                               const LocalFrameBuilder* fb) const;
@@ -1706,6 +1727,8 @@ class Lowerer {
   mutable HierCacheEpoch hier_member_cache_epoch_{};
   mutable std::unordered_map<std::string, std::optional<CachedHierBase>> hier_base_cache_;
   mutable HierCacheEpoch hier_base_cache_epoch_{};
+  mutable std::unordered_map<uint32_t, lang::ResolvedType> sub_return_type_cache_;
+  mutable std::deque<lang::ResolvedType> cached_cast_struct_types_;
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

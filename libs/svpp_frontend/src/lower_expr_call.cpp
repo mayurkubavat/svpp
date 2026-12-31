@@ -251,6 +251,13 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       return std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = std::make_unique<ir::RandomizeIrExpr>(std::move(re)), .loc = loc});
     }
+    if (const auto hier_sub = TryResolveHierarchicalSubprogram(*mem, sidx, fb);
+        hier_sub.has_value()) {
+      ir::FuncCallIrExpr fc{.subprogram_id = *hier_sub};
+      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*hier_sub, node.args, node.arg_names, sidx, fb,
+                                                pkg_ctx, loc, fc.args, fc.arg_lvals));
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(fc), .loc = loc});
+    }
     const bool is_hier_scope_call =
         ResolveHierarchicalScopeTarget(*mem->base, sidx, fb).has_value();
     if (!is_hier_scope_call) {

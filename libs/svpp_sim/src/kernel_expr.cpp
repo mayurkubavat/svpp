@@ -373,7 +373,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             const ir::HvlKind lk = ResolveReceiverHvlKind(design, l, *node.lhs);
             const ir::HvlKind rk = ResolveReceiverHvlKind(design, r, *node.rhs);
             if (auto ceq = EvalContainerEquality(
-                    node.op, lk, rk, static_cast<uint32_t>(l.logic.ToU64().value_or(0)),
+                    state, node.op, lk, rk, static_cast<uint32_t>(l.logic.ToU64().value_or(0)),
                     static_cast<uint32_t>(r.logic.ToU64().value_or(0)));
                 ceq.has_value()) {
               return scalar(std::move(*ceq));

@@ -513,12 +513,14 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
           if (scopes_[*sidx].elab != nullptr) {
             for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals()) {
               if (es.name == sig.name) {
-                total_udims =
-                    std::max(total_udims, es.unpacked_dims.size() + es.type.unpacked_dims.size());
-                if (idx_depth <= es.unpacked_dims.size())
-                  nested_hk = dim_to_hvl(es.unpacked_dims[idx_depth - 1u].kind);
-                if (idx_depth < es.unpacked_dims.size())
-                  next_hk = dim_to_hvl(es.unpacked_dims[idx_depth].kind);
+                const size_t n1 = es.unpacked_dims.size(), n2 = es.type.unpacked_dims.size();
+                total_udims = std::max(total_udims, n1 + n2);
+                auto dk = [&](size_t i) {
+                  return dim_to_hvl(i < n1 ? es.unpacked_dims[i].kind
+                                           : es.type.unpacked_dims[i - n1].kind);
+                };
+                if (idx_depth <= n1 + n2) nested_hk = dk(idx_depth - 1u);
+                if (idx_depth < n1 + n2) next_hk = dk(idx_depth);
                 break;
               }
             }
@@ -612,10 +614,10 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       });
     }
   }
-  if (auto p2d = TryLower2dPackedOrArrayParamRval(node, sidx, fb, pkg_ctx, expr.loc);
-      p2d.has_value()) {
+  if (auto ca_r = TryLowerSingleEvalConstArrayIndex(node, sidx, fb, pkg_ctx, expr.loc))
+    return std::move(*ca_r);
+  if (auto p2d = TryLower2dPackedOrArrayParamRval(node, sidx, fb, pkg_ctx, expr.loc))
     return std::move(*p2d);
-  }
   // Bit-select on a packed vector (`target[i]`, `r[0]`, `gnt[0]`).
   return LowerPackedBitSelect(node, sidx, fb, pkg_ctx, expr.loc);
 }
@@ -772,9 +774,7 @@ const ir::SimClassDef* Lowerer::ResolveIndexExprClassDef(const lang::IndexExpr& 
         const auto& fm = base_cls->fields[fit->second];
         const size_t nd = fm.unpacked_dims.empty() ? 1u : fm.unpacked_dims.size();
         if (depth == nd) {
-          if (const auto* c = resolve_elem(fm.hvl_kind, fm.class_id)) {
-            return c;
-          }
+          if (const auto* c = resolve_elem(fm.hvl_kind, fm.class_id)) return c;
         }
       }
     }

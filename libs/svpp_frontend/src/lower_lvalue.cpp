@@ -303,8 +303,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           return make_idx_lv(
               ir::HvlIndexLval{
                   .handle_sig = sfit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+              sig.covergroup_id);
         }
       }
       if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, ix->base->loc);
@@ -318,8 +319,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           return make_idx_lv(
               ir::HvlIndexLval{
                   .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+              sig.covergroup_id);
         }
       }
     }
@@ -336,8 +338,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             return make_idx_lv(
                 ir::HvlIndexLval{
                     .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-                sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string,
-                sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+                sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+                sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+                sig.covergroup_id);
           }
         }
       }
@@ -363,8 +366,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           return make_idx_lv(
               ir::HvlIndexLval{
                   .handle_sig = stit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+              sig.covergroup_id);
         }
       }
       if (unqualified) {
@@ -374,8 +378,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           return make_idx_lv(
               ir::HvlIndexLval{
                   .handle_sig = *lsid, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+              sig.covergroup_id);
         }
       }
       if (unqualified && current_class_.IsValid()) {
@@ -388,8 +393,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
           return make_idx_lv(
               ir::HvlIndexLval{
                   .handle_sig = sfit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string, sig.class_id,
-              sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+              sig.covergroup_id);
         }
         if (const auto fit = cdef.field_index.find(hid->name);
             fit != cdef.field_index.end() &&
@@ -412,8 +418,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             return make_idx_lv(
                 ir::HvlIndexLval{
                     .handle_sig = *b.signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-                sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string,
-                sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+                sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+                sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+                sig.covergroup_id);
           }
         }
       }
@@ -426,8 +433,9 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             return make_idx_lv(
                 ir::HvlIndexLval{
                     .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-                sig.hvl_elem_width, sig.hvl_elem_signed, false, sig.hvl_elem_is_string,
-                sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real, sig.covergroup_id);
+                sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
+                sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
+                sig.covergroup_id);
           }
         }
       }

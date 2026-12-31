@@ -727,6 +727,11 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBitsCall(const lang::CallE
       }
     }
   }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&arg.node); mem != nullptr) {
+    if (auto res = TryLowerMemberBitsCall(arg, *mem, sidx, fb, loc); res.has_value()) {
+      return res;
+    }
+  }
   return std::nullopt;
 }
 

@@ -242,6 +242,83 @@ void Kernel::Impl::EvalCombinationalIntoLog(const ir::SimDesign& design, const S
 
 namespace {
 
+// IEEE 1800-2023 §21.2.1.2 & Table 21-3 octal formatting (3-bit groups, x/X/z/Z).
+std::string FormatOctal(const Logic4& v, bool trim_zeros) {
+  const uint32_t digits = std::max<uint32_t>(1u, (v.Width() + 2u) / 3u);
+  std::string s;
+  s.reserve(digits);
+  for (uint32_t n = digits; n-- > 0;) {
+    uint32_t val = 0;
+    uint32_t x_cnt = 0;
+    uint32_t z_cnt = 0;
+    uint32_t active = 0;
+    for (uint32_t b = 0; b < 3u; ++b) {
+      const uint32_t bit_idx = n * 3u + b;
+      if (bit_idx >= v.Width()) {
+        continue;
+      }
+      ++active;
+      const Bit4 bit = v.Bit(bit_idx);
+      if (bit == Bit4::kOne)
+        val |= (1u << b);
+      else if (bit == Bit4::kX)
+        ++x_cnt;
+      else if (bit == Bit4::kZ)
+        ++z_cnt;
+    }
+    if (x_cnt > 0u) {
+      s.push_back((x_cnt == active) ? 'x' : 'X');
+    } else if (z_cnt > 0u) {
+      s.push_back((z_cnt == active) ? 'z' : 'Z');
+    } else {
+      s.push_back(static_cast<char>('0' + val));
+    }
+  }
+  if (!trim_zeros) {
+    return s;
+  }
+  size_t pos = 0;
+  while (pos + 1u < s.size() && s[pos] == '0') {
+    ++pos;
+  }
+  return s.substr(pos);
+}
+
+// IEEE 1800-2023 §21.2.1.4 unformatted 2-state (`%u`/`%U`) and 4-state (`%z`/`%Z`) binary data.
+void AppendLittleEndianU32(std::string& out, uint32_t word) {
+  out.push_back(static_cast<char>(word & 0xFFu));
+  out.push_back(static_cast<char>((word >> 8u) & 0xFFu));
+  out.push_back(static_cast<char>((word >> 16u) & 0xFFu));
+  out.push_back(static_cast<char>((word >> 24u) & 0xFFu));
+}
+
+void AppendUnformattedBinary(std::string& out, const Logic4& v, bool four_state) {
+  const uint32_t words = std::max<uint32_t>(1u, (v.Width() + 31u) / 32u);
+  for (uint32_t w = 0u; w < words; ++w) {
+    uint32_t aval = 0u;
+    uint32_t bval = 0u;
+    for (uint32_t b = 0u; b < 32u; ++b) {
+      const uint32_t idx = w * 32u + b;
+      if (idx >= v.Width()) {
+        break;
+      }
+      const Bit4 bit = v.Bit(idx);
+      if (bit == Bit4::kOne) {
+        aval |= (1u << b);
+      } else if (four_state && bit == Bit4::kZ) {
+        bval |= (1u << b);
+      } else if (four_state && bit == Bit4::kX) {
+        aval |= (1u << b);
+        bval |= (1u << b);
+      }
+    }
+    AppendLittleEndianU32(out, aval);
+    if (four_state) {
+      AppendLittleEndianU32(out, bval);
+    }
+  }
+}
+
 // IEEE 1800-2023 §21.2.1.7. The low byte is the last character. A null byte
 // occupies a space, except that an explicit field width strips leading nulls.
 std::string FormatPackedString(const Logic4& value, bool trim) {
@@ -371,8 +448,17 @@ std::string Kernel::Impl::FormatDisplayArgs(const ir::SimDesign& design, const S
         case 'x':
           out += apply_pad(FormatHex(arg.logic, has_width), false);
           break;
+        case 'o':
+          out += apply_pad(FormatOctal(arg.logic, has_width), false);
+          break;
         case 'b':
           out += apply_pad(FormatBinary(arg.logic, has_width), false);
+          break;
+        case 'u':
+          AppendUnformattedBinary(out, arg.logic, /*four_state=*/false);
+          break;
+        case 'z':
+          AppendUnformattedBinary(out, arg.logic, /*four_state=*/true);
           break;
         case 't':
           out += FormatTimeDisplay(design, arg, now, has_width, field_width, has_prec, prec);

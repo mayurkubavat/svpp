@@ -212,6 +212,20 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
       return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
     }
 
+    if (const auto hier_sub = TryResolveHierarchicalSubprogram(*mem, sidx, fb);
+        hier_sub.has_value()) {
+      ir::TaskCallIrStmt tc;
+      tc.subprogram_id = *hier_sub;
+      const std::vector<lang::ExprPtr> empty_args;
+      const std::vector<std::string> empty_names;
+      if (auto ar = LowerOrderedCallArgs(*hier_sub, empty_args, empty_names, sidx, fb, pkg_ctx,
+                                         expr.loc, tc.args, tc.arg_lvals);
+          !ar.has_value()) {
+        return std::unexpected(std::move(ar).error());
+      }
+      return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(tc), .loc = expr.loc});
+    }
+
     const bool is_hier_scope_call =
         ResolveHierarchicalScopeTarget(*mem->base, sidx, fb).has_value();
     if (is_hier_scope_call) {

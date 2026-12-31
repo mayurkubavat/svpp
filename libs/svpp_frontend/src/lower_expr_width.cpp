@@ -138,6 +138,9 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
       if (const auto sit = pkg_signals_.find("$unit"); sit != pkg_signals_.end()) {
         if (const auto it = sit->second.find(name);
             it != sit->second.end() && it->second.IsValid()) {
+          if (const auto* prt = FindPkgSignalType(it->second); prt != nullptr) {
+            return OuterPackedDimFromType(*prt);
+          }
           const ir::SimSignal& meta = design_.signals[it->second.Index()];
           return OuterPackedDim{
               .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
@@ -153,6 +156,9 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
     }
     if (const auto sit = pkg_signals_.find(pname); sit != pkg_signals_.end()) {
       if (const auto it = sit->second.find(name); it != sit->second.end() && it->second.IsValid()) {
+        if (const auto* prt = FindPkgSignalType(it->second); prt != nullptr) {
+          return OuterPackedDimFromType(*prt);
+        }
         const ir::SimSignal& meta = design_.signals[it->second.Index()];
         return OuterPackedDim{
             .elem_width = 1u, .dim_lsb = meta.lsb, .dim_descending = (meta.msb >= meta.lsb)};
@@ -228,6 +234,18 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
         }
       }
       if (sidx.has_value() && *sidx < scopes_.size()) {
+        if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx); gctx != nullptr) {
+          const bool has_exact_sig =
+              !gctx->prefix.empty() &&
+              scopes_[*sidx].signals.contains(JoinHierPath(gctx->prefix, bid->name));
+          if (!has_exact_sig && gctx->params.contains(bid->name)) {
+            if (const auto gpit = gctx->param_types.find(bid->name);
+                gpit != gctx->param_types.end()) {
+              return OuterPackedDimFromType(gpit->second);
+            }
+            return OuterPackedDim{.elem_width = 1u, .dim_lsb = 0, .dim_descending = true};
+          }
+        }
         if (const auto sig = LookupScopeSignal(*sidx, bid->name); sig.has_value()) {
           const ir::SimSignal& meta = design_.signals[sig->Index()];
           if (meta.fixed_array_size > 0u || IsDynHvlKind(meta.hvl_kind)) {
@@ -354,6 +372,13 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
     return OuterPackedDim{};
   }
 
+  if (const auto* call = std::get_if<lang::CallExpr>(&base.node); call != nullptr) {
+    if (const auto* rt = InferCallReturnStructType(*call, sidx, fb); rt != nullptr) {
+      return OuterPackedDimFromType(*rt);
+    }
+    return OuterPackedDim{};
+  }
+
   if (std::holds_alternative<lang::IndexExpr>(base.node)) {
     size_t index_depth = 0u;
     const lang::Expr* cur = &base;
@@ -465,6 +490,12 @@ OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optio
             dim.has_value()) {
           return *dim;
         }
+      }
+      return OuterPackedDim{};
+    }
+    if (const auto* rcall = std::get_if<lang::CallExpr>(&cur->node); rcall != nullptr) {
+      if (const auto* rt = InferCallReturnStructType(*rcall, sidx, fb); rt != nullptr) {
+        return apply_indexed(*rt, 0u);
       }
       return OuterPackedDim{};
     }

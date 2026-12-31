@@ -36,6 +36,7 @@ add_library(
   src/kernel_state_lval.cpp
   src/kernel_out_lval.cpp
   src/clocking_runtime.cpp
+  src/kernel_clocking_arrays.cpp
   src/kernel_expr.cpp
   src/kernel_expr_4state.cpp
   src/kernel_expr_inside_container.cpp

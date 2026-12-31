@@ -357,6 +357,8 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
           }
           w.Bool(n->is_shallow_copy);
           w.U64(n->default_arg_mask);
+          w.I32(n->fixed_index_lo);
+          w.Bool(n->fixed_index_descending);
         } else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>>) {
           if (n == nullptr) {
             return std::unexpected(Error::Make(ErrorCode::kUnsupportedConstruct,
@@ -538,6 +540,8 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       }
       hn.is_shallow_copy = r.Bool();
       hn.default_arg_mask = r.U64();
+      hn.fixed_index_lo = r.I32();
+      hn.fixed_index_descending = r.Bool();
       e->node = std::make_unique<ir::HvlNewIrExpr>(std::move(hn));
       break;
     }

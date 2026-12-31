@@ -50,7 +50,7 @@ inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStr
 /// @brief Computes the compile-time 64-bit FNV-1a structural layout fingerprint for `.ircache`.
 ///
 /// Folds `kIrCacheSchemaVersion`, core IR structure sizes (`SimSignal`, `SimArray`,
-/// `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`, `GlsTimingIR`, `UdpDefIR`,
+/// `SimClockingBlock`, `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`, `GlsTimingIR`, `UdpDefIR`,
 /// `UdpInstanceIR`, `SpecifyPathIR`, `TimingCheckIR`, `GateSwitchIR`, `SwitchPrimitiveIR`,
 /// `PullPrimitiveIR`, `NetAliasIR`, `NetStrengthDelayIR`, `DriverStrengthDelayIR`,
 /// `ArrayElemNetBridgeIR`), maximum enum enumerators (`HvlKind`, `SysFuncKind`, `DpiTypeKind`,
@@ -69,6 +69,7 @@ inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStr
   mix_u64(static_cast<uint64_t>(kIrCacheSchemaVersion));
   mix_u64(static_cast<uint64_t>(sizeof(ir::SimSignal)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::SimArray)));
+  mix_u64(static_cast<uint64_t>(sizeof(ir::SimClockingBlock)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::LocalSlotMeta)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::SubprogramArgMeta)));
   mix_u64(static_cast<uint64_t>(sizeof(ir::IrExpr)));

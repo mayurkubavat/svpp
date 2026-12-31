@@ -402,7 +402,21 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     ProcessId proc = ProcessId::Invalid();
     uint64_t wait_gen = 0;
   };
+  struct ExprEventWaiter {
+    ProcessId proc = ProcessId::Invalid();
+    uint64_t wait_gen = 0;
+    const ir::IrExpr* expr = nullptr;
+    ir::IrEdge edge = ir::IrEdge::kLevel;
+    const ir::IrExpr* iff_expr = nullptr;
+    Logic4 prev_val = Logic4::Zero(1);
+    std::string prev_str;
+    bool prev_is_string = false;
+  };
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+  std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_sig_;
+  std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_arr_;
+  std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_clocking_;
+  std::vector<std::shared_ptr<ExprEventWaiter>> expr_event_waiters_always_poll_;
   std::vector<ProcessId> cond_waiters;  ///< Suspended `wait (expr)` processes (IEEE §9.4.3).
   std::vector<std::vector<CondWaiterSub>> cond_waiters_by_sig_;
   std::vector<std::vector<CondWaiterSub>> cond_waiters_by_arr_;
@@ -1170,8 +1184,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
     if (!clocking_sampled_values.empty() &&
         (clocking_sampled_dirty ||
-         preponed_clocking_sampled_values.size() != clocking_sampled_values.size())) {
+         preponed_clocking_sampled_values.size() != clocking_sampled_values.size() ||
+         preponed_clocking_sampled_arrays.size() != clocking_sampled_arrays.size())) {
       preponed_clocking_sampled_values = clocking_sampled_values;
+      preponed_clocking_sampled_arrays = clocking_sampled_arrays;
       preponed_clocking_has_sampled = clocking_has_sampled;
       clocking_sampled_dirty = false;
     }
@@ -1203,6 +1219,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void ClearPreponedAuxState() noexcept {
     preponed_string_signals.clear();
     preponed_clocking_sampled_values.clear();
+    preponed_clocking_sampled_arrays.clear();
     preponed_clocking_has_sampled.clear();
     clocking_sampled_dirty = true;
     preponed_queues_.clear();
@@ -1590,6 +1607,98 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::vector<uint64_t> active_hdl_mirror_eval_;
   uint32_t hdl_mirror_eval_depth_ = 0u;
 
+  // Clocking unpacked-array & expression-event runtime (`kernel_clocking_arrays.cpp`)
+  struct ClockingArrHistory {
+    ArrayId arr = ArrayId::Invalid();
+    uint64_t max_skew = 0;
+    std::deque<std::pair<uint64_t, std::vector<Logic4>>> entries;
+  };
+  struct PendingCycleArrayDrive {
+    SignalId clk_sig = SignalId::Invalid();
+    ir::IrEdge clk_edge = ir::IrEdge::kPosedge;
+    const ir::IrExpr* clk_iff = nullptr;
+    uint64_t remaining_cycles = 0;
+    uint64_t output_skew = 0;
+    std::vector<NbaArrayWrite> writes;
+  };
+  bool track_clocking_arr_history = false;
+  std::vector<ClockingArrHistory> tracked_clocking_arr_history;
+  std::unordered_map<uint32_t, size_t> arr_to_clocking_history;
+  std::vector<std::unordered_map<std::string, std::vector<Logic4>>> clocking_sampled_arrays;
+  std::vector<std::unordered_map<std::string, std::vector<Logic4>>> preponed_clocking_sampled_arrays;
+  std::vector<std::unordered_map<std::string_view, ArrayId>> scope_array_by_name;
+  std::unordered_map<uint32_t, std::vector<PendingCycleArrayDrive>> pending_cycle_array_drives_by_clk_;
+
+  [[nodiscard]] ArrayId LookupScopeArray(ScopeId scope, std::string_view name) const noexcept {
+    if (!scope.IsValid() || scope.Index() >= scope_array_by_name.size()) {
+      return ArrayId::Invalid();
+    }
+    const auto& m = scope_array_by_name[scope.Index()];
+    if (const auto it = m.find(name); it != m.end()) {
+      return it->second;
+    }
+    return ArrayId::Invalid();
+  }
+  void InitClockingArrayRuntime(const ir::SimDesign& design);
+  void ResetClockingArrayRuntimeOnRestore();
+  void RecordClockingArrayHistory(uint64_t t, const StateBuffer& st);
+  [[nodiscard]] std::optional<std::vector<Logic4>> LookupClockingArrayHistory(ArrayId arr,
+                                                                              uint64_t now,
+                                                                              uint64_t skew) const;
+  void SampleClockingBlockArrays(const ir::SimDesign& design, const StateBuffer& state,
+                                 const StateBuffer& prep, uint32_t cb_idx, uint64_t now,
+                                 bool& needs_zero_sample);
+  void FlushObservedClockingArraySamples(const ir::SimDesign& design, const StateBuffer& state,
+                                         uint32_t cb_idx);
+  EvalVal MaterializeLogicVecAsDynArray(const ir::SimDesign& design, ArrayId aid,
+                                        const std::vector<Logic4>& elems);
+  std::optional<EvalVal> TryEvalClockingOrVifArrayRead(const ir::SimDesign& design,
+                                                       const StateBuffer& state,
+                                                       ScopeId target_scope,
+                                                       const ir::ObjFieldReadIrExpr& rd,
+                                                       uint64_t now);
+  bool CommitClockingOrVifWholeArrayWrite(const ir::SimDesign& design, StateBuffer& state,
+                                          ScopeId target_scope, const ir::ObjFieldLval& target,
+                                          const Logic4& rhs, ir::HvlKind rhs_hvl_kind,
+                                          const std::vector<Logic4>& locals, uint64_t now,
+                                          ProcessId driver, bool is_nba, uint64_t delay_ticks);
+  [[nodiscard]] ArrayId ResolveClockingArray(const ir::SimClockingBlock& cb,
+                                             const std::string& name) const noexcept;
+  void ScheduleNbaContainerHandleToSimArray(const ir::SimDesign& design, ArrayId ra,
+                                            size_t start_dim, uint32_t prefix_linear,
+                                            const Logic4& src_handle, ir::HvlKind src_hvl_kind,
+                                            std::vector<NbaArrayWrite>& arr_q);
+  bool CommitOrScheduleVifArrayIndexWrite(const ir::SimDesign& design, StateBuffer* state,
+                                          const StateBuffer& ro_state,
+                                          const ir::HvlIndexLval& target, const Logic4& rhs,
+                                          const std::vector<Logic4>& locals, uint64_t now,
+                                          ProcessId driver, bool is_nba, uint64_t delay_ticks,
+                                          ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
+  void AdvancePendingCycleArrayDrives(const ir::SimDesign& design, const StateBuffer& state,
+                                      SignalId sig, Bit4 old_lsb, Bit4 new_lsb, uint64_t now);
+  bool TryScheduleIntraCycleVifArrayDrive(const ir::SimDesign& design, const StateBuffer& state,
+                                          const ir::AssignIrStmt& stmt, const Logic4& rhs,
+                                          ir::HvlKind rhs_hvl_kind,
+                                          const std::vector<Logic4>& locals, uint64_t now,
+                                          uint64_t cycles);
+  void IndexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                            std::shared_ptr<ExprEventWaiter> w, const std::vector<Logic4>& locals,
+                            uint64_t now);
+  void ReindexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                              std::shared_ptr<ExprEventWaiter> w, uint64_t now);
+  void RegisterExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state, ProcessId pid,
+                               const ir::DynamicSensitivity& dev,
+                               const std::vector<Logic4>& locals, uint64_t now);
+  void CheckExprEventWaitersForSignal(SignalId sig);
+  void CheckExprEventWaitersForArray(ArrayId arr);
+  void CheckExprEventWaitersForClocking(uint32_t cb_idx);
+  bool PollAlwaysExprEventWaiters(const ir::SimDesign& design, const StateBuffer& state,
+                                  uint64_t now);
+  bool EvalOneExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                              ExprEventWaiter& w, uint64_t now);
+  bool CheckExprEventWaiterVec(const ir::SimDesign& design, const StateBuffer& state, uint64_t now,
+                               std::vector<std::shared_ptr<ExprEventWaiter>>& vec);
+
   // Clocking runtime (`clocking_runtime.cpp`)
   [[nodiscard]] SignalId LookupScopeSignal(ScopeId scope, std::string_view name) const noexcept {
     if (!scope.IsValid() || scope.Index() >= scope_signal_by_name.size()) {
@@ -1658,7 +1767,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                    const ir::ObjFieldLval& target, const Logic4& rhs,
                                    const std::vector<Logic4>& locals, uint64_t now,
                                    ProcessId driver, bool is_nba,
-                                   std::optional<std::string_view> rhs_str = std::nullopt);
+                                   std::optional<std::string_view> rhs_str = std::nullopt,
+                                   uint64_t delay_ticks = 0u,
+                                   ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
   void ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuffer& state,
                                const ir::AssignIrStmt& stmt, const Logic4& rhs,
                                const std::vector<Logic4>& locals, uint64_t now, ProcessId driver);
@@ -2012,8 +2123,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                 const ir::HvlNewIrExpr& ne, const std::vector<Logic4>& locals,
                                 uint64_t now, uint32_t rec_depth);
   void ReportNullHandleDeref(std::string_view op, std::string_view member, SourceLoc loc);
-  std::optional<Logic4> EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk, ir::HvlKind rk,
-                                              uint32_t lh, uint32_t rh, uint32_t depth = 0u);
+  std::optional<Logic4> EvalContainerEquality(const StateBuffer& state, ir::IrBinaryOp op,
+                                              ir::HvlKind lk, ir::HvlKind rk, uint32_t lh,
+                                              uint32_t rh, uint32_t depth = 0u);
   std::optional<EvalVal> EvalStringBuiltinMethod(const ir::SimDesign& design,
                                                  const StateBuffer& state, const EvalVal& recv,
                                                  const ir::HvlMethodCallIrExpr& mc,
@@ -2513,6 +2625,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::vector<NbaSignalWrite> nba_signal_queue;
     std::vector<NbaArrayWrite> nba_array_queue;
     std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+    std::vector<std::shared_ptr<ExprEventWaiter>> expr_event_waiters;
     std::map<uint64_t, TimeSlot> time_wheel;
     HvlHeap hvl_heap;
 
@@ -2538,11 +2651,16 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   };
 
   void WriteExtendedCheckpointSection(void* writer_ptr, const void* stbl_ptr) const;
+  void WriteExprEventWaitersSection(void* writer_ptr, const void* stbl_ptr) const;
   [[nodiscard]] static Status ReadExtendedCheckpointSectionStaged(void* reader_ptr,
                                                                   const void* stbl_ptr,
                                                                   const ir::SimDesign& design,
                                                                   StagedCheckpoint& staged,
                                                                   uint32_t ckpt_version);
+  [[nodiscard]] static Status ReadExprEventWaitersSectionStaged(void* reader_ptr,
+                                                                const void* stbl_ptr,
+                                                                const ir::SimDesign& design,
+                                                                StagedCheckpoint& staged);
   static void ReconstructLegacyWaitKinds(StagedCheckpoint& staged) noexcept;
 
   // X-Propagation engine (`kernel_xprop*.cpp`)

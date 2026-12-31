@@ -151,7 +151,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNew(const ir::SimDesign& design,
     return mk_handle(h);
   }
   if (ne.kind == ir::HvlKind::kDynArray) {
-    return EvalHvlNewDynArray(design, state, ne, locals, now, rec_depth);
+    EvalVal res = EvalHvlNewDynArray(design, state, ne, locals, now, rec_depth);
+    if (ne.fixed_index_lo != 0 || ne.fixed_index_descending) {
+      const auto h = static_cast<uint32_t>(res.logic.ToU64().value_or(0));
+      if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
+        da->index_lo = ne.fixed_index_lo;
+        da->index_descending = ne.fixed_index_descending;
+      }
+    }
+    return res;
   }
   if (ne.is_shallow_copy && ne.kind == ir::HvlKind::kClassObject) {
     return EvalShallowCopyObject(design, state, ne, locals, now, rec_depth);

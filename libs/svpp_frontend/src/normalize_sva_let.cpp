@@ -96,6 +96,17 @@ const LetDef* LookupLet(const std::vector<LetScope>& stack, std::string_view nam
   return nullptr;
 }
 
+bool IsLabelOrPatternKeyColon(const std::vector<Token>& out) noexcept {
+  if (out.empty()) {
+    return true;
+  }
+  if (IsDeclBoundaryPrev(out)) {
+    return true;
+  }
+  const TokenKind prev = out.back().kind;
+  return prev == TokenKind::kTickLBrace || prev == TokenKind::kLBrace || prev == TokenKind::kComma;
+}
+
 std::vector<Token> ExpandLetTokens(const std::vector<Token>& in,
                                    const std::vector<LetScope>& scope_stack,
                                    const std::unordered_map<std::string, LetScope>& pkg_lets,
@@ -205,7 +216,8 @@ std::vector<Token> ExpandLetTokens(const std::vector<Token>& in,
       }
     }
     if (!after_dot && in[i].kind == TokenKind::kIdent) {
-      const bool is_label = (i + 1u < in.size() && in[i + 1u].kind == TokenKind::kColon);
+      const bool is_label = (i + 1u < in.size() && in[i + 1u].kind == TokenKind::kColon &&
+                             !out.empty() && IsLabelOrPatternKeyColon(out));
       if (!is_label) {
         if (const LetDef* def = LookupLet(scope_stack, in[i].text); def != nullptr) {
           const bool has_call = (i + 1u < in.size() && in[i + 1u].kind == TokenKind::kLParen);
@@ -408,7 +420,8 @@ void ExpandAllLetDecls(std::vector<Token>& toks) {
       }
     }
     if (!after_dot && t.kind == TokenKind::kIdent) {
-      const bool is_label = (i + 1u < toks.size() && toks[i + 1u].kind == TokenKind::kColon);
+      const bool is_label = (i + 1u < toks.size() && toks[i + 1u].kind == TokenKind::kColon &&
+                             IsLabelOrPatternKeyColon(out));
       if (!is_label) {
         if (const LetDef* def = LookupLet(scopes, t.text); def != nullptr) {
           const bool has_call = (i + 1u < toks.size() && toks[i + 1u].kind == TokenKind::kLParen);

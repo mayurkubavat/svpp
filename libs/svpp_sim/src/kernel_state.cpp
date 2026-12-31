@@ -21,24 +21,17 @@ namespace svpp::sim {
 using namespace detail;
 
 void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
-  if (!track_clocking_history) {
-    return;
-  }
+  RecordClockingArrayHistory(t, st);
+  if (!track_clocking_history) return;
   for (ClockingSigHistory& entry : tracked_clocking_history) {
     const auto v = st.ReadEffective(entry.sig);
-    if (!v.has_value()) {
-      continue;
-    }
+    if (!v.has_value()) continue;
     auto& hist = entry.entries;
-    if (!hist.empty() && hist.back().first == t) {
-      hist.back().second = *v;
-    } else if (hist.empty() || !EvalCaseEq(hist.back().second, *v, false).IsTrue()) {
+    if (!hist.empty() && hist.back().first == t) hist.back().second = *v;
+    else if (hist.empty() || !EvalCaseEq(hist.back().second, *v, false).IsTrue())
       hist.emplace_back(t, *v);
-    }
     const uint64_t cutoff = (t >= entry.max_skew) ? (t - entry.max_skew) : 0u;
-    while (hist.size() >= 2u && hist[1].first <= cutoff) {
-      hist.pop_front();
-    }
+    while (hist.size() >= 2u && hist[1].first <= cutoff) hist.pop_front();
   }
 }
 
@@ -62,25 +55,18 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
   const Logic4* val_ptr = &new_val;
   if (!exact) {
     sized_buf = ResizeForAssign(new_val, meta.width, meta.is_signed);
-    if (!meta.four_state) {
-      sized_buf = sized_buf.ToTwoState();
-    }
+    if (!meta.four_state) sized_buf = sized_buf.ToTwoState();
     val_ptr = &sized_buf;
   }
   if (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid() &&
       (sig.Index() >= signal_hook_flags_.size() ||
        (signal_hook_flags_[sig.Index()] & kHookGlsOrGateSwitch) != 0u)) {
     const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
-    if (InterceptGateSwitchDirectWrite(state, sig, *val_ptr, driver, cur_now)) {
-      return;
-    }
+    if (InterceptGateSwitchDirectWrite(state, sig, *val_ptr, driver, cur_now)) return;
   }
-  Logic4 prev;
-  Logic4 cur;
+  Logic4 prev, cur;
   const auto changed = CommitOrInterceptGls(design, state, sig, *val_ptr, prev, cur, driver);
-  if (!changed.has_value() || !*changed) {
-    return;
-  }
+  if (!changed.has_value() || !*changed) return;
   OnSignalChanged(sig, prev, cur, driver);
 }
 
@@ -88,9 +74,7 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
                                         NetId net_id, DriverId drv_id, const Logic4& slice_val,
                                         ProcessId driver) {
   const ir::SimNet& net = design.nets[net_id.Index()];
-  if (drv_id.Index() >= net.drivers.size()) {
-    return;
-  }
+  if (drv_id.Index() >= net.drivers.size()) return;
   const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
   net_drivers[net_id.Index()][drv_id.Index()] = ResizeForAssign(slice_val, slot.width, false);
 
@@ -445,7 +429,13 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
         }
       }
       dynamic_waiters[sidx] = std::move(remaining);
+    }
+    if ((cur_hflags & kHookDynamicWaiterOrAssignForce) != 0u) {
+      if (sidx < expr_waiters_by_sig_.size() && !expr_waiters_by_sig_[sidx].empty()) {
+        CheckExprEventWaitersForSignal(sig);
+      }
       if (dynamic_waiters[sidx].empty() && sidx < signal_hook_flags_.size() &&
+          (sidx >= expr_waiters_by_sig_.size() || expr_waiters_by_sig_[sidx].empty()) &&
           (sidx >= proc_assign_fanout.size() || proc_assign_fanout[sidx].empty()) &&
           (sidx >= force_fanout.size() || force_fanout[sidx].empty()) &&
           (hdl_mirror_by_src_sig_.empty() || !hdl_mirror_by_src_sig_.contains(sig.raw))) {
@@ -577,6 +567,8 @@ void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
   }
   if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty())
     MarkCondWaitersDirtyForArray(arr);
+  if (arr.Index() < expr_waiters_by_arr_.size() && !expr_waiters_by_arr_[arr.Index()].empty())
+    CheckExprEventWaitersForArray(arr);
   if (!active_hdl_mirrors_.empty() && owner_kernel_ != nullptr)
     PropagateHdlMirrorsOnArrayChange(owner_kernel_->design_, owner_kernel_->state_, arr, linear_idx);
 }

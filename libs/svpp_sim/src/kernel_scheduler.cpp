@@ -237,11 +237,14 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
         continue;
       }
 
-      // 1b. Re-evaluate level-sensitive `wait (expr)` waiters (IEEE 1800-2023 §9.4.3).
-      if (!cond_waiters.empty()) {
+      // 1b. Re-evaluate level-sensitive `wait (expr)` & always-polled expression event waiters.
+      if (!cond_waiters.empty() || !expr_event_waiters_always_poll_.empty()) {
         const auto cw_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                                   : std::chrono::steady_clock::time_point{};
-        const bool woke = PollCondWaiters(design, state, now);
+        bool woke = PollCondWaiters(design, state, now);
+        if (PollAlwaysExprEventWaiters(design, state, now)) {
+          woke = true;
+        }
         if (phase_profile_enabled_) [[unlikely]] {
           phase_stats_.active_clocking_wakeup_ns += static_cast<uint64_t>(
               std::chrono::duration_cast<std::chrono::nanoseconds>(
@@ -396,6 +399,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
       }
       if (ran_reactive) {
         (void)PollCondWaiters(design, state, now);
+        (void)PollAlwaysExprEventWaiters(design, state, now);
         continue;
       }
 

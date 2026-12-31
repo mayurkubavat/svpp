@@ -652,6 +652,7 @@ void Kernel::Impl::RebuildSignalHookFlags(const ir::SimDesign& design) {
       f |= kHookEventCovOrClocking;
     }
     if ((i < dynamic_waiters.size() && !dynamic_waiters[i].empty()) ||
+        (i < expr_waiters_by_sig_.size() && !expr_waiters_by_sig_[i].empty()) ||
         (i < proc_assign_fanout.size() && !proc_assign_fanout[i].empty()) ||
         (i < force_fanout.size() && !force_fanout[i].empty())) {
       f |= kHookDynamicWaiterOrAssignForce;

@@ -525,8 +525,17 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
           bool non_lvalue = false;
           if (cit->second.expr == nullptr) {
             // Implicit `.name` or `.*` connection.
-            SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0, expected_w,
-                                                          port.loc, slices));
+            const ScopeContext& pctx = scopes_[*parent_ctx_idx];
+            const bool is_parent_sig = pctx.inout_aliases.contains(port.name) ||
+                                       LookupScopeSignal(*parent_ctx_idx, port.name).has_value();
+            if (!is_parent_sig && vcs_compat_ops_ &&
+                (LookupScopeParam(*parent_ctx_idx, port.name) != nullptr ||
+                 (pctx.elab != nullptr && pctx.elab->FindEnumConstant(port.name) != nullptr))) {
+              non_lvalue = true;
+            } else {
+              SVPP_RETURN_IF_ERROR(ResolveParentInoutByName(*parent_ctx_idx, port.name, 0,
+                                                            expected_w, port.loc, slices));
+            }
           } else {
             SVPP_RETURN_IF_ERROR(ResolveParentInoutExpr(*parent_ctx_idx, *cit->second.expr, 0,
                                                         expected_w, slices,
@@ -724,6 +733,14 @@ bool Lowerer::HasPortDelayToken(SourceLoc name_loc) const noexcept {
     }
   }
   return false;
+}
+
+uint32_t Lowerer::AddBlockLocalSlot(LocalFrameBuilder& fb, const lang::VarDecl& lv,
+                                    const lang::ResolvedType& lrt, uint32_t total_udims,
+                                    std::optional<size_t> sidx) {
+  return AddTypedLocalSlot(fb, lv.name, lv.type, lv.unpacked_dims, lrt,
+                           ComputeStructDefaultInit(&lv.type, lrt, sidx, lv.name), total_udims,
+                           sidx);
 }
 
 }  // namespace svpp::frontend::detail

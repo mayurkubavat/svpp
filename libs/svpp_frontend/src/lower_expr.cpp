@@ -236,6 +236,45 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
           }
           if (sidx.has_value() && node.package_scope.empty()) {
             const ScopeContext& ctx = scopes_[*sidx];
+            // Inside an active generate block, an exact block-local binding shadows outer
+            // genvars, while the block's genvars/localparams shadow outer module-level signals.
+            if (const lang::GenerateContext* gctx = ActiveGenCtxForScope(*sidx); gctx != nullptr) {
+              if (!gctx->prefix.empty()) {
+                const std::string exact = JoinHierPath(gctx->prefix, node.name);
+                if (const auto sit = ctx.signals.find(exact); sit != ctx.signals.end()) {
+                  return std::make_unique<ir::IrExpr>(
+                      ir::IrExpr{.node = ir::SignalReadExpr{.signal = sit->second}, .loc = expr.loc});
+                }
+                if (const auto ait = ctx.arrays.find(exact); ait != ctx.arrays.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ArrayReadExpr{.array = ait->second, .indices = {}},
+                      .loc = expr.loc});
+                }
+                if (const auto cit = ctx.child_scopes.find(exact); cit != ctx.child_scopes.end()) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ScopeHandleIrExpr{.interface_scope =
+                                                        scopes_[cit->second].scope_id},
+                      .loc = expr.loc});
+                }
+              }
+              if (const auto gpit = gctx->params.find(node.name); gpit != gctx->params.end()) {
+                if (const auto* lv = std::get_if<Logic4>(&gpit->second)) {
+                  return std::make_unique<ir::IrExpr>(
+                      ir::IrExpr{.node = ir::ConstExpr{.value = *lv}, .loc = expr.loc});
+                }
+                if (const auto* sv = std::get_if<std::string>(&gpit->second)) {
+                  return std::make_unique<ir::IrExpr>(
+                      ir::IrExpr{.node = ir::StringConstExpr{.value = *sv}, .loc = expr.loc});
+                }
+                if (const auto* rv = std::get_if<double>(&gpit->second)) {
+                  return std::make_unique<ir::IrExpr>(ir::IrExpr{
+                      .node = ir::ConstExpr{
+                          .value = Logic4::FromU64(64, std::bit_cast<uint64_t>(*rv), false),
+                          .is_real = true},
+                      .loc = expr.loc});
+                }
+              }
+            }
             // `inout` aliased port -> read directly from parent physical net(s)!
             if (const auto ait = ctx.inout_aliases.find(node.name);
                 ait != ctx.inout_aliases.end()) {

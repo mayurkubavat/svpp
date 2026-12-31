@@ -299,8 +299,9 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                                               now)) {
               continue;
             }
+            bool handled = false;
             if (const auto* ofr = std::get_if<ir::ObjFieldReadIrExpr>(&dev.target_expr->node);
-                ofr != nullptr && ofr->obj_expr != nullptr) {
+                ofr != nullptr && ofr->obj_expr != nullptr && ofr->clocking_name.empty()) {
               const EvalVal base =
                   EvalExpr(design, state, *ofr->obj_expr, procs[pid.Index()].locals, now, 0);
               const auto raw_h = static_cast<uint32_t>(base.logic.ToU64().value_or(0));
@@ -311,6 +312,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                   if (const SignalId sid = LookupScopeSignal(ScopeId(raw_h - 1u), ofr->field_name);
                       sid.IsValid()) {
                     RegisterDynamicWaiter(pid, sid, dev.edge, dev.iff_expr.get());
+                    handled = true;
                   }
                 }
               } else if (detail::CanBeClassObjectKind(rkind) && !base.is_string && !base.is_real) {
@@ -324,6 +326,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                     if (hvl_heap.GetEvent(ev_h) != nullptr) {
                       hvl_heap.AddEventWaiter(ev_h, pid);
                     }
+                    handled = true;
                   }
                 }
               }
@@ -335,7 +338,11 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                 if (hvl_heap.GetEvent(ev_h) != nullptr) {
                   hvl_heap.AddEventWaiter(ev_h, pid);
                 }
+                handled = true;
               }
+            }
+            if (!handled) {
+              RegisterExprEventWaiter(design, state, pid, dev, procs[pid.Index()].locals, now);
             }
           }
           suspended = true;
@@ -686,6 +693,97 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
       },
       cur_stmt->node);
   return st;
+}
+
+bool Kernel::Impl::EvalOneExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                                          ExprEventWaiter& w, uint64_t now) {
+  auto& impl = *this;
+  const ProcessId pid = w.proc;
+  if (!pid.IsValid() || pid.Index() >= impl.procs.size() ||
+      impl.procs[pid.Index()].wait_gen != w.wait_gen ||
+      !impl.procs[pid.Index()].IsBlockedOn(ProcWaitKind::kEvent) || w.expr == nullptr)
+    return false;
+  const ObjectId saved_this = impl.current_this_;
+  const ProcessId saved_proc = impl.current_proc_;
+  const auto* saved_locals_base = impl.current_locals_base_;
+  auto* saved_caller_locals = impl.caller_locals_for_calls_;
+  auto* saved_shared_cells = impl.current_shared_cells_;
+  const auto* saved_local_metas = impl.current_local_metas_;
+  const auto* saved_ref_bindings = impl.active_ref_bindings_;
+
+  const bool sp_valid = saved_proc.IsValid() && saved_proc.Index() < impl.procs.size();
+  const bool sl_from_p = sp_valid && saved_locals_base == &impl.procs[saved_proc.Index()].locals;
+  const bool sc_from_p = sp_valid && saved_caller_locals == &impl.procs[saved_proc.Index()].locals;
+  const bool ss_from_p =
+      sp_valid && saved_shared_cells == &impl.procs[saved_proc.Index()].shared_local_cells;
+  const bool sr_from_p =
+      sp_valid && saved_ref_bindings == impl.ActiveRefBindingsForProc(saved_proc);
+
+  std::vector<Logic4> w_locals = impl.procs[pid.Index()].locals;
+  std::vector<uint32_t> w_shared = impl.procs[pid.Index()].shared_local_cells;
+  std::vector<std::optional<RefBinding>> w_refs;
+  if (const auto* rb = impl.ActiveRefBindingsForProc(pid); rb != nullptr) w_refs = *rb;
+
+  impl.current_proc_ = pid;
+  impl.current_this_ = impl.procs[pid.Index()].current_this;
+  impl.current_locals_base_ = &w_locals;
+  impl.caller_locals_for_calls_ = &w_locals;
+  impl.current_shared_cells_ = &w_shared;
+  impl.current_local_metas_ = impl.ActiveLocalMetasForProc(design, pid);
+  impl.active_ref_bindings_ = w_refs.empty() ? nullptr : &w_refs;
+
+  const ScopedTemplateContext tmpl_guard(
+      impl,
+      (pid.Index() < design.processes.size()) ? design.ProcessSigTable(design.processes[pid.Index()])
+                                              : std::span<const SignalId>{},
+      (pid.Index() < design.processes.size()) ? design.ProcessArrTable(design.processes[pid.Index()])
+                                              : std::span<const ArrayId>{});
+  const EvalVal cur = impl.EvalExpr(design, state, *w.expr, w_locals, now, 0u);
+
+  if (pid.Index() < impl.procs.size()) {
+    impl.procs[pid.Index()].locals = std::move(w_locals);
+    impl.procs[pid.Index()].shared_local_cells = std::move(w_shared);
+  }
+  impl.current_proc_ = saved_proc;
+  impl.current_this_ = saved_this;
+  impl.current_locals_base_ = sl_from_p ? &impl.procs[saved_proc.Index()].locals : saved_locals_base;
+  impl.caller_locals_for_calls_ =
+      sc_from_p ? &impl.procs[saved_proc.Index()].locals : saved_caller_locals;
+  impl.current_shared_cells_ =
+      ss_from_p ? &impl.procs[saved_proc.Index()].shared_local_cells : saved_shared_cells;
+  impl.current_local_metas_ = saved_local_metas;
+  impl.active_ref_bindings_ =
+      sr_from_p ? impl.ActiveRefBindingsForProc(saved_proc) : saved_ref_bindings;
+
+  const bool changed = (cur.is_string || w.prev_is_string)
+                           ? (cur.is_string != w.prev_is_string || cur.str != w.prev_str)
+                           : (w.prev_val != cur.logic);
+  if (!changed) return false;
+
+  const Bit4 old_lsb = w.prev_val.Bit(0);
+  const Bit4 new_lsb = cur.logic.Bit(0);
+  w.prev_val = cur.logic;
+  w.prev_str = cur.str;
+  w.prev_is_string = cur.is_string;
+
+  if (w.edge != ir::IrEdge::kLevel && !MatchesEdge(w.edge, old_lsb, new_lsb)) return false;
+  if (w.iff_expr != nullptr && !impl.EvalEventIffGuard(design, state, w.iff_expr, now, pid))
+    return false;
+  if (pid.Index() >= impl.procs.size() || impl.procs[pid.Index()].wait_gen != w.wait_gen ||
+      !impl.procs[pid.Index()].IsBlockedOn(ProcWaitKind::kEvent))
+    return false;
+  if (w.edge != ir::IrEdge::kLevel && IsAmbiguousEdge(w.edge, old_lsb, new_lsb))
+    impl.procs[pid.Index()].pending_ambiguous_edge = true;
+  else
+    impl.procs[pid.Index()].pending_definite_edge = true;
+  if (impl.procs[pid.Index()].last_deferred_assert_time == now &&
+      pid.Index() < design.processes.size()) {
+    const auto pk = design.processes[pid.Index()].kind;
+    if (pk == ir::SimProcessKind::kAlways || pk == ir::SimProcessKind::kAlwaysComb ||
+        pk == ir::SimProcessKind::kAlwaysFf || pk == ir::SimProcessKind::kAlwaysLatch)
+      impl.FlushDeferredAssertionsForProcess(pid);
+  }
+  return impl.WakeBlockedProcess(pid);
 }
 
 }  // namespace svpp::sim

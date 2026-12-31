@@ -416,6 +416,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
         return recv_from_sim_array(*hb.array, hb.type);
       else if (hb.signal)
         return recv_from_sig(*hb.signal, hb.type ? hb.type : FindSignalType(*hb.signal));
+      if (auto info = TryResolveUninstantiatedIfaceMember(*mem->base, mem->member, sidx, fb)) {
+        const auto* lrt = &owned_types_.emplace_back(std::move(info->leaf_rt));
+        ForeachReceiver r{.resolved = true, .leaf_is_string = info->is_string, .leaf_rt = lrt,
+                          .leaf_width = lrt->width, .leaf_msb = lrt->msb, .leaf_lsb = lrt->lsb};
+        for (const auto& rd : info->udims) push_resolved_udim(r.udims, rd);
+        return r;
+      }
       return {};
     }
     if (const auto* call = std::get_if<lang::CallExpr>(&e->node); call && call->callee) {
@@ -576,11 +583,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     FinalizeForeachDimSpecs(recv, dim_specs);
 
   auto all_fixed_iter = [&]() {
-    if (dim_specs.size() < node.loop_vars.size())
-      return false;
+    if (dim_specs.size() < node.loop_vars.size()) return false;
     for (size_t d = 0u; d < effective_ndims; ++d)
-      if (!dim_specs[d].has_fixed_bounds)
-        return false;
+      if (!dim_specs[d].has_fixed_bounds) return false;
     return true;
   };
   ir::IrExprPtr arr_e;
@@ -647,8 +652,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       const auto& lm = (*fb->slots)[lr->slot];
       const auto tit = fb->type_by_name.find(lm.name);
       ForeachReceiver fr{.resolved = true,
-                         .leaf_is_string = lm.hvl_elem_is_string ||
-                                           (lm.hvl_kind == ir::HvlKind::kString),
+                         .leaf_is_string = lm.hvl_elem_is_string || lm.hvl_kind == ir::HvlKind::kString,
                          .leaf_rt = tit != fb->type_by_name.end() ? &tit->second : nullptr,
                          .leaf_width = lm.width,
                          .leaf_msb = static_cast<int32_t>(lm.width) - 1};
@@ -657,16 +661,13 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
     }
   }
   if (dim_specs.size() < node.loop_vars.size()) {
-    if (dim_specs.empty())
-      return std::unexpected(Error::Make(
-          ErrorCode::kElaboration,
-          "foreach target is not an array or iterable type (IEEE 1800-2023 §12.7.3)", loc));
-    return std::unexpected(Error::Make(
-        ErrorCode::kElaboration,
-        fmt::format("foreach specifies {} loop variables, exceeding array's {} dimension(s) "
-                    "(IEEE 1800-2023 §12.7.3)",
-                    node.loop_vars.size(), dim_specs.size()),
-        loc));
+    const std::string msg =
+        dim_specs.empty()
+            ? "foreach target is not an array or iterable type (IEEE 1800-2023 §12.7.3)"
+            : fmt::format("foreach specifies {} loop variables, exceeding array's {} dimension(s) "
+                          "(IEEE 1800-2023 §12.7.3)",
+                          node.loop_vars.size(), dim_specs.size());
+    return std::unexpected(Error::Make(ErrorCode::kElaboration, msg, loc));
   }
   if (effective_ndims == 0u)
     return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = ir::NopStmt{}, .loc = loc});
@@ -772,17 +773,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
   for (size_t rd = effective_ndims; rd > 0u; --rd) {
     const size_t d = rd - 1u;
     const auto& ls = lslots[d];
-    if (!ls.slot)
-      continue;
+    if (!ls.slot) continue;
     const ForeachDimSpec& ds = dim_specs[d];
     if (ds.kind == ir::HvlKind::kAssocArray) {
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr c1, build_coll_at(d));
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr c2, build_coll_at(d));
       cur_body = WrapAssocForeachStmt(
-          BuildAssocForeachIterCall(std::move(c1), "first", *ls.slot, ls.w, ls.sgn, ls.hk, ls.cid,
-                                    loc),
-          BuildAssocForeachIterCall(std::move(c2), "next", *ls.slot, ls.w, ls.sgn, ls.hk, ls.cid,
-                                    loc),
+          BuildAssocForeachIterCall(std::move(c1), "first", *ls.slot, ls.w, ls.sgn, ls.hk, ls.cid, loc),
+          BuildAssocForeachIterCall(std::move(c2), "next", *ls.slot, ls.w, ls.sgn, ls.hk, ls.cid, loc),
           std::move(cur_body), loc);
     } else if (ds.has_fixed_bounds) {
       cur_body = BuildFixedForeachFor(*ls.slot, ds.left, ds.right, std::move(cur_body), loc);
@@ -791,10 +789,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerForeachStmt(const lang::ForeachStmt& node,
       cur_body = BuildIndexForeachFor(*ls.slot, std::move(coll), std::move(cur_body), loc);
     }
   }
-  return cache_slot
-             ? BuildForeachCacheBlock(*cache_slot, cache_hk, std::move(arr_e), std::move(cur_body),
-                                      loc)
-             : std::move(cur_body);
+  return cache_slot ? BuildForeachCacheBlock(*cache_slot, cache_hk, std::move(arr_e),
+                                             std::move(cur_body), loc)
+                    : std::move(cur_body);
 }
 
 }  // namespace svpp::frontend::detail

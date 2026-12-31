@@ -347,6 +347,8 @@ struct HvlNewIrExpr {
   std::optional<Logic4> elem_default_val;     ///< Optional field-wise default element value.
   bool is_shallow_copy = false;               ///< True for IEEE 1800-2023 §8.12 `new src_obj`.
   uint64_t default_arg_mask = 0;              ///< Bit i set iff `args[i]` came from callee default.
+  int32_t fixed_index_lo = 0;                 ///< Lowest declared index bound for fixed-dim arrays.
+  bool fixed_index_descending = false;        ///< True when fixed-dim index range is descending.
 };
 
 /// @brief Method invocation expression on an HVL handle (class, string, queue, assoc array, etc.).

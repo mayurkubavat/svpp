@@ -87,6 +87,20 @@ target_link_libraries(svpp_ir_cache_gls_gateswitch_test PRIVATE svpp::frontend s
 svpp_apply_test_cxx(svpp_ir_cache_gls_gateswitch_test)
 gtest_discover_tests(svpp_ir_cache_gls_gateswitch_test)
 
+add_executable(svpp_frontend_types_arrays_ieee_test sim/svpp_frontend_types_arrays_ieee_test.cpp)
+target_link_libraries(svpp_frontend_types_arrays_ieee_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+if(SVPP_HAS_FC4SC)
+  target_link_libraries(svpp_frontend_types_arrays_ieee_test PRIVATE svpp::fc4sc)
+  target_compile_definitions(svpp_frontend_types_arrays_ieee_test PRIVATE SVPP_HAS_FC4SC=1)
+endif()
+svpp_apply_test_cxx(svpp_frontend_types_arrays_ieee_test)
+gtest_discover_tests(svpp_frontend_types_arrays_ieee_test)
+
+add_executable(svpp_clocking_events_fmt_ieee_test sim/svpp_clocking_events_fmt_ieee_test.cpp)
+target_link_libraries(svpp_clocking_events_fmt_ieee_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_clocking_events_fmt_ieee_test)
+gtest_discover_tests(svpp_clocking_events_fmt_ieee_test)
+
 add_executable(svpp_sched_force_program_test
   sim/svpp_program_force_release_test.cpp
   sim/svpp_force_clocking_waitorder_test.cpp)

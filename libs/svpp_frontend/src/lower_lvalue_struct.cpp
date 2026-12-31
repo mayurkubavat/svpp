@@ -41,6 +41,25 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   std::unique_ptr<ir::TaggedMemberCheck> tag_check;
   const std::vector<lang::ResolvedStructField>* fields = nullptr;
   const lang::ResolvedType* root_rt = InferBaseStructType(*cur, sidx, fb);
+  // Reject unindexed or partially-indexed packed arrays of packed structs (`arr.field`,
+  // `arr2[i].field`) while allowing fully-indexed elements (`arr[i].field`, `arr2[i][j].field`).
+  if (root_rt != nullptr && !root_rt->packed_dims.empty()) {
+    size_t idx_depth = 0u;
+    const lang::Expr* base_e = cur;
+    for (;;) {
+      const auto* cc = std::get_if<lang::CastExpr>(&base_e->node);
+      if (cc == nullptr || cc->target_type != "const" || cc->operand == nullptr) break;
+      base_e = cc->operand.get();
+    }
+    while (const auto* cix = std::get_if<lang::IndexExpr>(&base_e->node)) {
+      ++idx_depth;
+      base_e = cix->base.get();
+    }
+    const size_t urank = ComputeExprUnpackedRank(*base_e, sidx, fb);
+    if (idx_depth != urank + root_rt->packed_dims.size()) {
+      root_rt = nullptr;
+    }
+  }
   if (root_rt == nullptr || root_rt->struct_fields.empty()) {
     // Multi-hop class-handle -> scalar struct member chain (`obj.cfg.a`, `a.b.s.field`,
     // `a.static_b.s.field`, inherited base-class struct fields).
@@ -144,27 +163,35 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
     std::ranges::reverse(idxs);
     if (auto inner_chain = TryResolveStructMemberChain(*idx_base, sidx, fb);
         inner_chain.has_value() && inner_chain->leaf_field != nullptr &&
-        !inner_chain->leaf_field->unpacked_dims.empty() &&
-        inner_chain->leaf_field->packed_elem_width > 0u &&
-        !inner_chain->leaf_field->sub_fields.empty() &&
-        idxs.size() == inner_chain->leaf_field->unpacked_dims.size()) {
-      bool all_fixed = true;
-      for (const lang::ResolvedUnpackedDim& ud : inner_chain->leaf_field->unpacked_dims) {
-        if ((ud.kind != lang::RangeDim::Kind::kRange && ud.kind != lang::RangeDim::Kind::kSize) ||
-            ud.count == 0u) {
-          all_fixed = false;
-          break;
+        !inner_chain->leaf_field->sub_fields.empty()) {
+      const lang::ResolvedStructField& lf = *inner_chain->leaf_field;
+      if (!lf.unpacked_dims.empty() && lf.packed_elem_width > 0u &&
+          idxs.size() == lf.unpacked_dims.size()) {
+        bool all_fixed = true;
+        for (const lang::ResolvedUnpackedDim& ud : lf.unpacked_dims) {
+          if ((ud.kind != lang::RangeDim::Kind::kRange && ud.kind != lang::RangeDim::Kind::kSize) ||
+              ud.count == 0u) {
+            all_fixed = false;
+            break;
+          }
         }
-      }
-      if (all_fixed) {
-        root_expr = inner_chain->root_expr;
-        acc_lsb = inner_chain->lsb_offset;
-        init_static_oob = inner_chain->static_oob;
-        init_hops = std::move(inner_chain->index_hops);
-        init_hops.push_back(
-            StructArrayIndexHop{.field = inner_chain->leaf_field, .indices = std::move(idxs)});
-        tag_check = std::move(inner_chain->tag_check);
-        fields = &inner_chain->leaf_field->sub_fields;
+        if (all_fixed) {
+          root_expr = inner_chain->root_expr;
+          acc_lsb = inner_chain->lsb_offset;
+          init_static_oob = inner_chain->static_oob;
+          init_hops = std::move(inner_chain->index_hops);
+          init_hops.push_back(StructArrayIndexHop{.field = &lf, .indices = std::move(idxs)});
+          tag_check = std::move(inner_chain->tag_check);
+          fields = &lf.sub_fields;
+          chain_start = 0u;
+        }
+      } else if (!lf.packed_dims.empty() &&
+                 idxs.size() == lf.unpacked_dims.size() + lf.packed_dims.size()) {
+        // Packed array of packed structs field (`o.items[i].a`, `o.grid[1][2].sub.a`,
+        // `o.mat[u][p].a`).
+        root_expr = cur;
+        acc_lsb = 0u;
+        fields = &lf.sub_fields;
         chain_start = 0u;
       }
     }
@@ -317,6 +344,30 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
       }
     }
   }
+  // Call expression returning a packed/unpacked struct (`foo().field`, `obj.get_pkt().sub.x`).
+  if (const auto* call = std::get_if<lang::CallExpr>(&expr.node); call != nullptr) {
+    return InferCallReturnStructType(*call, sidx, fb);
+  }
+  // Cast expression targeting a struct (`pkt_t'(raw).field`, `const'(s).field`).
+  if (const auto* cast = std::get_if<lang::CastExpr>(&expr.node); cast != nullptr) {
+    if (cast->target_type == "const" && cast->operand != nullptr) {
+      return InferBaseStructType(*cast->operand, sidx, fb);
+    }
+    if (cast->target_data_type != nullptr) {
+      lang::ResolvedType rt = ResolveDataTypeFull(*cast->target_data_type, sidx);
+      if (!rt.struct_fields.empty()) {
+        return &cached_cast_struct_types_.emplace_back(std::move(rt));
+      }
+    } else if (!cast->target_type.empty()) {
+      lang::DataType named_dt{.kind = lang::BaseTypeKind::kNamed,
+                              .type_name = lang::CompactString(cast->target_type),
+                              .package_name = lang::CompactString(cast->package_scope)};
+      lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
+      if (!rt.struct_fields.empty()) {
+        return &cached_cast_struct_types_.emplace_back(std::move(rt));
+      }
+    }
+  }
   // Array element of packed/unpacked struct: `tbl[2]` or `obj.arr[2]` -> element type `elem_t`!
   if (const auto* ix = std::get_if<lang::IndexExpr>(&expr.node); ix != nullptr) {
     size_t index_depth = 1u;
@@ -324,6 +375,12 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
     while (const auto* inner = std::get_if<lang::IndexExpr>(&base->node)) {
       ++index_depth;
       base = inner->base.get();
+    }
+    if (const auto* bcall = std::get_if<lang::CallExpr>(&base->node); bcall != nullptr) {
+      if (const auto* rt = InferCallReturnStructType(*bcall, sidx, fb);
+          rt != nullptr && !rt->struct_fields.empty()) {
+        return rt;
+      }
     }
     if (const auto* bmem = std::get_if<lang::MemberExpr>(&base->node);
         bmem != nullptr && bmem->base != nullptr) {
@@ -663,40 +720,6 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
     cat.parts.push_back(std::move(lowered));
   }
   return mk_expr(std::move(cat));
-}
-
-ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
-                                          SourceLoc loc) const {
-  auto make_slice_rd = [&](const InoutSlice& sl) -> ir::IrExprPtr {
-    const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
-    auto rd = std::make_unique<ir::IrExpr>(
-        ir::IrExpr{.node = ir::SignalReadExpr{.signal = sl.phys_sig}, .loc = loc});
-    if (sl.phys_lsb == 0 && sl.width == psig.width) {
-      return rd;
-    }
-    return std::make_unique<ir::IrExpr>(ir::IrExpr{
-        .node = ir::SliceIrExpr{.base = std::move(rd),
-                                .lsb_expr = MakeConstU32(sl.phys_lsb, loc),
-                                .width = sl.width,
-                                .result_signed = false,
-                                .base_lsb = 0,
-                                .base_descending = true,
-                                .raw_zero_based = true},
-        .loc = loc,
-    });
-  };
-  if (slices.size() == 1) {
-    return make_slice_rd(slices[0]);
-  }
-  // Sort MSB-first by `child_lsb` descending for `ConcatIrExpr`.
-  std::vector<InoutSlice> sorted = slices;
-  std::ranges::sort(
-      sorted, [](const InoutSlice& a, const InoutSlice& b) { return a.child_lsb > b.child_lsb; });
-  ir::ConcatIrExpr cat;
-  for (const InoutSlice& sl : sorted) {
-    cat.parts.push_back(make_slice_rd(sl));
-  }
-  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
 }
 
 void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,

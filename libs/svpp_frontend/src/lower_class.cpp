@@ -638,18 +638,18 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
       key_w = aki->key_width, key_sg = aki->key_signed;
       key_cid = aki->key_class_id, key_eid = aki->key_enum_id;
       if (unpacked_dims.size() >= 2u) {
-        (void)TryExtractFixedRangeDim(unpacked_dims[1], sidx.value_or(0), fixed_arr_sz,
+        (void)TryExtractFixedRangeDim(unpacked_dims[1], sidx.value_or(scopes_.size()), fixed_arr_sz,
                                       fixed_arr_lo, fixed_arr_desc);
       }
     } else {
       hk = ir::HvlKind::kDynArray;
-      const size_t eval_sc = sidx.value_or(0);
+      const size_t eval_sc = sidx.value_or(scopes_.size());
       if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr)
         fixed_arr_sz = static_cast<uint32_t>(
-            std::max<int64_t>(0, EvalStaticI64(*ud.msb, eval_sc).value_or(1)));
+            std::max<int64_t>(0, EvalStaticI64(*ud.msb, eval_sc, &fb).value_or(1)));
       else if (ud.msb != nullptr && ud.lsb != nullptr) {
-        const int64_t hi = EvalStaticI64(*ud.msb, eval_sc).value_or(0);
-        const int64_t lo = EvalStaticI64(*ud.lsb, eval_sc).value_or(0);
+        const int64_t hi = EvalStaticI64(*ud.msb, eval_sc, &fb).value_or(0);
+        const int64_t lo = EvalStaticI64(*ud.lsb, eval_sc, &fb).value_or(0);
         fixed_arr_sz = static_cast<uint32_t>(std::abs(hi - lo) + 1);
         fixed_arr_lo = std::min(hi, lo), fixed_arr_desc = (hi > lo);
       }
@@ -681,7 +681,7 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.hvl_elem_is_string = elem_is_str, meta.fixed_array_descending = fixed_arr_desc;
   meta.hvl_elem_is_real = (rt.kind == lang::BaseTypeKind::kReal) && !unpacked_dims.empty();
   meta.is_real = (rt.kind == lang::BaseTypeKind::kReal) && unpacked_dims.empty();
-  meta.queue_capacity = QueueCapacity(unpacked_dims, sidx.value_or(0));
+  meta.queue_capacity = QueueCapacity(unpacked_dims, sidx.value_or(scopes_.size()));
   meta.fixed_array_size = fixed_arr_sz, meta.fixed_array_lo = fixed_arr_lo;
   CollectStructHandleOffsets(nullptr, rt, sidx, meta.name, meta.embedded_handle_offsets);
   AlignStructHandleKinds(rt.struct_fields, meta.embedded_handle_offsets,

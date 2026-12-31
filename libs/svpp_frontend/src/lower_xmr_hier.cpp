@@ -95,7 +95,8 @@ std::optional<ResolvedHierBase> WalkDownHierarchical(const std::vector<ScopeCont
         tail += hsegs[k];
       }
       const std::string qname = tail + "." + std::string(member_name);
-      if (scopes[cur_s].HasDirectBinding(qname) || scopes[cur_s].child_scopes.contains(qname)) {
+      if (scopes[cur_s].HasDirectBinding(qname) || scopes[cur_s].child_scopes.contains(qname) ||
+          scopes[cur_s].subprograms.contains(qname)) {
         return ResolvedHierBase{.scope_idx = cur_s, .gen_tail = std::move(tail)};
       }
       return std::nullopt;
@@ -682,112 +683,64 @@ std::optional<Result<ir::IrLvalue>> Lowerer::TryLowerHierarchicalXmrLvalue(
   return std::nullopt;
 }
 
-size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<size_t> sidx,
-                                        const LocalFrameBuilder* fb) const {
-  auto is_dyn_hvl = [](ir::HvlKind hk) noexcept {
-    return hk == ir::HvlKind::kDynArray || hk == ir::HvlKind::kQueue ||
-           hk == ir::HvlKind::kAssocArray;
-  };
-  auto signal_urank = [&](const ir::SimSignal& s) noexcept -> size_t {
-    size_t r = (s.fixed_array_size > 0u || is_dyn_hvl(s.hvl_kind)) ? 1u : 0u;
-    r += is_dyn_hvl(s.hvl_elem_kind) ? 1u : 0u;
-    return r;
-  };
-  auto class_member_urank = [&](const ir::SimClassDef* cdef,
-                                const std::string& mname) -> std::optional<size_t> {
-    if (cdef == nullptr) {
-      return std::nullopt;
-    }
-    if (const auto fit = cdef->field_index.find(mname);
-        fit != cdef->field_index.end() && fit->second < cdef->fields.size()) {
-      const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
-      if (!fm.unpacked_dims.empty()) {
-        return fm.unpacked_dims.size();
-      }
-      if (fm.is_array || fm.fixed_array_size > 0u || is_dyn_hvl(fm.hvl_kind)) {
-        return 1u + (is_dyn_hvl(fm.hvl_elem_kind) ? 1u : 0u);
-      }
-      return 0u;
-    }
-    if (const auto sit = cdef->static_fields.find(mname);
-        sit != cdef->static_fields.end() && sit->second.IsValid() &&
-        sit->second.Index() < design_.signals.size()) {
-      return signal_urank(design_.signals[sit->second.Index()]);
+std::optional<uint32_t> Lowerer::TryResolveHierarchicalSubprogram(
+    const lang::MemberExpr& mem, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
+  if (mem.base == nullptr) {
+    return std::nullopt;
+  }
+  std::vector<std::string> hsegs;
+  bool is_rooted = false;
+  if (!CollectHierarchicalPath(*mem.base, sidx, hsegs, is_rooted) || hsegs.empty()) {
+    return std::nullopt;
+  }
+  auto resolve_sub = [&](const ResolvedHierBase& rb) -> std::optional<uint32_t> {
+    const ScopeContext& tctx = scopes_[rb.scope_idx];
+    const std::string key = rb.gen_tail.empty() ? mem.member : (rb.gen_tail + "." + mem.member);
+    if (const auto fit = tctx.subprograms.find(key); fit != tctx.subprograms.end()) {
+      return fit->second;
     }
     return std::nullopt;
   };
-  auto binding_urank = [&](const ScopeBinding& b) -> std::optional<size_t> {
-    if (b.array.has_value()) {
-      return design_.arrays[b.array->Index()].dims.size();
+  if (auto found = SearchHierMember(
+          scopes_, root_scope_indices_, active_gen_ctx_, sidx, hsegs, is_rooted, mem.member,
+          [&](const std::string& h) { return IsHierHeadShadowed(h, sidx, fb); }, resolve_sub)) {
+    MarkNonLocalRef();
+    return found;
+  }
+  return std::nullopt;
+}
+
+ir::IrExprPtr Lowerer::BuildInoutReadExpr(const std::vector<InoutSlice>& slices,
+                                          SourceLoc loc) const {
+  auto make_slice_rd = [&](const InoutSlice& sl) -> ir::IrExprPtr {
+    const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+    auto rd = std::make_unique<ir::IrExpr>(
+        ir::IrExpr{.node = ir::SignalReadExpr{.signal = sl.phys_sig}, .loc = loc});
+    if (sl.phys_lsb == 0 && sl.width == psig.width) {
+      return rd;
     }
-    if (b.signal.has_value()) {
-      return signal_urank(design_.signals[b.signal->Index()]);
-    }
-    if (b.type != nullptr) {
-      return 0u;
-    }
-    return std::nullopt;
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{
+        .node = ir::SliceIrExpr{.base = std::move(rd),
+                                .lsb_expr = MakeConstU32(sl.phys_lsb, loc),
+                                .width = sl.width,
+                                .result_signed = false,
+                                .base_lsb = 0,
+                                .base_descending = true,
+                                .raw_zero_based = true},
+        .loc = loc,
+    });
   };
-
-  if (const auto* bmem = std::get_if<lang::MemberExpr>(&base.node);
-      bmem != nullptr && bmem->base != nullptr) {
-    const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
-    if (cdef == nullptr) {
-      cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
-    }
-    if (const auto r = class_member_urank(cdef, bmem->member); r.has_value()) {
-      return *r;
-    }
-    if (const auto r =
-            binding_urank(ResolveHierOrIfaceMemberBinding(*bmem->base, bmem->member, sidx, fb));
-        r.has_value()) {
-      return *r;
-    }
-    return 0u;
+  if (slices.size() == 1) {
+    return make_slice_rd(slices[0]);
   }
-
-  if (const auto* bid = std::get_if<lang::IdentExpr>(&base.node);
-      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
-    if (fb != nullptr) {
-      if (const auto lit = fb->slot_by_name.find(bid->name); lit != fb->slot_by_name.end()) {
-        const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
-        size_t r = (lm.fixed_array_size > 0u || is_dyn_hvl(lm.hvl_kind)) ? 1u : 0u;
-        r += is_dyn_hvl(lm.hvl_elem_kind) ? 1u : 0u;
-        if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
-            dit != fb->slot_unpacked_dims.end()) {
-          r = std::max<size_t>(r, dit->second);
-        }
-        return r;
-      }
-      if (const auto ait = fb->static_arrays.find(bid->name); ait != fb->static_arrays.end()) {
-        return design_.arrays[ait->second.Index()].dims.size();
-      }
-      if (const auto sit = fb->static_signals.find(bid->name); sit != fb->static_signals.end()) {
-        const ir::SimSignal& s = design_.signals[sit->second.Index()];
-        size_t r = signal_urank(s);
-        if (const auto dit = fb->static_sig_unpacked_dims.find(sit->second.raw);
-            dit != fb->static_sig_unpacked_dims.end()) {
-          r = std::max<size_t>(r, dit->second);
-        }
-        return r;
-      }
-    }
-    if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
-      if (const auto r = class_member_urank(&design_.classes[current_class_.Index()], bid->name);
-          r.has_value()) {
-        return *r;
-      }
-    }
-    if (sidx.has_value()) {
-      if (const auto aid = LookupFrameArray(*sidx, bid->name, fb); aid.has_value()) {
-        return design_.arrays[aid->Index()].dims.size();
-      }
-      if (const auto r = binding_urank(LookupScopeBinding(*sidx, bid->name)); r.has_value()) {
-        return *r;
-      }
-    }
+  std::vector<InoutSlice> sorted = slices;
+  std::ranges::sort(
+      sorted, [](const InoutSlice& a, const InoutSlice& b) { return a.child_lsb > b.child_lsb; });
+  ir::ConcatIrExpr cat;
+  for (const InoutSlice& sl : sorted) {
+    cat.parts.push_back(make_slice_rd(sl));
   }
-  return 0u;
+  return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(cat), .loc = loc});
 }
 
 }  // namespace svpp::frontend::detail

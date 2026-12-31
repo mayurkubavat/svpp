@@ -425,7 +425,94 @@ Status Lowerer::LowerAllCovergroupBodies() {
       });
     }
 
+    std::unordered_set<std::string> known_cps;
+    known_cps.reserve(scg.spec.coverpoints.size());
+    for (const ir::CoverpointIR& cp : scg.spec.coverpoints) {
+      known_cps.insert(cp.name);
+    }
+    auto make_cross_var_expr = [](std::string_view name, SourceLoc loc) -> lang::Expr {
+      lang::Expr cur;
+      size_t pos = 0u;
+      bool first = true;
+      while (pos <= name.size()) {
+        const size_t dot = name.find('.', pos);
+        const std::string_view seg =
+            (dot == std::string_view::npos) ? name.substr(pos) : name.substr(pos, dot - pos);
+        if (first) {
+          cur = lang::Expr{.node = lang::IdentExpr{.name = lang::CompactString(seg)}, .loc = loc};
+          first = false;
+        } else {
+          cur = lang::Expr{
+              .node = lang::MemberExpr{.base = std::make_unique<lang::Expr>(std::move(cur)),
+                                       .member = lang::CompactString(seg)},
+              .loc = loc};
+        }
+        if (dot == std::string_view::npos) {
+          break;
+        }
+        pos = dot + 1u;
+      }
+      return cur;
+    };
+
     for (const lang::AstCrossDecl& cx : decl.crosses) {
+      // IEEE 1800-2023 §19.6: Auto-synthesize implicit coverpoints (with weight = 0) for any
+      // `cross` operand that resolves to an in-scope variable/arg rather than a named coverpoint.
+      for (const std::string& cp_ref : cx.coverpoints) {
+        if (known_cps.contains(cp_ref)) {
+          continue;
+        }
+        lang::Expr var_expr = make_cross_var_expr(cp_ref, cx.loc);
+        auto cp_expr_res = LowerExpr(var_expr, sidx, &fb, nullptr, cg_pkg);
+        if (!cp_expr_res.has_value()) {
+          continue;
+        }
+        uint32_t cp_w = 32u;
+        bool cp_signed = false;
+        bool resolved_w = false;
+        if (const auto* id = std::get_if<lang::IdentExpr>(&var_expr.node); id != nullptr) {
+          if (const auto lit = fb.type_by_name.find(id->name); lit != fb.type_by_name.end()) {
+            cp_w = lit->second.width;
+            cp_signed = lit->second.is_signed;
+            resolved_w = true;
+          } else if (current_class_.IsValid()) {
+            const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
+            if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+              cp_w = cdef.fields[fit->second].width;
+              cp_signed = cdef.fields[fit->second].is_signed;
+              resolved_w = true;
+            }
+          }
+          if (!resolved_w && sidx.has_value()) {
+            if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
+              cp_w = design_.signals[sid->Index()].width;
+              cp_signed = design_.signals[sid->Index()].is_signed;
+              resolved_w = true;
+            }
+          }
+        }
+        if (!resolved_w) {
+          const IrTypeSummary info = InferIrType(design_, **cp_expr_res, &fb, current_class_);
+          cp_w = std::max<uint32_t>(1u, info.w);
+          cp_signed = info.sgn;
+        }
+        ir::CoverpointIR cpir;
+        cpir.name = cp_ref;
+        cpir.width = cp_w;
+        cpir.is_signed = cp_signed;
+        cpir.options.weight = 0;
+        cpir.type_options.weight = 0;
+        cpir.loc = cx.loc;
+        scg.spec.coverpoints.push_back(std::move(cpir));
+        scg.runtime_coverpoints.push_back(ir::SimCoverpointRuntime{
+            .name = cp_ref,
+            .width = cp_w,
+            .is_signed = cp_signed,
+            .expr = std::move(*cp_expr_res),
+        });
+        known_cps.insert(cp_ref);
+      }
+
       ir::CrossIR cxir;
       cxir.name = cx.name;
       cxir.coverpoints = cx.coverpoints;

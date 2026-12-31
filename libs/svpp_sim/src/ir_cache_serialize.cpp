@@ -355,6 +355,7 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
   w.U32(static_cast<uint32_t>(d.clockings.size()));
   for (const auto& cb : d.clockings) {
     SVPP_RETURN_IF_ERROR(WriteClockingBlock(w, cb));
+    WriteSortedMap(w, cb.arrays, [&](ArrayId aid) { w.U32(aid.raw); });
   }
   w.U32(static_cast<uint32_t>(d.subprograms.size()));
   for (const auto& sub : d.subprograms) {
@@ -597,7 +598,23 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     std::string k = r.Str();
     d.covergroup_by_name.emplace(std::move(k), r.U32());
   }
-  SVPP_RETURN_IF_ERROR(ReadResultVec(r, d.clockings, "invalid clockings count", ReadClockingBlock));
+  SVPP_RETURN_IF_ERROR(ReadResultVec(
+      r, d.clockings, "invalid clockings count",
+      [](BinReader& br) -> Result<ir::SimClockingBlock> {
+        SVPP_ASSIGN_OR_RETURN(auto cb, ReadClockingBlock(br));
+        SVPP_ASSIGN_OR_RETURN(const uint32_t na,
+                              ReadCount(br, kMaxCacheElements, "invalid ClockingBlock arrays"));
+        cb.arrays.reserve(na);
+        for (uint32_t i = 0; i < na && br.ok; ++i) {
+          std::string k = br.Str();
+          cb.arrays.emplace(std::move(k), ArrayId(br.U32()));
+        }
+        if (!br.ok) {
+          return std::unexpected(
+              Error::Make(ErrorCode::kIo, "truncated SimClockingBlock arrays in IR cache"));
+        }
+        return cb;
+      }));
   SVPP_RETURN_IF_ERROR(
       ReadResultVec(r, d.subprograms, "invalid subprograms count", ReadSubprogram));
   SVPP_ASSIGN_OR_RETURN(const uint32_t nex,

@@ -703,7 +703,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalShallowCopyObject(const ir::SimDesign& d
                  .runtime_hvl_kind = ir::HvlKind::kClassObject};
 }
 
-std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir::HvlKind lk,
+std::optional<Logic4> Kernel::Impl::EvalContainerEquality(const StateBuffer& state,
+                                                          ir::IrBinaryOp op, ir::HvlKind lk,
                                                           ir::HvlKind rk, uint32_t lh, uint32_t rh,
                                                           uint32_t depth) {
   if (depth >= 32u) return std::nullopt;
@@ -716,7 +717,8 @@ std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir:
                      ir::HvlKind rek) -> Logic4 {
     if (is_cont(lek) && is_cont(rek)) {
       const ir::IrBinaryOp sub_op = is_case ? ir::IrBinaryOp::kCaseEq : ir::IrBinaryOp::kEq;
-      if (auto sub = EvalContainerEquality(sub_op, lek, rek, a.AsHandle(), b.AsHandle(), depth + 1u);
+      if (auto sub = EvalContainerEquality(state, sub_op, lek, rek, a.AsHandle(), b.AsHandle(),
+                                           depth + 1u);
           sub.has_value())
         return *sub;
     }
@@ -732,15 +734,15 @@ std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir:
   if (l_seq && r_seq) {
     auto seq_meta = [&](ir::HvlKind k, uint32_t h) -> std::pair<size_t, ir::HvlKind> {
       if (k == ir::HvlKind::kQueue) {
-        const auto* q = hvl_heap.GetQueue(h);
+        const auto* q = LookupPreponedQueue(state, h);
         return q ? std::pair{q->Size(), q->elem_kind} : std::pair{size_t{0}, ir::HvlKind::kNone};
       }
-      const auto* d = hvl_heap.GetDynArray(h);
+      const auto* d = LookupPreponedDynArray(state, h);
       return d ? std::pair{d->Size(), d->elem_kind} : std::pair{size_t{0}, ir::HvlKind::kNone};
     };
     auto seq_at = [&](ir::HvlKind k, uint32_t h, size_t idx) -> HvlValue {
-      return (k == ir::HvlKind::kQueue) ? hvl_heap.GetQueue(h)->Get(idx)
-                                        : hvl_heap.GetDynArray(h)->Get(idx);
+      return (k == ir::HvlKind::kQueue) ? LookupPreponedQueue(state, h)->Get(idx)
+                                        : LookupPreponedDynArray(state, h)->Get(idx);
     };
     const auto [ln, lek] = seq_meta(lk, lh);
     const auto [rn, rek] = seq_meta(rk, rh);
@@ -754,8 +756,8 @@ std::optional<Logic4> Kernel::Impl::EvalContainerEquality(ir::IrBinaryOp op, ir:
     return saw_unknown ? Logic4::AllX(1) : Bool1(!is_neg);
   }
   if (lk == ir::HvlKind::kAssocArray && rk == ir::HvlKind::kAssocArray) {
-    const auto* la = hvl_heap.GetAssocArray(lh);
-    const auto* ra = hvl_heap.GetAssocArray(rh);
+    const auto* la = LookupPreponedAssocArray(state, lh);
+    const auto* ra = LookupPreponedAssocArray(state, rh);
     const size_t ln = la ? (la->key_is_string ? la->str_map.size() : la->int_map.size()) : 0u;
     const size_t rn = ra ? (ra->key_is_string ? ra->str_map.size() : ra->int_map.size()) : 0u;
     if (ln != rn) return Bool1(is_neg);

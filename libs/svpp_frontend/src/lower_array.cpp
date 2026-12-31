@@ -184,11 +184,19 @@ std::optional<Result<Lowerer::FixedArrayPair>> Lowerer::TryLowerArrayPair(
       view.prefix.push_back(index->index.get());
       base = index->base.get();
     }
-    const auto* id = std::get_if<lang::IdentExpr>(&base->node);
-    if (!id || !id->package_scope.empty() || !id->scope_chain.empty()) {
-      return false;
+    std::optional<ArrayId> aid;
+    if (const auto* id = std::get_if<lang::IdentExpr>(&base->node);
+        id != nullptr && id->package_scope.empty() && id->scope_chain.empty()) {
+      aid = LookupFrameArray(*sidx, id->name, fb);
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&base->node); mem != nullptr) {
+      if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, expr.loc);
+          xmr_lv.has_value() && xmr_lv->has_value()) {
+        if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>((*xmr_lv)->target);
+            al != nullptr && al->indices.empty()) {
+          aid = al->array;
+        }
+      }
     }
-    const auto aid = LookupFrameArray(*sidx, id->name, fb);
     if (!aid) {
       return false;
     }
@@ -245,22 +253,31 @@ std::optional<Result<Lowerer::FixedArrayPair>> Lowerer::TryLowerArrayPair(
         Error::Make(ErrorCode::kElaboration, "unpacked array shapes do not match", rhs.loc));
   }
   // §§6.22.2(c-d), 7.6. Packed integral elements may be spelled differently
-  // (e.g. byte and bit signed [7:0]). A real is never an integral type.
-  const auto element_kind = [&](const ir::SimArray& arr) {
-    if (const auto* type = scopes_[arr.scope.Index()].FindDirectArrayElemType(arr.name);
-        type != nullptr) {
-      if (!type->is_packed || !type->enum_members.empty() ||
-          type->kind == lang::BaseTypeKind::kReal || type->kind == lang::BaseTypeKind::kString ||
-          type->kind == lang::BaseTypeKind::kChandle || type->kind == lang::BaseTypeKind::kEvent) {
-        return type->kind;
-      }
+  // (e.g. byte and bit signed [7:0]). Unpacked structs require matching field layouts.
+  const auto* dst_type = FindArrayElemType(dst.array->id);
+  const auto* src_type = FindArrayElemType(src.array->id);
+  const auto element_kind = [](const lang::ResolvedType* type) {
+    if (type != nullptr &&
+        (!type->is_packed || !type->enum_members.empty() ||
+         type->kind == lang::BaseTypeKind::kReal || type->kind == lang::BaseTypeKind::kString ||
+         type->kind == lang::BaseTypeKind::kChandle || type->kind == lang::BaseTypeKind::kEvent)) {
+      return type->kind;
     }
     return lang::BaseTypeKind::kLogic;
   };
-  if (dst.array->elem_width != src.array->elem_width ||
-      dst.array->elem_signed != src.array->elem_signed ||
-      dst.array->elem_four_state != src.array->elem_four_state ||
-      element_kind(*dst.array) != element_kind(*src.array)) {
+  const bool both_unpacked_struct = dst_type != nullptr && src_type != nullptr &&
+                                    !dst_type->is_packed && !src_type->is_packed &&
+                                    !dst_type->struct_fields.empty() &&
+                                    !src_type->struct_fields.empty();
+  const bool elems_compat =
+      both_unpacked_struct
+          ? (dst.array->elem_width == src.array->elem_width &&
+             StructFieldsMatch(dst_type->struct_fields, src_type->struct_fields))
+          : (dst.array->elem_width == src.array->elem_width &&
+             dst.array->elem_signed == src.array->elem_signed &&
+             dst.array->elem_four_state == src.array->elem_four_state &&
+             element_kind(dst_type) == element_kind(src_type));
+  if (!elems_compat) {
     return std::unexpected(Error::Make(ErrorCode::kElaboration,
                                        "unpacked array element types are not equivalent", rhs.loc));
   }

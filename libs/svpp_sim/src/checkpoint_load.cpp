@@ -592,6 +592,9 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
                                                          design_.classes.size(), f.meta.version));
     SVPP_RETURN_IF_ERROR(
         Impl::ReadExtendedCheckpointSectionStaged(&r, &stbl, design_, staged, f.meta.version));
+    if (f.meta.version >= 8u) {
+      SVPP_RETURN_IF_ERROR(Impl::ReadExprEventWaitersSectionStaged(&r, &stbl, design_, staged));
+    }
     if (f.meta.version >= 3u && preponed_cap_flag) {
       staged.preponed_state = state_;
       SVPP_RETURN_IF_ERROR(ckpt_detail::ReadStateBufferSection(r, design_, staged.preponed_state));
@@ -722,6 +725,12 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   }
   if (impl_->needs_sampled_history_ && impl_->sva_initial_snapshot == nullptr) {
     impl_->sva_initial_snapshot = impl_->CaptureSvaSampledSnapshot(design_, state_);
+  }
+  for (auto& ew : staged.expr_event_waiters) {
+    if (ew && ew->proc.IsValid() && ew->proc.Index() < impl_->procs.size()) {
+      ew->wait_gen = impl_->procs[ew->proc.Index()].wait_gen;
+      impl_->ReindexExprEventWaiter(design_, state_, std::move(ew), now_);
+    }
   }
   impl_->SyncRuntimeIndicesAfterRestore(design_, state_);
   impl_->RecordClockingHistory(now_, state_);

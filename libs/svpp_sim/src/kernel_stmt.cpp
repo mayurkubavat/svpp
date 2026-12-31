@@ -590,11 +590,15 @@ void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, State
                                               Logic4 val, std::optional<int64_t> slice_lsb,
                                               uint32_t slice_w, uint64_t now, ProcessId driver,
                                               uint64_t delay_ticks, bool is_nba) {
-  if (meta.skew > 0u && state != nullptr) {
+  const uint64_t total_delay =
+      (delay_ticks > std::numeric_limits<uint64_t>::max() - meta.skew)
+          ? std::numeric_limits<uint64_t>::max()
+          : (delay_ticks + meta.skew);
+  if (total_delay > 0u && state != nullptr) {
     const auto cslice = slice_lsb.has_value()
                             ? std::optional<ClockingSlice>(ClockingSlice{*slice_lsb, slice_w})
                             : std::nullopt;
-    ScheduleClockingSkewWrite(design, *state, sig, std::move(val), meta.skew, now, driver, cslice,
+    ScheduleClockingSkewWrite(design, *state, sig, std::move(val), total_delay, now, driver, cslice,
                               meta.net_id, meta.net_driver);
     return;
   }
@@ -609,14 +613,7 @@ void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, State
     CommitNbaSignalWrite(design, *state, nw);
     return;
   }
-  if (delay_ticks > 0u) {
-    const uint64_t target_time = (delay_ticks > std::numeric_limits<uint64_t>::max() - now)
-                                     ? std::numeric_limits<uint64_t>::max()
-                                     : (now + delay_ticks);
-    time_wheel[target_time].EnsureExtras().delayed_re_nba_signals.push_back(std::move(nw));
-  } else {
-    re_nba_signal_queue.push_back(std::move(nw));
-  }
+  re_nba_signal_queue.push_back(std::move(nw));
 }
 
 ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(

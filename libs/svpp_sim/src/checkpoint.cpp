@@ -10,7 +10,7 @@
 //
 // Binary file layout:
 //   [0..15]                  16-byte magic (`"SVPP_CKPT_V1\0\0\0\0"`)
-//   [16..19]                 uint32_t format version (1..7)
+//   [16..19]                 uint32_t format version (1..8)
 //   [20..23]                 uint32_t JSON metadata header length (<= 1 MiB)
 //   [24..24+json_len-1]      UTF-8 JSON metadata summary
 //   [+0..+7]                 uint64_t binary payload length (<= 4 GiB)
@@ -41,6 +41,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -55,7 +57,7 @@ namespace {
 constexpr std::array<uint8_t, 16> kCkptMagic = {
     'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
 };
-constexpr uint32_t kCkptVersion = 7u;
+constexpr uint32_t kCkptVersion = 8u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxCkptPayloadBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
@@ -452,9 +454,10 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
     }
   }
 
-  // 6. V2/V3 Full-state HVL heap + extended threads/queues + Preponed state + UPF/DPI/VPI blobs.
+  // 6. V2/V3 Full-state HVL heap + extended threads/queues + V8 expr waiters + Preponed state.
   ckpt_detail::WriteHvlHeapSection(w, impl_->hvl_heap);
   impl_->WriteExtendedCheckpointSection(&w, &stbl);
+  impl_->WriteExprEventWaitersSection(&w, &stbl);
   if (impl_->preponed_captured) {
     const StateBuffer& preponed_src =
         (impl_->preponed_state.SignalCount() == design_.signals.size()) ? impl_->preponed_state
@@ -497,6 +500,148 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
         Error::Make(ErrorCode::kIo, fmt::format("failed writing checkpoint '{}'", path.string())));
   }
   return OkStatus();
+}
+
+namespace {
+
+struct DynEventExprTable {
+  std::vector<const ir::IrExpr*> id_to_expr{nullptr};
+  std::unordered_map<const ir::IrExpr*, uint32_t> expr_to_id;
+
+  void Add(const ir::IrExpr* ex) {
+    if (ex == nullptr || expr_to_id.contains(ex)) return;
+    expr_to_id.emplace(ex, static_cast<uint32_t>(id_to_expr.size()));
+    id_to_expr.push_back(ex);
+  }
+
+  static DynEventExprTable Build(const ckpt_detail::StmtPointerTable& stbl) {
+    DynEventExprTable tbl;
+    for (size_t i = 1u; i < stbl.id_to_stmt.size(); ++i) {
+      const ir::IrStmt* st = stbl.id_to_stmt[i];
+      if (st == nullptr) continue;
+      if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&st->node); ew != nullptr) {
+        for (const ir::DynamicSensitivity& dev : ew->dynamic_events) {
+          tbl.Add(dev.target_expr.get());
+          tbl.Add(dev.iff_expr.get());
+        }
+      }
+    }
+    return tbl;
+  }
+
+  [[nodiscard]] uint32_t Encode(const ir::IrExpr* ex) const noexcept {
+    if (ex == nullptr) return 0u;
+    const auto it = expr_to_id.find(ex);
+    return (it != expr_to_id.end()) ? it->second : 0u;
+  }
+};
+
+}  // namespace
+
+void Kernel::Impl::WriteExprEventWaitersSection(void* writer_ptr, const void* stbl_ptr) const {
+  auto& w = *static_cast<ckpt_detail::BinWriter*>(writer_ptr);
+  const auto& stbl = *static_cast<const ckpt_detail::StmtPointerTable*>(stbl_ptr);
+  const DynEventExprTable dyn_tbl = DynEventExprTable::Build(stbl);
+
+  std::unordered_set<const ExprEventWaiter*> seen;
+  std::vector<const ExprEventWaiter*> live;
+  auto collect_vec = [&](const std::vector<std::shared_ptr<ExprEventWaiter>>& vec) {
+    for (const auto& ew : vec) {
+      if (!ew || !ew->proc.IsValid() || ew->proc.Index() >= procs.size() ||
+          procs[ew->proc.Index()].wait_gen != ew->wait_gen ||
+          !procs[ew->proc.Index()].IsBlockedOn(ProcWaitKind::kEvent) || ew->expr == nullptr)
+        continue;
+      if (seen.insert(ew.get()).second) live.push_back(ew.get());
+    }
+  };
+  for (const auto& v : expr_waiters_by_sig_) collect_vec(v);
+  for (const auto& v : expr_waiters_by_arr_) collect_vec(v);
+  for (const auto& v : expr_waiters_by_clocking_) collect_vec(v);
+  collect_vec(expr_event_waiters_always_poll_);
+
+  w.U32(static_cast<uint32_t>(live.size()));
+  for (const ExprEventWaiter* ew : live) {
+    w.U32(ew->proc.raw);
+    w.U64(ew->wait_gen);
+    w.U8(static_cast<uint8_t>(ew->edge));
+    w.U32(dyn_tbl.Encode(ew->expr));
+    w.U32(dyn_tbl.Encode(ew->iff_expr));
+    w.Logic(ew->prev_val);
+    w.Bool(ew->prev_is_string);
+    if (ew->prev_is_string) w.Str(ew->prev_str);
+  }
+}
+
+Status Kernel::Impl::ReadExprEventWaitersSectionStaged(void* reader_ptr, const void* stbl_ptr,
+                                                       const ir::SimDesign& design,
+                                                       StagedCheckpoint& staged) {
+  (void)design;
+  auto& r = *static_cast<ckpt_detail::BinReader*>(reader_ptr);
+  const auto& stbl = *static_cast<const ckpt_detail::StmtPointerTable*>(stbl_ptr);
+  const DynEventExprTable dyn_tbl = DynEventExprTable::Build(stbl);
+  auto fail = [](std::string_view msg) -> Status {
+    return std::unexpected(Error::Make(ErrorCode::kIo, std::string(msg)));
+  };
+  uint32_t n_ew = 0u;
+  if (!r.U32(n_ew) || !r.NeedElements(n_ew, 20u)) return fail("truncated checkpoint expr waiters");
+  staged.expr_event_waiters.reserve(n_ew);
+  for (uint32_t i = 0u; i < n_ew; ++i) {
+    auto ew = std::make_shared<ExprEventWaiter>();
+    uint8_t edge_u8 = 0u;
+    uint32_t expr_id = 0u;
+    uint32_t iff_id = 0u;
+    if (!r.U32(ew->proc.raw) || !r.U64(ew->wait_gen) || !r.U8(edge_u8) || !r.U32(expr_id) ||
+        !r.U32(iff_id) || !r.Logic(ew->prev_val) || !r.Bool(ew->prev_is_string))
+      return fail("truncated checkpoint expr waiter entry");
+    if (ew->prev_is_string && !r.Str(ew->prev_str))
+      return fail("truncated checkpoint expr waiter string");
+    if (!ew->proc.IsValid() || ew->proc.Index() >= staged.procs.size() ||
+        !ckpt_detail::IsValidEdgeByte(edge_u8) || expr_id == 0u ||
+        expr_id >= dyn_tbl.id_to_expr.size() || iff_id >= dyn_tbl.id_to_expr.size())
+      return fail("invalid checkpoint expr waiter entry");
+    ew->edge = static_cast<ir::IrEdge>(edge_u8);
+    ew->expr = dyn_tbl.id_to_expr[expr_id];
+    ew->iff_expr = dyn_tbl.id_to_expr[iff_id];
+    staged.expr_event_waiters.push_back(std::move(ew));
+  }
+  return OkStatus();
+}
+
+void Kernel::Impl::ReindexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                                          std::shared_ptr<ExprEventWaiter> w, uint64_t now) {
+  if (!w || !w->proc.IsValid() || w->proc.Index() >= procs.size() || w->expr == nullptr) return;
+  const ProcessId pid = w->proc;
+  const ObjectId saved_this = current_this_;
+  const ProcessId saved_proc = current_proc_;
+  const auto* saved_locals_base = current_locals_base_;
+  auto* saved_caller_locals = caller_locals_for_calls_;
+  auto* saved_shared_cells = current_shared_cells_;
+  const auto* saved_local_metas = current_local_metas_;
+  const auto* saved_ref_bindings = active_ref_bindings_;
+
+  std::vector<Logic4> w_locals = procs[pid.Index()].locals;
+  std::vector<uint32_t> w_shared = procs[pid.Index()].shared_local_cells;
+  current_proc_ = pid;
+  current_this_ = procs[pid.Index()].current_this;
+  current_locals_base_ = &w_locals;
+  caller_locals_for_calls_ = &w_locals;
+  current_shared_cells_ = &w_shared;
+  current_local_metas_ = ActiveLocalMetasForProc(design, pid);
+  active_ref_bindings_ = nullptr;
+  const ScopedTemplateContext tmpl_guard(
+      *this,
+      (pid.Index() < design.processes.size()) ? design.ProcessSigTable(design.processes[pid.Index()])
+                                              : std::span<const SignalId>{},
+      (pid.Index() < design.processes.size()) ? design.ProcessArrTable(design.processes[pid.Index()])
+                                              : std::span<const ArrayId>{});
+  IndexExprEventWaiter(design, state, std::move(w), w_locals, now);
+  current_proc_ = saved_proc;
+  current_this_ = saved_this;
+  current_locals_base_ = saved_locals_base;
+  caller_locals_for_calls_ = saved_caller_locals;
+  current_shared_cells_ = saved_shared_cells;
+  current_local_metas_ = saved_local_metas;
+  active_ref_bindings_ = saved_ref_bindings;
 }
 
 }  // namespace svpp::sim

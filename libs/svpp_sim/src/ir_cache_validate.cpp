@@ -660,21 +660,15 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
   for (const ir::SimClockingBlock& cb : d.clockings) {
     plain_v.CheckSig(cb.clock_sig);
     plain_v.WalkExpr(cb.iff_expr.get(), 0u);
-    for (const auto& [k, sid] : cb.signals) {
-      (void)k;
-      plain_v.CheckSig(sid);
-    }
+    for (const auto& [k, sid] : cb.signals) { (void)k; plain_v.CheckSig(sid); }
+    for (const auto& [k, aid] : cb.arrays) { (void)k; if (!aid.IsValid()) plain_v.ok = false; else plain_v.CheckArr(aid); }
     for (const auto& [k, nd] : cb.output_net_drivers) {
       (void)k;
       if (!nd.first.IsValid() || nd.first.Index() >= d.nets.size() || !nd.second.IsValid() ||
-          nd.second.Index() >= d.nets[nd.first.Index()].drivers.size()) {
-        plain_v.ok = false;
-      }
+          nd.second.Index() >= d.nets[nd.first.Index()].drivers.size()) plain_v.ok = false;
     }
-    if (!plain_v.ok) {
-      return std::unexpected(
-          Error::Make(ErrorCode::kIo, "tagged template slot or OOB ID in clocking block"));
-    }
+    if (!plain_v.ok)
+      return std::unexpected(Error::Make(ErrorCode::kIo, "tagged template slot or OOB ID in clocking block"));
   }
   for (const ir::SimCovergroup& cg : d.covergroups) {
     for (const auto& ev : cg.event_sensitivity) {

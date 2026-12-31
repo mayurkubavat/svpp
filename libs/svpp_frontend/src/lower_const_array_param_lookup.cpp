@@ -398,8 +398,11 @@ std::optional<ClassConstArrayParam> Lowerer::LookupConstArrayParamForExpr(
   if (rid == nullptr) {
     return std::nullopt;
   }
-  if (const auto* ca = LookupClassConstArrayParam(*rid, sidx, fb); ca != nullptr) {
-    return *ca;
+  const bool is_unqual = rid->package_scope.empty() && rid->scope_chain.empty();
+  if (!is_unqual) {
+    if (const auto* ca = LookupClassConstArrayParam(*rid, sidx, fb); ca != nullptr) {
+      return *ca;
+    }
   }
   std::optional<ClassConstArrayParam> found;
   auto probe_pkg = [&](const std::string& p) -> bool {
@@ -476,6 +479,25 @@ std::optional<ClassConstArrayParam> Lowerer::LookupConstArrayParamForExpr(
   if (!rid->package_scope.empty() || !rid->scope_chain.empty()) {
     return std::nullopt;
   }
+  if (fb != nullptr &&
+      (fb->slot_by_name.contains(rid->name) || fb->static_signals.contains(rid->name) ||
+       fb->static_arrays.contains(rid->name) || fb->local_val_params.contains(rid->name) ||
+       fb->local_real_params.contains(rid->name) || fb->local_str_params.contains(rid->name))) {
+    return std::nullopt;
+  }
+  if (fb != nullptr) {
+    if (const auto lit = fb->local_array_params.find(rid->name);
+        lit != fb->local_array_params.end()) {
+      return lit->second;
+    }
+  }
+  if (ForEachLocalImportPkg(
+          rid->name, [&](const std::string& p) { return search_pkg(p, false); }, fb)) {
+    return found;
+  }
+  if (const auto* ca = LookupClassConstArrayParam(*rid, sidx, fb); ca != nullptr) {
+    return *ca;
+  }
   if (IsConstArrayIdentShadowedInLocalOrClass(rid->name, fb)) {
     return std::nullopt;
   }
@@ -487,10 +509,6 @@ std::optional<ClassConstArrayParam> Lowerer::LookupConstArrayParamForExpr(
                  : ((current_class_.IsValid() && current_class_.Index() < class_pkg_by_id_.size())
                         ? class_pkg_by_id_[current_class_.Index()]
                         : std::string{}));
-  if (ForEachLocalImportPkg(
-          rid->name, [&](const std::string& p) { return search_pkg(p, false); }, fb)) {
-    return found;
-  }
   if (!eff_pkg.empty() && search_pkg(eff_pkg, true)) {
     return found;
   }

@@ -230,9 +230,9 @@ struct InsideContainerInfo {
 }
 
 template <typename ImplT, typename EvalValT>
-[[nodiscard]] bool MatchInsideContainer(const HvlHeap& heap, const EvalValT& lhs,
-                                        const InsideContainerInfo& info, uint32_t handle,
-                                        size_t depth, bool& saw_unknown) {
+[[nodiscard]] bool MatchInsideContainer(const ImplT& impl, const StateBuffer& state,
+                                        const EvalValT& lhs, const InsideContainerInfo& info,
+                                        uint32_t handle, size_t depth, bool& saw_unknown) {
   if (handle == 0u || depth >= 16u || depth >= info.dim_kinds.size()) {
     return false;
   }
@@ -242,7 +242,8 @@ template <typename ImplT, typename EvalValT>
 
   const auto check_elem = [&](const HvlValue& el, bool slot_elem_string) -> bool {
     if (has_inner) {
-      return MatchInsideContainer<ImplT>(heap, lhs, info, el.AsHandle(), depth + 1u, saw_unknown);
+      return MatchInsideContainer<ImplT>(impl, state, lhs, info, el.AsHandle(), depth + 1u,
+                                         saw_unknown);
     }
     EvalValT ev;
     if (el.is_string || slot_elem_string || info.elem_is_string) {
@@ -268,7 +269,7 @@ template <typename ImplT, typename EvalValT>
   };
 
   if (cur_kind == ir::HvlKind::kDynArray) {
-    if (const auto* da = heap.GetDynArray(handle); da != nullptr) {
+    if (const auto* da = impl.LookupPreponedDynArray(state, handle); da != nullptr) {
       for (size_t i = 0u; i < da->Size(); ++i) {
         if (check_elem(da->Get(i), da->elem_string)) {
           return true;
@@ -278,7 +279,7 @@ template <typename ImplT, typename EvalValT>
     return false;
   }
   if (cur_kind == ir::HvlKind::kQueue) {
-    if (const auto* q = heap.GetQueue(handle); q != nullptr) {
+    if (const auto* q = impl.LookupPreponedQueue(state, handle); q != nullptr) {
       for (size_t i = 0u; i < q->Size(); ++i) {
         if (check_elem(q->Get(i), q->elem_string)) {
           return true;
@@ -289,7 +290,7 @@ template <typename ImplT, typename EvalValT>
   }
   if (cur_kind == ir::HvlKind::kAssocArray) {
     // IEEE 1800-2023 §11.4.13: associative array expansion iterates element values (not keys).
-    if (const auto* aa = heap.GetAssocArray(handle); aa != nullptr) {
+    if (const auto* aa = impl.LookupPreponedAssocArray(state, handle); aa != nullptr) {
       if (aa->key_is_string) {
         for (const auto& [k, v] : aa->str_map) {
           (void)k;
@@ -357,7 +358,7 @@ template <typename ImplT, typename EvalValT>
       sub_info.kind = arr.hvl_elem_kind;
       sub_info.dim_kinds.push_back(arr.hvl_elem_kind);
       const auto sub_h = static_cast<uint32_t>(v.ToU64().value_or(0u));
-      if (MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sub_info, sub_h, 0u, saw_unknown)) {
+      if (MatchInsideContainer<ImplT>(impl, state, lhs, sub_info, sub_h, 0u, saw_unknown)) {
         return true;
       }
     } else {
@@ -409,7 +410,7 @@ template <typename ImplT, typename EvalValT>
         const InsideContainerInfo sinfo = MakeContainerFromSignal(s);
         const Logic4 v = impl.ReadEffectiveSignal(state, sid).value_or(Logic4::Zero(s.width));
         if (IsInsideContainerKind(sinfo.kind)) {
-          return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sinfo,
+          return MatchInsideContainer<ImplT>(impl, state, lhs, sinfo,
                                              static_cast<uint32_t>(v.ToU64().value_or(0u)), 0u,
                                              saw_unknown);
         }
@@ -441,19 +442,19 @@ template <typename ImplT, typename EvalValT>
   // Never return `std::nullopt` after evaluating `base` to preserve single-evaluation semantics.
   if (rkind != ir::HvlKind::kNone && rkind != ir::HvlKind::kClassObject) {
     if (rkind == ir::HvlKind::kAssocArray && (of.field_name == "num" || of.field_name == "size")) {
-      const auto* aa = impl.hvl_heap.GetAssocArray(raw_h);
+      const auto* aa = impl.LookupPreponedAssocArray(state, raw_h);
       const size_t n =
           (aa == nullptr) ? 0u : (aa->key_is_string ? aa->str_map.size() : aa->int_map.size());
       return match_val(EvalValT{.is_string = false, .logic = Logic4::FromU64(32, n, true)});
     }
     if (of.field_name == "size" || of.field_name == "__foreach_size") {
       if (rkind == ir::HvlKind::kQueue) {
-        const auto* q = impl.hvl_heap.GetQueue(raw_h);
+        const auto* q = impl.LookupPreponedQueue(state, raw_h);
         return match_val(EvalValT{.is_string = false,
                                   .logic = Logic4::FromU64(32, q ? q->Size() : 0u, true)});
       }
       if (rkind == ir::HvlKind::kDynArray) {
-        const auto* da = impl.hvl_heap.GetDynArray(raw_h);
+        const auto* da = impl.LookupPreponedDynArray(state, raw_h);
         return match_val(EvalValT{.is_string = false,
                                   .logic = Logic4::FromU64(32, da ? da->Size() : 0u, true)});
       }
@@ -497,7 +498,7 @@ template <typename ImplT, typename EvalValT>
     const HvlValue& fv = obj->fields[fit->second];
     const InsideContainerInfo finfo = MakeContainerFromField(fm);
     if (IsInsideContainerKind(finfo.kind)) {
-      return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, finfo, fv.AsHandle(), 0u, saw_unknown);
+      return MatchInsideContainer<ImplT>(impl, state, lhs, finfo, fv.AsHandle(), 0u, saw_unknown);
     }
     EvalValT pv;
     if (fm.is_real) {
@@ -517,7 +518,7 @@ template <typename ImplT, typename EvalValT>
     const InsideContainerInfo sinfo = MakeContainerFromSignal(s);
     const Logic4 v = impl.ReadEffectiveSignal(state, sfit->second).value_or(Logic4::Zero(s.width));
     if (IsInsideContainerKind(sinfo.kind)) {
-      return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, sinfo,
+      return MatchInsideContainer<ImplT>(impl, state, lhs, sinfo,
                                          static_cast<uint32_t>(v.ToU64().value_or(0u)), 0u,
                                          saw_unknown);
     }
@@ -546,7 +547,7 @@ template <typename ImplT, typename EvalValT>
     if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
       const InsideContainerInfo rinfo = MakeContainerFromSlot(sub.locals[sub.return_slot]);
       if (IsInsideContainerKind(rinfo.kind)) {
-        return MatchInsideContainer<ImplT>(impl.hvl_heap, lhs, rinfo,
+        return MatchInsideContainer<ImplT>(impl, state, lhs, rinfo,
                                            static_cast<uint32_t>(res.logic.ToU64().value_or(0u)),
                                            0u, saw_unknown);
       }
@@ -602,7 +603,7 @@ std::optional<bool> Kernel::Impl::TryMatchInsideUnpackedItem(
   if (IsInsideContainerKind(cinfo.kind)) {
     const EvalVal cval = EvalExpr(design, state, item_expr, locals, now, rec_depth + 1);
     const auto handle = static_cast<uint32_t>(cval.logic.ToU64().value_or(0u));
-    return MatchInsideContainer<Kernel::Impl>(hvl_heap, lhs, cinfo, handle, 0u, saw_unknown);
+    return MatchInsideContainer<Kernel::Impl>(*this, state, lhs, cinfo, handle, 0u, saw_unknown);
   }
   if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&item_expr.node); of != nullptr) {
     return TryMatchDynamicObjFieldItem(*this, design, state, lhs, *of, locals, now, rec_depth,

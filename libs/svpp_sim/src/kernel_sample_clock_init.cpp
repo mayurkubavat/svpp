@@ -501,7 +501,8 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
       RecordCandidateClock(scan_ctx, ec.sig, ec.edge);
     }
     const SampleClockScanState ast{.clk = a.clock_sig, .edge = a.clock_edge, .sampled = true};
-    ScanExprSampleClocks(a.disable_iff.get(), scan_ctx, ast);
+    ScanExprSampleClocks(a.disable_iff.get(), scan_ctx,
+                         SampleClockScanState{.clk = a.clock_sig, .edge = a.clock_edge, .sampled = false});
     for (const ir::SimSvaSeqStep& stp : a.antecedent) {
       ScanExprSampleClocks(stp.expr.get(), scan_ctx, ast);
     }
@@ -597,12 +598,25 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
 
   for (const ir::SimClockingBlock& cb : design.clockings) {
     RecordCandidateClock(scan_ctx, cb.clock_sig, cb.clock_edge);
-    for (const auto& [sname, csig] : cb.signals) {
-      (void)sname;
-      RecordPreponedSignal(scan_ctx, csig);
+    for (const auto& [sname, csig] : cb.signals) { (void)sname; RecordPreponedSignal(scan_ctx, csig); }
+    for (const auto& [aname, aid] : cb.arrays) {
+      (void)aname;
+      if (aid.IsValid() && aid.Index() < design.arrays.size()) {
+        scan_ctx.needs_preponed_arrays = true;
+        scan_ctx.preponed_arr_set.insert(aid.raw);
+      }
     }
-    ScanExprSampleClocks(cb.iff_expr.get(), scan_ctx,
-                         SampleClockScanState{.clk = cb.clock_sig, .edge = cb.clock_edge});
+    if (cb.owner_scope.IsValid() && cb.owner_scope.Index() < design.scopes.size()) {
+      for (ArrayId aid : design.scopes[cb.owner_scope.Index()].arrays) {
+        if (!aid.IsValid() || aid.Index() >= design.arrays.size()) continue;
+        const std::string& aname = design.arrays[aid.Index()].name;
+        if (!cb.arrays.contains(aname) && (cb.input_skews.contains(aname) || cb.output_skews.contains(aname))) {
+          scan_ctx.needs_preponed_arrays = true;
+          scan_ctx.preponed_arr_set.insert(aid.raw);
+        }
+      }
+    }
+    ScanExprSampleClocks(cb.iff_expr.get(), scan_ctx, {cb.clock_sig, cb.clock_edge});
   }
   for (const ir::SimProcess& proc : design.processes) {
     scan_ctx.active_sig_map = design.ProcessSigTable(proc);
@@ -682,18 +696,13 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
                           !sva_history_arrays_.empty();
   needs_preponed_hvl_containers = scan_ctx.needs_preponed_hvl_containers;
 
-  for (uint32_t raw : scan_ctx.history_sig_set) {
-    RecordPreponedSignal(scan_ctx, SignalId(raw));
-  }
-  for (uint32_t raw : scan_ctx.history_arr_set) {
-    scan_ctx.preponed_arr_set.insert(raw);
-  }
+  for (uint32_t raw : scan_ctx.history_sig_set) RecordPreponedSignal(scan_ctx, SignalId(raw));
+  for (uint32_t raw : scan_ctx.history_arr_set) scan_ctx.preponed_arr_set.insert(raw);
   // Ensure GC-traced HVL handle signals stay synchronized when Preponed state is captured.
   if (needs_preponed_signals) {
     for (const ir::SimSignal& s : design.signals) {
-      if (detail::IsGcTracedHvlKind(s.hvl_kind) || !s.embedded_handle_offsets.empty()) {
+      if (detail::IsGcTracedHvlKind(s.hvl_kind) || !s.embedded_handle_offsets.empty())
         RecordPreponedSignal(scan_ctx, s.id);
-      }
     }
   }
   preponed_all_signals_ = scan_ctx.preponed_all_signals || scan_ctx.needs_full_history_signals;
@@ -702,17 +711,13 @@ void Kernel::Impl::InitProgramAndSvaRuntime(const ir::SimDesign& design) {
   preponed_needed_signals_.clear();
   preponed_needed_signals_.reserve(scan_ctx.preponed_sig_set.size());
   for (uint32_t raw : scan_ctx.preponed_sig_set) {
-    if (raw < design.signals.size()) {
-      preponed_needed_signals_.push_back(SignalId(raw));
-    }
+    if (raw < design.signals.size()) preponed_needed_signals_.push_back(SignalId(raw));
   }
   std::ranges::sort(preponed_needed_signals_, [](SignalId a, SignalId b) { return a.raw < b.raw; });
   preponed_needed_arrays_.clear();
   preponed_needed_arrays_.reserve(scan_ctx.preponed_arr_set.size());
   for (uint32_t raw : scan_ctx.preponed_arr_set) {
-    if (raw < design.arrays.size()) {
-      preponed_needed_arrays_.push_back(ArrayId(raw));
-    }
+    if (raw < design.arrays.size()) preponed_needed_arrays_.push_back(ArrayId(raw));
   }
   std::ranges::sort(preponed_needed_arrays_, [](ArrayId a, ArrayId b) { return a.raw < b.raw; });
   BuildSvaFastMeta(design);

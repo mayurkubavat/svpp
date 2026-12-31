@@ -68,6 +68,7 @@ struct SimClockingBlock {
   bool default_input_is_zero = false;        ///< True if `default input #0;` (Observed region).
   uint64_t output_skew = 0;                  ///< Default positive output skew (`#0` = 0).
   std::unordered_map<std::string, SignalId> signals;         ///< Member name -> target SignalId.
+  std::unordered_map<std::string, ArrayId> arrays;           ///< Member name -> target ArrayId for unpacked array clockvars.
   std::unordered_map<std::string, uint64_t> input_skews;     ///< Per-signal input skew overrides.
   std::unordered_map<std::string, bool> input_is_zero_skew;  ///< Per-signal `#0` input skew flag.
   std::unordered_map<std::string, uint64_t> output_skews;    ///< Per-signal output skew overrides.

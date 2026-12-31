@@ -70,63 +70,6 @@ std::optional<ir::FileIoIrStmt::Kind> FileIoTaskKind(std::string_view n) noexcep
   return LookupMap(kMap, n);
 }
 
-const ir::ConstExpr* AsPlainIntConst(const ir::IrExprPtr& e) noexcept {
-  const auto* c = (e != nullptr) ? std::get_if<ir::ConstExpr>(&e->node) : nullptr;
-  return (c != nullptr && !c->is_unsized_fill && !c->is_real) ? c : nullptr;
-}
-
-std::optional<Logic4> TryFoldCastConst(const ir::CastIrExpr& cast) {
-  if (cast.to_real || cast.to_string || cast.to_string_id || cast.from_real_to_int ||
-      cast.self_determined_operand || cast.target_width == 0u || !cast.operand)
-    return std::nullopt;
-  std::optional<Logic4> val;
-  if (const auto* c = AsPlainIntConst(cast.operand)) {
-    val = c->value;
-  } else if (const auto* b = std::get_if<ir::BinaryIrExpr>(&cast.operand->node);
-             b && (b->op == ir::IrBinaryOp::kAdd || b->op == ir::IrBinaryOp::kSub ||
-                   b->op == ir::IrBinaryOp::kMul)) {
-    if (const auto *lc = AsPlainIntConst(b->lhs), *rc = AsPlainIntConst(b->rhs); lc && rc) {
-      const uint32_t w = std::max({cast.target_width, lc->value.Width(), rc->value.Width()});
-      const bool s = lc->value.IsSigned() && rc->value.IsSigned();
-      const Logic4 lv = lc->value.Resize(w, s), rv = rc->value.Resize(w, s);
-      val = b->op == ir::IrBinaryOp::kAdd
-                ? lv.Add(rv)
-                : (b->op == ir::IrBinaryOp::kSub ? lv.Sub(rv) : lv.Mul(rv));
-    }
-  }
-  if (!val)
-    return std::nullopt;
-  Logic4 folded = val->Resize(cast.target_width, val->IsSigned())
-                      .Resize(cast.target_width, cast.target_signed.value_or(val->IsSigned()));
-  if (cast.to_two_state) {
-    if (!folded.IsKnown())
-      return std::nullopt;
-    folded = folded.ToTwoState();
-  }
-  return folded;
-}
-
-bool TryApplyBuiltinCast(std::string_view target, ir::CastIrExpr& cast) {
-  struct Spec {
-    std::string_view name;
-    uint32_t w;
-    bool sgn, two, from_real;
-  };
-  static constexpr Spec kSpecs[] = {
-      {"int", 32, true, true, true},       {"integer", 32, true, false, false},
-      {"shortint", 16, true, true, false}, {"longint", 64, true, true, false},
-      {"byte", 8, true, true, false},      {"time", 64, false, false, false},
-      {"bit", 1, false, true, false},      {"logic", 1, false, false, false},
-      {"reg", 1, false, false, false}};
-  for (const Spec& s : kSpecs)
-    if (target == s.name) {
-      cast.target_width = s.w, cast.target_signed = s.sgn, cast.to_two_state = s.two,
-      cast.from_real_to_int = s.from_real;
-      return true;
-    }
-  return false;
-}
-
 }  // namespace
 
 Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::optional<size_t> sidx,
@@ -221,7 +164,29 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
       };
       if (const auto dk = DisplayTaskKind(cid->name)) {
         ir::DisplayIrStmt ds{.kind = *dk};
-        SVPP_RETURN_IF_ERROR(lower_fmt_args(0u, ds.args));
+        size_t arg_start = 0u;
+        if (*dk == ir::DisplayKind::kFatal && !call->args.empty()) {
+          // IEEE 1800-2023 §20.10: `$fatal [(finish_number [, list_of_arguments])]`.
+          // Skip optional leading integer `finish_number` (`0`, `1`, `2`) or omitted slot.
+          if (call->args[0] == nullptr) {
+            arg_start = 1u;
+          } else if (!std::holds_alternative<lang::StringLiteralExpr>(call->args[0]->node) &&
+                     !EvalStaticString(*call->args[0], sidx.value_or(scopes_.size()), fb)
+                          .has_value()) {
+            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr a0,
+                                  LowerExpr(*call->args[0], sidx, fb, nullptr, pkg_ctx));
+            if (!InferIrType(design_, *a0, fb, current_class_).is_str) {
+              arg_start = 1u;
+            }
+          }
+          if (arg_start >= call->args.size()) {
+            ds.args.push_back(MakeIrExpr(ir::StringConstExpr{.value = "%s: $fatal"}, expr.loc));
+            ds.args.push_back(
+                MakeIrExpr(ir::StringConstExpr{.value = sources_.FormatLoc(expr.loc)}, expr.loc));
+            return MakeIrStmt(std::move(ds), expr.loc);
+          }
+        }
+        SVPP_RETURN_IF_ERROR(lower_fmt_args(arg_start, ds.args));
         return MakeIrStmt(std::move(ds), expr.loc);
       }
       if ((cid->name == "$swrite" || cid->name == "$sformat") && call->args.size() >= 2 &&
@@ -386,6 +351,10 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         return MakeIrStmt(
             ir::RandomizeIrStmt{.expr = std::make_unique<ir::RandomizeIrExpr>(std::move(re))},
             expr.loc);
+      }
+      if (const auto hier_sub = TryResolveHierarchicalSubprogram(*mem, sidx, fb);
+          hier_sub.has_value()) {
+        return lower_task_call(*hier_sub);
       }
       if (!ResolveHierarchicalScopeTarget(*mem->base, sidx, fb)) {
         if (mem->member == "push_back" || mem->member == "push_front" ||
@@ -622,123 +591,18 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
     SVPP_ASSIGN_OR_RETURN(const uint32_t sub_id, ResolveCallee(*call->callee, sidx, pkg_ctx));
     return lower_task_call(sub_id);
   }
-  return MakeIrStmt(ir::NopStmt{}, expr.loc);
-}
-
-Result<ir::IrExprPtr> Lowerer::LowerCastExprExt(const lang::CastExpr& node,
-                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                                const std::string& pkg_ctx, SourceLoc loc) {
-  std::optional<lang::ResolvedType> type_hint;
-  ir::CastIrExpr cast;
-  auto apply_rt = [&](lang::ResolvedType rt, bool keep_hint, bool from_real = false) {
-    if (rt.kind == lang::BaseTypeKind::kString)
-      cast.to_string = true;
-    else if (rt.kind == lang::BaseTypeKind::kReal)
-      cast.target_width = 64, cast.to_real = true;
-    else
-      cast.target_width = rt.width, cast.target_signed = rt.is_signed,
-      cast.to_two_state = !rt.four_state, cast.from_real_to_int = from_real;
-    if (keep_hint || !rt.struct_fields.empty() || !rt.enum_members.empty() || rt.is_tagged_union)
-      type_hint = std::move(rt);
-  };
-  auto apply_type_op_expr = [&](const lang::Expr& te) -> Status {
-    if (const auto* id = std::get_if<lang::IdentExpr>(&te.node); id && id->scope_chain.empty()) {
-      const lang::ResolvedType* rt = nullptr;
-      bool shadowed_by_class_member = false;
-      if (id->package_scope.empty() && fb) {
-        if (const auto it = fb->type_by_name.find(id->name); it != fb->type_by_name.end())
-          rt = &it->second;
-        else if (const auto sit = fb->static_types.find(id->name); sit != fb->static_types.end())
-          rt = &sit->second;
-      }
-      if (!rt && id->package_scope.empty() && current_class_.IsValid()) {
-        for (ClassId w = current_class_; w.IsValid() && w.Index() < design_.classes.size();
-             w = design_.classes[w.Index()].base_class) {
-          if (w.Index() < class_field_types_.size()) {
-            if (const auto cit = class_field_types_[w.Index()].find(id->name);
-                cit != class_field_types_[w.Index()].end()) {
-              rt = &cit->second;
-              break;
-            }
-          }
-          const auto& cls = design_.classes[w.Index()];
-          if (cls.field_index.contains(id->name) || cls.static_fields.contains(id->name)) {
-            shadowed_by_class_member = true;
-            break;
-          }
-        }
-      }
-      if (!rt && !shadowed_by_class_member && id->package_scope.empty() && sidx)
-        rt = LookupScopeSignalType(*sidx, id->name);
-      if (!rt && !shadowed_by_class_member && id->package_scope.empty() && sidx &&
-          scopes_[*sidx].elab)
-        rt = scopes_[*sidx].elab->FindParamType(id->name);
-      if (rt)
-        return apply_rt(*rt, false), OkStatus();
-      if (!shadowed_by_class_member) {
-        lang::DataType ndt{.kind = lang::BaseTypeKind::kNamed,
-                           .type_name = lang::CompactString(id->name),
-                           .package_name = lang::CompactString(id->package_scope)};
-        if (lang::ResolvedType trt = ResolveDataTypeFull(ndt, sidx);
-            trt.kind != lang::BaseTypeKind::kNamed || !trt.struct_fields.empty() ||
-            !trt.enum_members.empty())
-          return apply_rt(std::move(trt), false), OkStatus();
-      }
-    }
-    SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr lowered, LowerExpr(te, sidx, fb, nullptr, pkg_ctx));
-    const IrTypeSummary info = InferIrType(design_, *lowered, fb, current_class_);
-    if (info.is_real || IsRealOperand(*lowered, fb))
-      cast.target_width = 64, cast.to_real = true;
-    else if (info.is_str)
-      cast.to_string = true;
-    else
-      cast.target_width = info.w, cast.target_signed = info.sgn,
-      cast.to_two_state = !info.four_state.value_or(IsLoweredExprFourState(*lowered, fb));
-    return OkStatus();
-  };
-  if (node.target_type == "signed" || node.target_type == "unsigned")
-    cast.target_signed = (node.target_type == "signed");
-  else if (node.target_type == "real" || node.target_type == "shortreal" ||
-           node.target_type == "realtime")
-    cast.target_width = 64, cast.to_real = true;
-  else if (node.target_type == "string")
-    cast.to_string = true;
-  else if (node.target_data_type != nullptr) {
-    if (node.target_data_type->is_type_op && node.target_data_type->type_op_expr != nullptr) {
-      SVPP_RETURN_IF_ERROR(apply_type_op_expr(*node.target_data_type->type_op_expr));
-    } else {
-      const bool from_real = node.target_data_type->kind == lang::BaseTypeKind::kInt &&
-                             !node.target_data_type->explicit_unsigned &&
-                             node.target_data_type->packed_dims.empty();
-      apply_rt(ResolveDataTypeFull(*node.target_data_type, sidx), false, from_real);
-    }
-  } else if (!node.target_type.empty() && !TryApplyBuiltinCast(node.target_type, cast)) {
-    lang::DataType named_dt{.kind = lang::BaseTypeKind::kNamed,
-                            .type_name = lang::CompactString(node.target_type),
-                            .package_name = lang::CompactString(node.package_scope)};
-    lang::ResolvedType rt = ResolveDataTypeFull(named_dt, sidx);
-    if (rt.kind == lang::BaseTypeKind::kNamed && rt.struct_fields.empty() &&
-        rt.enum_members.empty() &&
-        (LookupClassByName(rt.type_name, sidx) || LookupClassByName(node.target_type, sidx)))
-      return LowerExpr(*node.operand, sidx, fb, nullptr, pkg_ctx);
-    apply_rt(std::move(rt), true);
-  } else if (node.target_type.empty() && node.width_expr != nullptr) {
-    if (const auto* top = std::get_if<lang::TypeOpExpr>(&node.width_expr->node); top != nullptr) {
-      if (top->data_type != nullptr)
-        apply_rt(ResolveDataTypeFull(*top->data_type, sidx), false);
-      else if (top->expr != nullptr)
-        SVPP_RETURN_IF_ERROR(apply_type_op_expr(*top->expr));
-    } else {
-      SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*node.width_expr, sidx.value_or(0), fb));
-      cast.target_width = static_cast<uint32_t>(std::max<int64_t>(1, w));
+  if (const auto* pmem = std::get_if<lang::MemberExpr>(&expr.node); pmem != nullptr) {
+    if (const auto hier_sub = TryResolveHierarchicalSubprogram(*pmem, sidx, fb);
+        hier_sub.has_value()) {
+      ir::TaskCallIrStmt tc{.subprogram_id = *hier_sub};
+      const std::vector<lang::ExprPtr> no_args;
+      const std::vector<std::string> no_names;
+      SVPP_RETURN_IF_ERROR(LowerOrderedCallArgs(*hier_sub, no_args, no_names, sidx, fb, pkg_ctx,
+                                                expr.loc, tc.args, tc.arg_lvals));
+      return MakeIrStmt(std::move(tc), expr.loc);
     }
   }
-  SVPP_ASSIGN_OR_RETURN(cast.operand, LowerExpr(*node.operand, sidx, fb,
-                                                type_hint ? &(*type_hint) : nullptr, pkg_ctx));
-  if (!type_hint)
-    if (auto folded = TryFoldCastConst(cast))
-      return MakeIrExpr(ir::ConstExpr{.value = std::move(*folded)}, loc);
-  return MakeIrExpr(std::move(cast), loc);
+  return MakeIrStmt(ir::NopStmt{}, expr.loc);
 }
 
 }  // namespace svpp::frontend::detail

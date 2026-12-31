@@ -69,11 +69,11 @@ TEST(SvppClockingBindTest, ClockingLatchedSamplingPositiveSkewsAndIntraCycleDriv
         @(cb);  // t=5: cb samples din=0x11 (#1step), din_skew=0x22 (#2 at t=3), bidir=0x20
         cb.dout <= 8'hA5;  // output #2 -> commits at t=7
         cb.bidir <= 8'h44; // inout output #1 -> commits at t=6
-        #1;  // t=6: bidir updated (0x44), dout still 0x00
-        $display("T6 bidir=%0h dout=%0h", bidir, dout);
-        #1;  // t=7: mid-cycle read of cb.din/cb.din_skew must STILL return t=5 latched samples!
-        $display("T7 lat_din=%0h live_din=%0h lat_sk=%0h live_sk=%0h dout=%0h",
-                 cb.din, din, cb.din_skew, din_skew, dout);
+        #1;  // t=6: bidir updates in Re-NBA (0x44), dout still 0x00
+        $strobe("T6 bidir=%0h dout=%0h", bidir, dout);
+        #1;  // t=7: mid-cycle read of cb.din/cb.din_skew must STILL return t=5 latched samples; dout commits in Re-NBA
+        $strobe("T7 lat_din=%0h live_din=%0h lat_sk=%0h live_sk=%0h dout=%0h",
+                cb.din, din, cb.din_skew, din_skew, dout);
         // Intra-assignment cycle drive: schedule 0xEE two clock edges later (t=25) + output #2 (t=27)
         cb.dout <= ##2 8'hEE;
         @(cb);  // t=15: next clock edge updates cb.din=0x99, cb.din_skew=0x88; dout still 0xA5
