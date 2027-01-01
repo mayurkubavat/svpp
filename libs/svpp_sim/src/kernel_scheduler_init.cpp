@@ -627,11 +627,12 @@ Status Kernel::Impl::RunActiveRegionWave(const ir::SimDesign& design, StateBuffe
   }
 
   const bool need_timing = profiler_enabled || phase_profile_enabled_;
-  // Evaluate pure combinational wave (adaptive scalar / persistent spin-barrier parallel).
   if (!comb_wave.empty()) {
+    const bool solo_comb = fallback_comb_wave.empty() && ff_wave.empty() &&
+                           wave_ff_batches.empty() && serial_wave.empty();
     const auto t0 = need_timing ? std::chrono::steady_clock::now()
                                 : std::chrono::steady_clock::time_point{};
-    if (Status st = RunParallelCombWave(design, state, comb_wave, now); !st.has_value()) {
+    if (Status st = RunParallelCombWave(design, state, comb_wave, now, solo_comb); !st.has_value()) {
       MaterializeFfBatches(wave_ff_batches);
       return st;
     }

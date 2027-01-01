@@ -2473,7 +2473,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void EvalCombinationalIntoLog(const ir::SimDesign& design, const StateBuffer& state,
                                 const ir::SimProcess& proc, uint64_t now, detail::SimWriteLog& log);
   Status RunParallelCombWave(const ir::SimDesign& design, StateBuffer& state,
-                             std::vector<ProcessId>& comb_wave, uint64_t now);
+                             std::vector<ProcessId>& comb_wave, uint64_t now,
+                             bool allow_levelized_absorb = false);
   Status RunSplittableCombBlock(const ir::SimDesign& design, StateBuffer& state, ProcessId pid,
                                 uint64_t now);
   Status RunParallelFfWave(const ir::SimDesign& design, StateBuffer& state,

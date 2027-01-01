@@ -674,6 +674,7 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
   plan.parallel_ff_eligible.resize(n, false);
   plan.two_state_cone_eligible.resize(n, false);
   plan.four_state_narrow_cone_eligible.resize(n, false);
+  plan.four_state_wide256_cone_eligible.resize(n, false);
   plan.signal_is_forced_target.resize(design.signals.size(), false);
   plan.design_has_procedural_force = false;
   plan.process_cost.resize(n, 1u);
@@ -753,29 +754,23 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
     plan.process_cost[i] = std::max<uint32_t>(1u, cost);
   }
 
-  // Weight-balanced LPT bin packing (heaviest processes assigned first, ProcessId tie-breaker).
-  std::vector<size_t> order(n);
-  for (size_t i = 0; i < n; ++i) {
-    order[i] = i;
-  }
-  std::ranges::stable_sort(
-      order, [&](size_t a, size_t b) { return plan.process_cost[a] > plan.process_cost[b]; });
-  std::vector<uint64_t> bucket_load(kParts, 0u);
-  for (size_t idx : order) {
-    uint32_t best = 0u;
-    for (uint32_t p = 1u; p < kParts; ++p) {
-      if (bucket_load[p] < bucket_load[best]) {
-        best = p;
-      }
+  // Gather canonical write sets for parallel-eligible processes once to drive both
+  // topological combinational levelization and disjoint-write partition assignment.
+  std::vector<std::vector<uint32_t>> proc_sig_writes(n);
+  std::vector<std::vector<uint32_t>> proc_arr_writes(design.arrays.empty() ? 0u : n);
+  for (size_t i = 0u; i < n; ++i) {
+    const bool is_comb = plan.parallel_eligible[i] || plan.parallel_comb_eligible[i] ||
+                         plan.parallel_level_comb[i];
+    if (!is_comb && !plan.parallel_ff_eligible[i]) {
+      continue;
     }
-    plan.process_partition[idx] = best;
-    bucket_load[best] += plan.process_cost[idx];
-    plan.buckets[best].push_back(design.processes[idx].id);
+    detail::GatherProcessWriteSets(
+        design, design.processes[i], proc_sig_writes[i],
+        (is_comb && !proc_arr_writes.empty()) ? &proc_arr_writes[i] : nullptr);
   }
-  // Keep every bucket sorted by ascending ProcessId for deterministic order.
-  for (auto& b : plan.buckets) {
-    std::ranges::sort(b, [](ProcessId a, ProcessId b_id) { return a.raw < b_id.raw; });
-  }
+
+  detail::ComputeTopologicalCombLevels(design, plan, proc_sig_writes, proc_arr_writes);
+  detail::AssignPartitionsAndDisjointCommitSafety(design, plan, proc_sig_writes);
   return plan;
 }
 

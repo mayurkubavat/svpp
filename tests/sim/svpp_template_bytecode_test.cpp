@@ -603,17 +603,24 @@ endmodule
       << "256 identical tiles must compile into O(1) bytecode templates, not 256 copies";
   EXPECT_GE(bc_rt.CompiledProcessCount(), static_cast<uint32_t>(kTiles * 2))
       << "All 256 tile comb + FF processes must bind to compiled bytecode";
+  EXPECT_TRUE(plan.has_disjoint_parallel_commit)
+      << "256 independent RTL tiles must qualify for disjoint-partition parallel commits";
 
-  // Run all 4 modes and assert 100% bit-exact equivalence across all signals & stdout.
+  // Run all modes and assert 100% bit-exact equivalence across all signals & stdout.
   const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, /*force_interp=*/true);
   const RunSnapshot scalar_bc = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
   const RunSnapshot parallel_bc = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  const RunSnapshot parallel8_bc = RunDesign(*design, BackendKind::kCpuParallel, 8u, false);
 
   EXPECT_EQ(interp.fastpath_evals, 0u);
   EXPECT_GT(scalar_bc.fastpath_evals, 0u);
   EXPECT_GT(parallel_bc.fastpath_evals, 0u);
+  EXPECT_GT(parallel8_bc.fastpath_evals, 0u);
   ExpectSnapshotsMatch(*design, interp, scalar_bc, "256-tile interp vs scalar_bc");
-  ExpectSnapshotsMatch(*design, interp, parallel_bc, "256-tile interp vs parallel_bc");
+  ExpectSnapshotsMatch(*design, interp, parallel_bc, "256-tile interp vs parallel_4t_bc");
+  ExpectSnapshotsMatch(*design, interp, parallel8_bc, "256-tile interp vs parallel_8t_bc");
+  EXPECT_EQ(parallel_bc.result.delta_count, scalar_bc.result.delta_count);
+  EXPECT_EQ(parallel8_bc.result.delta_count, scalar_bc.result.delta_count);
 
   // Reload from .ircache and verify bit-exact equivalence.
   const std::filesystem::path cache_path = TempIrCachePath("256_tile");
@@ -630,13 +637,15 @@ endmodule
   const double ms_cyc_interp = interp.wall_ms / static_cast<double>(kCycles);
   const double ms_cyc_scalar_bc = scalar_bc.wall_ms / static_cast<double>(kCycles);
   const double ms_cyc_par_bc = parallel_bc.wall_ms / static_cast<double>(kCycles);
+  const double ms_cyc_par8_bc = parallel8_bc.wall_ms / static_cast<double>(kCycles);
   std::cout << fmt::format(
       "[256-tile x {} cyc] templates={} compiled_procs={} | "
       "interp={:.3f} ms/cyc | scalar_bc={:.3f} ms/cyc ({:.2f}x) | "
-      "parallel_4t_bc={:.3f} ms/cyc ({:.2f}x)\n",
+      "parallel_4t_bc={:.3f} ms/cyc ({:.2f}x) | parallel_8t_bc={:.3f} ms/cyc ({:.2f}x)\n",
       kCycles, bc_rt.CompiledTemplateProgramCount(), bc_rt.CompiledProcessCount(), ms_cyc_interp,
       ms_cyc_scalar_bc, ms_cyc_interp / std::max(ms_cyc_scalar_bc, 1e-6), ms_cyc_par_bc,
-      ms_cyc_interp / std::max(ms_cyc_par_bc, 1e-6));
+      ms_cyc_interp / std::max(ms_cyc_par_bc, 1e-6), ms_cyc_par8_bc,
+      ms_cyc_interp / std::max(ms_cyc_par8_bc, 1e-6));
 }
 
 // =============================================================================
@@ -1004,6 +1013,593 @@ endmodule
   std::error_code ec;
   std::filesystem::remove(ckpt_early, ec);
   std::filesystem::remove(ckpt_mid, ec);
+}
+
+// =============================================================================
+// 9. Topological Combinational Levelization (8-Level Chain, Diamond DAG, Cycle
+//    Exclusion & Intermediate Edge-Waiter Soundness)
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, TopologicalCombLevelizationChainDiamondAndCycle) {
+  constexpr uint32_t kUnlevelized = std::numeric_limits<uint32_t>::max();
+
+  // Part A: 8-level combinational chain + diamond DAG + intermediate edge-waiter + gated cycle.
+  const std::string sv = R"(
+module top;
+  logic [15:0] din = 16'h0001;
+  logic        loop_en = 1'b0;
+
+  // 8-level deep combinational chain: s0 (L0) -> s1 (L1) -> ... -> s7 (L7).
+  logic [15:0] s0, s1, s2, s3, s4, s5, s6, s7;
+  always_comb s0 = din + 16'h0003;
+  always_comb s1 = (s0 ^ 16'h1021) + 16'h0005;
+  always_comb s2 = {s1[11:0], s1[15:12]} ^ 16'h00AA;
+  always_comb s3 = s2 + 16'h0107;
+  always_comb s4 = s3 ^ (s3 >> 3);
+  always_comb s5 = s4 + 16'h0033;
+  always_comb s6 = {s5[7:0], s5[15:8]} + 16'h0011;
+  always_comb s7 = s6 ^ 16'h5A5A;
+
+  // Diamond DAG with shortcut edge: d0 (L0) -> d1 (L1), d0 -> d2 (L1), (d0,d1,d2) -> d3 (L2).
+  logic [15:0] d0, d1, d2, d3;
+  always_comb d0 = din ^ 16'h0F0F;
+  always_comb d1 = d0 + 16'h0013;
+  always_comb d2 = d0 ^ 16'h0027;
+  always_comb d3 = (d1 + d2) ^ d0;
+
+  // Intermediate edge-sensitive observer on s3[0] to prove delta boundary preservation.
+  logic [15:0] edge_capture = 16'h0000;
+  always_ff @(posedge s3[0]) begin
+    edge_capture <= s2 ^ s3;
+  end
+
+  // Cyclic combinational pair (both must get comb_level == UINT32_MAX).
+  logic cyc_a, cyc_b;
+  assign cyc_a = loop_en ? ~cyc_b : 1'b0;
+  assign cyc_b = loop_en ? cyc_a  : 1'b1;
+
+  initial begin
+    for (int k = 0; k < 24; k++) begin
+      #5;
+      din = 16'(k * 17 + 5);
+      #2;
+      $display("K=%0d s7=%04h d3=%04h cap=%04h cyc=%0b%0b", k, s7, d3, edge_capture, cyc_a, cyc_b);
+    end
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("topo_comb_dag_cycle.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  EXPECT_EQ(plan.max_comb_level, 7u) << "8-level chain must produce max_comb_level == 7";
+
+  auto level_of_writer = [&](std::string_view sig_path) -> uint32_t {
+    const auto sid = design->FindSignal(sig_path);
+    EXPECT_TRUE(sid.has_value()) << sig_path;
+    if (!sid.has_value()) return kUnlevelized;
+    for (size_t i = 0u; i < design->processes.size(); ++i) {
+      const auto& ws = design->processes[i].write_signals;
+      if (std::ranges::find(ws, *sid) != ws.end()) {
+        return plan.comb_level[i];
+      }
+    }
+    return kUnlevelized;
+  };
+
+  for (uint32_t lvl = 0u; lvl < 8u; ++lvl) {
+    EXPECT_EQ(level_of_writer(fmt::format("top.s{}", lvl)), lvl) << "stage s" << lvl;
+  }
+  EXPECT_EQ(level_of_writer("top.d0"), 0u);
+  EXPECT_EQ(level_of_writer("top.d1"), 1u);
+  EXPECT_EQ(level_of_writer("top.d2"), 1u);
+  EXPECT_EQ(level_of_writer("top.d3"), 2u);
+  EXPECT_EQ(level_of_writer("top.cyc_a"), kUnlevelized) << "cyclic comb process must be unlevelized";
+  EXPECT_EQ(level_of_writer("top.cyc_b"), kUnlevelized) << "cyclic comb process must be unlevelized";
+
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, /*force_interp=*/true);
+  const RunSnapshot scalar = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot par4 = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  const RunSnapshot par8 = RunDesign(*design, BackendKind::kCpuParallel, 8u, false);
+
+  ExpectSnapshotsMatch(*design, interp, scalar, "topo interp vs scalar");
+  ExpectSnapshotsMatch(*design, interp, par4, "topo interp vs parallel_4t");
+  ExpectSnapshotsMatch(*design, interp, par8, "topo interp vs parallel_8t");
+  EXPECT_EQ(par4.result.delta_count, scalar.result.delta_count);
+  EXPECT_EQ(par8.result.delta_count, scalar.result.delta_count);
+
+  // Part B: Pure 8-level chain (no intermediate edge waiters) must settle in far fewer deltas
+  // than the unlevelized interpreter reference while remaining 100% bit-exact across 4 modes.
+  std::string chain_sv = R"(
+module top;
+  logic [15:0] din = 16'h0001;
+)";
+  for (int lane = 0; lane < 32; ++lane) {
+    chain_sv += fmt::format(
+        "  logic [15:0] c{0}_0, c{0}_1, c{0}_2, c{0}_3, c{0}_4, c{0}_5, c{0}_6, c{0}_7;\n"
+        "  always_comb c{0}_0 = din + 16'h{1:04x};\n"
+        "  always_comb c{0}_1 = (c{0}_0 ^ 16'h1021) + 16'h0003;\n"
+        "  always_comb c{0}_2 = (c{0}_1 << 1) ^ 16'h0055;\n"
+        "  always_comb c{0}_3 = c{0}_2 + 16'h0011;\n"
+        "  always_comb c{0}_4 = c{0}_3 ^ (c{0}_3 >> 2);\n"
+        "  always_comb c{0}_5 = c{0}_4 + 16'h0029;\n"
+        "  always_comb c{0}_6 = c{0}_5 ^ 16'h0F0F;\n"
+        "  always_comb c{0}_7 = c{0}_6 + 16'h0077;\n",
+        lane, (lane * 19 + 7) & 0xFFFF);
+  }
+  chain_sv += R"(
+  initial begin
+    for (int step = 0; step < 30; step++) begin
+      #5;
+      din = 16'(step * 23 + 11);
+    end
+    #5;
+    $display("CHAIN c0=%04h c15=%04h c31=%04h", c0_7, c15_7, c31_7);
+    $finish;
+  end
+endmodule
+)";
+
+  auto chain_design = CompileString("topo_pure_8level_chain.sv", chain_sv);
+  ASSERT_TRUE(chain_design.has_value()) << chain_design.error().Format();
+  const PartitionPlan chain_plan = svpp::ir::BuildPartitionPlan(*chain_design, 4u);
+  EXPECT_EQ(chain_plan.max_comb_level, 7u);
+  EXPECT_TRUE(chain_plan.has_disjoint_parallel_commit);
+
+  const RunSnapshot c_interp = RunDesign(*chain_design, BackendKind::kCpuScalar, 1u, true);
+  const RunSnapshot c_scalar = RunDesign(*chain_design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot c_par4 = RunDesign(*chain_design, BackendKind::kCpuParallel, 4u, false);
+  const RunSnapshot c_par8 = RunDesign(*chain_design, BackendKind::kCpuParallel, 8u, false);
+
+  ExpectSnapshotsMatch(*chain_design, c_interp, c_scalar, "pure8 interp vs scalar");
+  ExpectSnapshotsMatch(*chain_design, c_interp, c_par4, "pure8 interp vs parallel_4t");
+  ExpectSnapshotsMatch(*chain_design, c_interp, c_par8, "pure8 interp vs parallel_8t");
+  EXPECT_EQ(c_par4.result.delta_count, c_scalar.result.delta_count);
+  EXPECT_EQ(c_par8.result.delta_count, c_scalar.result.delta_count);
+  EXPECT_LT(c_scalar.result.delta_count, c_interp.result.delta_count)
+      << "Topological comb levelization must collapse 8-level chain delta-cycle iterations";
+}
+
+// =============================================================================
+// 10. Disjoint-Partition Parallel Commits & Observer/VCD/Force Fallback Parity
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, DisjointParallelCommitMultiTileParityAndFallback) {
+  constexpr int kTiles = 64;
+  std::string sv = R"(
+module mix_tile #(parameter int ID = 0) (
+  input  logic         clk,
+  input  logic [31:0]  din,
+  output logic [31:0]  q_narrow,
+  output logic [95:0]  q_wide
+);
+  logic [31:0] stage_a;
+  logic [31:0] stage_b;
+  logic [95:0] wide_comb;
+
+  always_comb begin
+    logic [31:0] acc;
+    acc = din ^ 32'(ID * 37 + 13);
+    for (int i = 0; i < 8; i++) begin
+      acc = {acc[27:0], acc[31:28]} ^ (din + 32'(i * 11 + ID));
+    end
+    stage_a[31:16] = acc[31:16] + 16'(ID);
+    stage_a[15:0]  = acc[15:0] ^ 16'h5A3C;
+    stage_b        = stage_a + (din >> 2);
+  end
+
+  always @(*) begin
+    wide_comb = {stage_b, stage_a ^ 32'hA5A5_5A5A, din + 32'(ID)};
+  end
+
+  always_ff @(posedge clk) begin
+    q_narrow <= stage_b;
+    q_wide   <= wide_comb;
+  end
+endmodule
+
+module top;
+  logic        clk = 0;
+  logic [31:0] din = 32'h1020_3040;
+  always #5 clk = ~clk;
+)";
+
+  for (int i = 0; i < kTiles; ++i) {
+    sv += fmt::format(
+        "  logic [31:0] qn_{0};\n"
+        "  logic [95:0] qw_{0};\n"
+        "  mix_tile #({0}) u_{0} (.clk(clk), .din(din), .q_narrow(qn_{0}), .q_wide(qw_{0}));\n",
+        i);
+  }
+
+  sv += R"(
+  initial begin
+    for (int c = 0; c < 12; c++) begin
+      @(posedge clk);
+      din <= din + 32'h0102_0305;
+    end
+    #1;
+    $display("DISJOINT qn0=%08h qw0=%024h qn63=%08h qw63=%024h", qn_0, qw_0, qn_63, qw_63);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("disjoint_commit_tiles.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan4 = svpp::ir::BuildPartitionPlan(*design, 4u);
+  EXPECT_TRUE(plan4.has_disjoint_parallel_commit);
+  size_t safe_count = 0u;
+  for (bool b : plan4.signal_disjoint_commit_safe) {
+    if (b) ++safe_count;
+  }
+  EXPECT_GE(safe_count, static_cast<size_t>(kTiles * 4))
+      << "Every tile's disjoint narrow, wide, and FF signals must be disjoint-commit safe";
+
+  // 1. 4-way bit-exact equivalence (`interp == scalar == parallel_4t == parallel_8t`).
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, true);
+  const RunSnapshot scalar = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot par4 = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  const RunSnapshot par8 = RunDesign(*design, BackendKind::kCpuParallel, 8u, false);
+
+  ExpectSnapshotsMatch(*design, interp, scalar, "disjoint interp vs scalar");
+  ExpectSnapshotsMatch(*design, interp, par4, "disjoint interp vs parallel_4t");
+  ExpectSnapshotsMatch(*design, interp, par8, "disjoint interp vs parallel_8t");
+  EXPECT_EQ(par4.result.delta_count, scalar.result.delta_count);
+  EXPECT_EQ(par8.result.delta_count, scalar.result.delta_count);
+
+  // 2. Fallback parity when a PhaseHook observing OnValueChange is attached.
+  class CountingValueHook final : public PhaseHook {
+   public:
+    uint64_t changes = 0u;
+    void OnValueChange(uint64_t, uint32_t, SignalId, const Logic4&, svpp::ProcessId) override {
+      ++changes;
+    }
+  };
+  {
+    RunOptions s_opts;
+    s_opts.backend = BackendKind::kCpuScalar;
+    s_opts.threads = 1u;
+    Kernel ks(*design, s_opts);
+    CountingValueHook sh;
+    ks.SetPhaseHook(&sh);
+    auto sr = ks.Run();
+    ASSERT_TRUE(sr.has_value()) << sr.error().Format();
+
+    RunOptions p_opts;
+    p_opts.backend = BackendKind::kCpuParallel;
+    p_opts.threads = 4u;
+    Kernel kp(*design, p_opts);
+    CountingValueHook ph;
+    kp.SetPhaseHook(&ph);
+    auto pr = kp.Run();
+    ASSERT_TRUE(pr.has_value()) << pr.error().Format();
+
+    EXPECT_GT(ph.changes, 0u);
+    EXPECT_EQ(ph.changes, sh.changes);
+    EXPECT_EQ(pr->stdout_text, sr->stdout_text);
+    EXPECT_EQ(kp.State(), ks.State());
+  }
+
+  // 3. Fallback parity when VCD recording is enabled.
+  {
+    const auto base = std::filesystem::temp_directory_path();
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    const auto vcd_s = base / fmt::format("svpp_disjoint_s_{}.vcd", stamp);
+    const auto vcd_p = base / fmt::format("svpp_disjoint_p_{}.vcd", stamp);
+    RunOptions s_opts;
+    s_opts.backend = BackendKind::kCpuScalar;
+    s_opts.threads = 1u;
+    s_opts.vcd_path = vcd_s;
+    Kernel ks(*design, s_opts);
+    auto sr = ks.Run();
+    ASSERT_TRUE(sr.has_value()) << sr.error().Format();
+
+    RunOptions p_opts;
+    p_opts.backend = BackendKind::kCpuParallel;
+    p_opts.threads = 4u;
+    p_opts.vcd_path = vcd_p;
+    Kernel kp(*design, p_opts);
+    auto pr = kp.Run();
+    ASSERT_TRUE(pr.has_value()) << pr.error().Format();
+
+    EXPECT_EQ(pr->stdout_text, sr->stdout_text);
+    EXPECT_EQ(kp.State(), ks.State());
+    std::error_code ec;
+    std::filesystem::remove(vcd_s, ec);
+    std::filesystem::remove(vcd_p, ec);
+  }
+
+  // 4. Fallback parity when an external force/release is active mid-simulation.
+  {
+    const auto sb0 = design->FindSignal("top.u_0.stage_b");
+    ASSERT_TRUE(sb0.has_value());
+    auto run_forced = [&](BackendKind bk, uint32_t threads) -> RunSnapshot {
+      RunOptions opts;
+      opts.backend = bk;
+      opts.threads = threads;
+      Kernel k(*design, opts);
+      EXPECT_TRUE(k.RunUntil(22).has_value());
+      EXPECT_TRUE(k.ExternalForce(*sb0, Logic4::FromU64(32u, 0xCAFE'BABEu, false)).has_value());
+      EXPECT_TRUE(k.RunUntil(52).has_value());
+      EXPECT_TRUE(k.ExternalRelease(*sb0).has_value());
+      auto r = k.Run();
+      EXPECT_TRUE(r.has_value()) << (r.has_value() ? "" : r.error().Format());
+      RunSnapshot snap;
+      if (r.has_value()) snap.result = std::move(*r);
+      for (size_t i = 0u; i < design->signals.size(); ++i) {
+        snap.signals.push_back(
+            k.State().ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
+      }
+      return snap;
+    };
+    const RunSnapshot fs = run_forced(BackendKind::kCpuScalar, 1u);
+    const RunSnapshot fp = run_forced(BackendKind::kCpuParallel, 4u);
+    ExpectSnapshotsMatch(*design, fs, fp, "forced scalar vs parallel_4t");
+  }
+}
+
+// =============================================================================
+// 11. Adversarial Regression Suite for Comb Levelization, Disjoint WAW,
+//     State-Reading Hooks, and EventWait Sensitivity DAG Cycles
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, LevelizedCombClockDataDeltaBoundaryParityWithAndWithoutVcd) {
+  const std::string sv = R"(
+module top;
+  logic clk = 1'b0;
+  logic a;
+  logic b;
+  logic q = 1'b1;
+
+  assign a = clk;
+  assign b = a;
+
+  always_ff @(posedge clk) begin
+    q <= b;
+  end
+
+  initial begin
+    #5 clk = 1'b1;
+    #5;
+    $display("CLK_DATA q=%0b a=%0b b=%0b", q, a, b);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("levelized_clk_data_delta.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto q_sid = design->FindSignal("top.q");
+  ASSERT_TRUE(q_sid.has_value());
+
+  const auto base = std::filesystem::temp_directory_path();
+  const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+  const auto vcd_path = base / fmt::format("svpp_clk_data_delta_{}.vcd", stamp);
+
+  for (bool enable_vcd : {false, true}) {
+    for (const auto& [bk, threads] :
+         std::vector<std::pair<BackendKind, uint32_t>>{{BackendKind::kCpuScalar, 1u},
+                                                       {BackendKind::kCpuParallel, 4u},
+                                                       {BackendKind::kCpuParallel, 8u}}) {
+      RunOptions opts;
+      opts.backend = bk;
+      opts.threads = threads;
+      if (enable_vcd) {
+        opts.vcd_path = vcd_path;
+      }
+      Kernel k(*design, opts);
+      auto res = k.Run();
+      ASSERT_TRUE(res.has_value()) << res.error().Format();
+      EXPECT_EQ(k.State().ReadEffective(*q_sid).value().ToU64().value(), 0u)
+          << "enable_vcd=" << enable_vcd << " threads=" << threads;
+      EXPECT_NE(res->stdout_text.find("CLK_DATA q=0 a=1 b=1"), std::string::npos)
+          << res->stdout_text;
+    }
+  }
+
+  std::error_code ec;
+  std::filesystem::remove(vcd_path, ec);
+}
+
+TEST(SvppTemplateBytecodeTest, DisjointCommitSliceResizeAndDeferredWawOrderParity) {
+  std::string sv = R"(
+module top;
+  logic [7:0] din = 8'h3A;
+  logic [3:0] oob_lsb = 4'd10;
+  logic [7:0] s_narrow_slice;
+  logic [7:0] s_oob_then_full;
+
+  function automatic logic [7:0] pure_mix(input logic [7:0] v);
+    return v ^ 8'h00;
+  endfunction
+
+  // Uses pure helper function so EvalPureStmt stages DirectWrite entries into SimWriteLog:
+  // (a) narrow 1-bit RHS written to 4-bit slice followed by full-width overwrite, and
+  // (b) out-of-bounds slice (deferred to Phase 3) followed by full-width write to same signal.
+  always_comb begin
+    s_narrow_slice[3:0] = 1'b1;
+    s_narrow_slice      = pure_mix(8'hCC);
+    s_oob_then_full[oob_lsb +: 4] = 4'hF;
+    s_oob_then_full               = pure_mix(8'hCC);
+  end
+)";
+
+  // Pad independent combinational tiles so parallel workers exceed kParallelCostCutoff and
+  // execute Phase-2 disjoint commits concurrently.
+  for (int i = 0; i < 96; ++i) {
+    sv += fmt::format(
+        "  logic [31:0] pad_{0};\n"
+        "  always_comb begin\n"
+        "    logic [31:0] acc;\n"
+        "    acc = {{4{{din}}}} ^ 32'h{1:08x};\n"
+        "    for (int k = 0; k < 8; k++) acc = (acc << 1) ^ (acc >> 3) ^ 32'(k + {0});\n"
+        "    pad_{0} = acc;\n"
+        "  end\n",
+        i, static_cast<uint32_t>(0x1020'3040u + static_cast<uint32_t>(i) * 0x0101'0101u));
+  }
+
+  sv += R"(
+  initial begin
+    #5 din = 8'h55;
+    #5;
+    $display("WAW sn=%02h so=%02h p0=%08h", s_narrow_slice, s_oob_then_full, pad_0);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("disjoint_waw_slice_order.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  EXPECT_TRUE(plan.has_disjoint_parallel_commit);
+
+  const auto sn_sid = design->FindSignal("top.s_narrow_slice");
+  const auto so_sid = design->FindSignal("top.s_oob_then_full");
+  ASSERT_TRUE(sn_sid && so_sid);
+
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, true);
+  const RunSnapshot scalar = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot par4 = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  const RunSnapshot par8 = RunDesign(*design, BackendKind::kCpuParallel, 8u, false);
+
+  EXPECT_EQ(scalar.signals[sn_sid->Index()].ToU64().value(), 0xCCu);
+  EXPECT_EQ(scalar.signals[so_sid->Index()].ToU64().value(), 0xCCu);
+  ExpectSnapshotsMatch(*design, interp, scalar, "waw interp vs scalar");
+  ExpectSnapshotsMatch(*design, interp, par4, "waw interp vs parallel_4t");
+  ExpectSnapshotsMatch(*design, interp, par8, "waw interp vs parallel_8t");
+}
+
+TEST(SvppTemplateBytecodeTest, DisjointCommitStateReadingIffHookParityAcrossPartitions) {
+  std::string sv = R"(
+module top;
+  logic       in_sig = 1'b0;
+  logic       s1;
+  logic       s2;
+  logic       triggered = 1'b0;
+
+  always_comb s1 = in_sig;
+)";
+
+  // Insert enough independent comb tiles between s1 and s2 so s1 and s2 land in different
+  // partition buckets and exceed kParallelCostCutoff.
+  for (int i = 0; i < 96; ++i) {
+    sv += fmt::format(
+        "  logic [31:0] mid_{0};\n"
+        "  always_comb begin\n"
+        "    logic [31:0] acc;\n"
+        "    acc = {{32{{in_sig}}}} ^ 32'h{1:08x};\n"
+        "    for (int k = 0; k < 8; k++) acc = (acc << 1) ^ (acc >> 2) ^ 32'(k + {0});\n"
+        "    mid_{0} = acc;\n"
+        "  end\n",
+        i, static_cast<uint32_t>(0x0A0B'0C0Du + static_cast<uint32_t>(i) * 0x0001'0003u));
+  }
+
+  sv += R"(
+  always_comb s2 = in_sig;
+
+  always @(posedge s1 iff s2) begin
+    triggered <= 1'b1;
+  end
+
+  initial begin
+    #5 in_sig = 1'b1;
+    #5;
+    $display("IFF_HOOK trig=%0b s1=%0b s2=%0b m0=%08h", triggered, s1, s2, mid_0);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("disjoint_iff_hook_parity.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  EXPECT_TRUE(plan.has_disjoint_parallel_commit);
+  const auto s1_sid = design->FindSignal("top.s1");
+  const auto s2_sid = design->FindSignal("top.s2");
+  const auto trig_sid = design->FindSignal("top.triggered");
+  ASSERT_TRUE(s1_sid && s2_sid && trig_sid);
+
+  // Confirm s1 and s2 reside in different partition buckets under 4 partitions.
+  uint32_t b1 = 0u;
+  uint32_t b2 = 0u;
+  for (size_t i = 0u; i < design->processes.size(); ++i) {
+    const auto& ws = design->processes[i].write_signals;
+    if (std::ranges::find(ws, *s1_sid) != ws.end()) b1 = plan.process_partition[i];
+    if (std::ranges::find(ws, *s2_sid) != ws.end()) b2 = plan.process_partition[i];
+  }
+  EXPECT_NE(b1, b2) << "s1 and s2 must reside in distinct partition buckets";
+
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, true);
+  const RunSnapshot scalar = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot par4 = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  const RunSnapshot par8 = RunDesign(*design, BackendKind::kCpuParallel, 8u, false);
+
+  EXPECT_EQ(scalar.signals[trig_sid->Index()].ToU64().value(), 0u);
+  EXPECT_EQ(par4.signals[trig_sid->Index()].ToU64().value(), 0u);
+  EXPECT_EQ(par8.signals[trig_sid->Index()].ToU64().value(), 0u);
+  ExpectSnapshotsMatch(*design, interp, scalar, "iff_hook interp vs scalar");
+  ExpectSnapshotsMatch(*design, interp, par4, "iff_hook interp vs parallel_4t");
+  ExpectSnapshotsMatch(*design, interp, par8, "iff_hook interp vs parallel_8t");
+}
+
+TEST(SvppTemplateBytecodeTest, EventWaitSensitivityCycleExcludedFromCombLevels) {
+  constexpr uint32_t kUnlevelized = std::numeric_limits<uint32_t>::max();
+  const std::string sv = R"(
+module top;
+  logic a = 1'b0;
+  logic b = 1'b0;
+  logic c = 1'b0;
+
+  always_comb a = b;
+  always @(a) b = c;
+
+  initial begin
+    #5 c = 1'b1;
+    #5;
+    $display("EW_CYC a=%0b b=%0b c=%0b", a, b, c);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("event_wait_sens_cycle.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  const auto a_sid = design->FindSignal("top.a");
+  const auto b_sid = design->FindSignal("top.b");
+  ASSERT_TRUE(a_sid && b_sid);
+
+  int found_a = 0;
+  int found_b = 0;
+  for (size_t i = 0u; i < design->processes.size(); ++i) {
+    const auto& ws = design->processes[i].write_signals;
+    if (std::ranges::find(ws, *a_sid) != ws.end()) {
+      EXPECT_EQ(plan.comb_level[i], kUnlevelized)
+          << "always_comb a = b in cycle with always @(a) b = c must be cyclic (UINT32_MAX)";
+      ++found_a;
+    }
+    if (std::ranges::find(ws, *b_sid) != ws.end()) {
+      EXPECT_EQ(plan.comb_level[i], kUnlevelized)
+          << "always @(a) b = c in cycle with always_comb a = b must be cyclic (UINT32_MAX)";
+      ++found_b;
+    }
+  }
+  EXPECT_EQ(found_a, 1);
+  EXPECT_EQ(found_b, 1);
+
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, true);
+  const RunSnapshot scalar = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot par4 = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  ExpectSnapshotsMatch(*design, interp, scalar, "ew_cyc interp vs scalar");
+  ExpectSnapshotsMatch(*design, interp, par4, "ew_cyc interp vs parallel_4t");
 }
 
 }  // namespace

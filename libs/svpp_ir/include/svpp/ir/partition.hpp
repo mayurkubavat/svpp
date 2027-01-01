@@ -60,12 +60,26 @@ struct PartitionPlan {
   /// True when a pure narrow (<=64b) RTL process operates on 4-state or 33..64-bit signals and
   /// locals without procedural force targets, enabling the check-free planar 4-state fast path.
   std::vector<bool> four_state_narrow_cone_eligible;
+  /// True when a pure wide (65..256b) RTL process operates on 4-state or wide signals and locals
+  /// without procedural force targets, enabling the stack-resident 4-word 4-state fast path.
+  std::vector<bool> four_state_wide256_cone_eligible;
   /// True when a signal is targeted by any procedural `force`/`release`/`assign`/`deassign`.
   std::vector<bool> signal_is_forced_target;
   /// True when any process or subprogram in the design contains a procedural `force`/`release`.
   bool design_has_procedural_force = false;
   /// Static estimated AST operation cost per process (used for load balancing & adaptive cutoff).
   std::vector<uint32_t> process_cost;
+  /// Topological combinational level per process (`0..max_comb_level` for acyclic eligible comb
+  /// cones; `UINT32_MAX` for non-comb or cyclic processes).
+  std::vector<uint32_t> comb_level;
+  /// Maximum acyclic combinational cone level in `comb_level` (`0` when single-level or none).
+  uint32_t max_comb_level = 0;
+  /// Per-signal direct-commit eligibility: true when a signal is plain non-net, non-forced,
+  /// non-HVL, and written by at most one parallel partition bucket across the design.
+  std::vector<bool> signal_disjoint_commit_safe;
+  /// True when every parallel partition bucket's direct-commit signal writes are pairwise disjoint
+  /// with at least one disjoint-commit-safe signal in the design.
+  bool has_disjoint_parallel_commit = false;
 };
 
 /// @brief Precomputes O(1) self-determined `(width, signed)` hints on immutable `IrExpr` nodes.

@@ -33,10 +33,12 @@
 #include "svpp/base/logic4.hpp"
 #include "svpp/base/state_buffer.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/ir/partition.hpp"
 #include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/hvl_heap.hpp"
 #include "svpp/sim/kernel.hpp"
 #include "svpp/sim/profiler_debug.hpp"
+#include "../../libs/svpp_sim/src/kernel_fastpath_4s_wide.hpp"
 
 namespace {
 
@@ -2360,6 +2362,294 @@ endmodule
 
   std::error_code ec;
   std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// =============================================================================
+// Wide (65..256-bit) 4-State Fastpath Classification, ALU & Process Parity
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, FourStateWide256ClassificationAndDirectProcessEquivalence) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk = 1'b0;
+  logic [31:0] narrow_in = 32'hA5A5_5A5A;
+  logic [31:0] narrow_out;
+
+  logic [64:0]  a65  = 65'h1_FFFF_FFFF_FFFF_FFFE;
+  logic [64:0]  b65  = 65'h0_0000_0000_0000_0005;
+  logic [64:0]  o65_arith, o65_bit, o65_mux;
+  logic signed [64:0] sa65 = -65'sd10;
+  logic signed [64:0] sb65 = 65'sd7;
+  logic [5:0]   cmp65;
+
+  logic [127:0] a128 = 128'h8000_0000_0000_0000_FFFF_FFFF_FFFF_FFFC;
+  logic [127:0] b128 = 128'h0000_0000_0000_0001_0000_0000_0000_0009;
+  logic [127:0] o128_mul, o128_sh, o128_cat, o128_rep;
+  logic signed [127:0] sa128 = -128'sd1024;
+  logic signed [127:0] sb128 = 128'sd256;
+  logic signed [127:0] o128_ashr;
+  logic [7:0]   idx128 = 8'd60;
+  logic [15:0]  o128_dyn_plus, o128_dyn_minus;
+
+  logic [191:0] a192 = 192'hDEAD_BEEF_CAFE_BABE_1234_5678_9ABC_DEF0_0123_4567_89AB_CDEF;
+  logic [191:0] b192 = 192'h0000_0001_0000_0002_FFFF_FFFF_FFFF_FFFF_0000_0000_0000_0003;
+  logic [191:0] o192_sub, o192_case;
+
+  logic [255:0] a256 = 256'hFEDC_BA98_7654_3210_0123_4567_89AB_CDEF_AAAA_5555_FFFF_0000_1111_2222_3333_4444;
+  logic [255:0] b256 = 256'h0123_4567_89AB_CDEF_FEDC_BA98_7654_3210_5555_AAAA_0000_FFFF_EEEE_DDDD_CCCC_BBBB;
+  logic [255:0] o256_xor, o256_loop, o256_ff;
+  logic [64:0]  o65_ff;
+  logic [127:0] o128_ff;
+  logic [191:0] o192_ff;
+  logic         sel_xz = 1'bx;
+  logic [5:0]   red256;
+  logic [3:0]   eq256;
+  logic [299:0] too_wide_in = 300'h1;
+  logic [299:0] too_wide_out;
+
+  // Narrow <=64b cone (must stay on four_state_narrow_cone_eligible).
+  always_comb begin
+    narrow_out = (narrow_in ^ 32'h0F0F_F0F0) + 32'd1;
+  end
+
+  // Too-wide >256b cone (must NOT be classified as wide256).
+  always_comb begin
+    too_wide_out = too_wide_in + 300'd1;
+  end
+
+  // 65-bit 4-state combinational cone: arithmetic, bitwise, signed/unsigned cmp, ternary X-merge.
+  always_comb begin
+    o65_arith = (a65 + b65) - (-b65);
+    o65_bit = ((a65 & b65) | (a65 ^ b65)) ^ (~(a65 ~^ b65));
+    o65_mux = sel_xz ? a65 : b65;
+    cmp65 = {a65 < b65, a65 >= b65, sa65 < sb65, sa65 <= sb65, sa65 > sb65, sa65 >= sb65};
+  end
+
+  // 128-bit 4-state cone: multiply, shifts, signed >>>, concat, replicate, dynamic +:/-: slices.
+  always_comb begin
+    o128_mul = (a128[63:0] * b128[63:0]) + (a128 * 128'd3);
+    o128_sh = (a128 << 5) ^ (b128 >> 3);
+    o128_ashr = sa128 >>> 4;
+    o128_cat = {a128[63:0], b128[127:64]};
+    o128_rep = {4{a128[31:0]}};
+    o128_dyn_plus = a128[idx128 +: 16];
+    o128_dyn_minus = a128[idx128 -: 16];
+  end
+
+  // 192-bit 4-state cone: subtraction, casez, casts.
+  always_comb begin
+    o192_sub = a192 - b192;
+    casez (a192[7:0])
+      8'b11??_1111: o192_case = ~a192;
+      default:      o192_case = a192 ^ b192;
+    endcase
+  end
+
+  // 256-bit 4-state cone: reductions, equality/wild-eq, bounded for-loop lane XOR.
+  always_comb begin
+    o256_xor = (a256 ^ b256) | (a256 & ~b256);
+    red256 = {&a256, ~&a256, |a256, ~|a256, ^a256, ~^a256};
+    eq256 = {a256 == b256, a256 != b256, a256 === b256, a256 ==? b256};
+    for (int lane = 0; lane < 4; lane = lane + 1) begin
+      o256_loop[lane * 64 +: 64] = a256[lane * 64 +: 64] + b256[lane * 64 +: 64];
+    end
+  end
+
+  // Multi-width 65..256-bit non-blocking FF pipeline.
+  always_ff @(posedge clk) begin
+    o65_ff  <= o65_arith ^ o65_mux;
+    o128_ff <= o128_mul ^ o128_sh;
+    o192_ff <= o192_sub ^ o192_case;
+    o256_ff <= o256_xor ^ o256_loop;
+  end
+
+  initial begin
+    #5 clk = 1'b1;
+    #5 clk = 1'b0;
+    a65 = 65'h1_xxxx_zzzz_1234_5678;
+    a128 = 128'hzzzz_1234_xxxx_5678_9abc_def0_0000_0001;
+    a256 = {4{64'hA5A5_xxxx_zzzz_5A5A}};
+    sel_xz = 1'bz;
+    idx128 = 8'd72;
+    #5 clk = 1'b1;
+    #5 clk = 1'b0;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("wide256_fastpath.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const svpp::ir::PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 2u);
+  ASSERT_EQ(plan.four_state_narrow_cone_eligible.size(), design->processes.size());
+  ASSERT_EQ(plan.four_state_wide256_cone_eligible.size(), design->processes.size());
+
+  size_t narrow_count = 0u;
+  size_t wide256_count = 0u;
+  for (size_t i = 0u; i < design->processes.size(); ++i) {
+    // Mutually exclusive: a narrow <=64b cone must never flip to wide256.
+    EXPECT_FALSE(plan.four_state_narrow_cone_eligible[i] &&
+                 plan.four_state_wide256_cone_eligible[i])
+        << "process " << i;
+    if (plan.four_state_narrow_cone_eligible[i]) ++narrow_count;
+    if (plan.four_state_wide256_cone_eligible[i]) ++wide256_count;
+  }
+  EXPECT_GE(narrow_count, 1u);   // narrow_out process stays on <=64b fastpath
+  EXPECT_EQ(wide256_count, 5u);  // 65b, 128b, 192b, 256b comb + wide always_ff (not 300b)
+
+  // Verify direct bit-exact equivalence between `TryEvalFourStateWide256FastPathProcess`
+  // and the reference `EvalPureProcessIntoLog`/`EvalPureStmt` across known, X/Z, and forced states.
+  auto make_state_with_stimulus = [&](bool inject_xz, bool inject_force) {
+    StateBuffer st;
+    for (const auto& s : design->signals) {
+      const Logic4 init = s.init_val.Width() == s.width
+                              ? s.init_val
+                              : (s.four_state ? Logic4::AllX(s.width, s.is_signed)
+                                              : Logic4::Zero(s.width, s.is_signed));
+      (void)st.AddSignal(s.width, s.is_signed, s.four_state, init);
+    }
+    if (inject_xz) {
+      (void)st.Deposit(*design->FindSignal("top.a65"),
+                       *Logic4::ParseSvLiteral("65'h1_xxxx_00ff_zzzz_5a5a"));
+      (void)st.Deposit(*design->FindSignal("top.b65"),
+                       *Logic4::ParseSvLiteral("65'h1_00ff_00ff_1234_5a5a"));
+      (void)st.Deposit(*design->FindSignal("top.a128"),
+                       *Logic4::ParseSvLiteral("128'h8000_xxxx_1234_5678_zzzz_abcd_ef01_2345"));
+      (void)st.Deposit(*design->FindSignal("top.b128"),
+                       *Logic4::ParseSvLiteral("128'h0000_0001_0000_0002_0000_0003_0000_0004"));
+      (void)st.Deposit(*design->FindSignal("top.a192"),
+                       *Logic4::ParseSvLiteral(
+                           "192'hdead_xxxx_cafe_babe_zzzz_5678_9abc_def0_1111_2222_3333_44ff"));
+      (void)st.Deposit(*design->FindSignal("top.a256"),
+                       *Logic4::ParseSvLiteral(
+                           "256'hffff_xxxx_zzzz_0000_aaaa_5555_1234_5678_9abc_def0_0fed_cba9_8765_4321_0000_ffff"));
+      (void)st.Deposit(*design->FindSignal("top.b256"),
+                       *Logic4::ParseSvLiteral(
+                           "256'hffff_xxxx_zzzz_0000_aaaa_5555_1234_5678_9abc_def0_0fed_cba9_8765_4321_0000_ffff"));
+      (void)st.Deposit(*design->FindSignal("top.sel_xz"), *Logic4::ParseSvLiteral("1'bx"));
+    }
+    if (inject_force) {
+      // Force across the 64-bit word boundary [60..71] on 128-bit and 256-bit inputs.
+      (void)st.ForceSlice(*design->FindSignal("top.a128"), 60u, 12u,
+                          *Logic4::ParseSvLiteral("12'hAx5"));
+      (void)st.ForceSlice(*design->FindSignal("top.a256"), 124u, 8u,
+                          *Logic4::ParseSvLiteral("8'h3z"));
+    }
+    return st;
+  };
+
+  for (int mode = 0; mode < 3; ++mode) {
+    StateBuffer st = make_state_with_stimulus(/*inject_xz=*/mode >= 1, /*inject_force=*/mode == 2);
+    const auto cert = st.BuildLayoutCertificate();
+    ASSERT_TRUE(cert.has_value() && cert->valid);
+
+    for (size_t i = 0u; i < design->processes.size(); ++i) {
+      if (!plan.four_state_wide256_cone_eligible[i]) continue;
+      const auto& proc = design->processes[i];
+      const bool ff_mode = plan.parallel_ff_eligible[i];
+
+      std::vector<Logic4> ref_locals;
+      for (const auto& lm : design->ProcessLocals(proc)) ref_locals.push_back(lm.init_val);
+      std::vector<Logic4> fast_locals = ref_locals;
+
+      svpp::sim::detail::SimWriteLog ref_log;
+      svpp::sim::detail::SimWriteLog fast_log;
+
+      svpp::sim::detail::PureEvalCtx ref_ctx{
+          .design = *design,
+          .state = st,
+          .locals = &ref_locals,
+          .local_metas = &design->ProcessLocals(proc),
+          .sig_map = design->ProcessSigTable(proc),
+          .arr_map = design->ProcessArrTable(proc),
+          .pid = proc.id,
+          .scope = proc.scope,
+          .ff_nba_mode = ff_mode,
+          .log = ref_log,
+      };
+      if (ff_mode) {
+        const auto& ew = std::get<svpp::ir::EventWaitIrStmt>(design->ProcessBody(proc)->node);
+        svpp::sim::detail::EvalPureStmt(ref_ctx, *ew.body);
+      } else {
+        svpp::sim::detail::EvalPureProcessIntoLog(ref_ctx, proc);
+      }
+
+      svpp::sim::detail::PureEvalCtx fast_ctx{
+          .design = *design,
+          .state = st,
+          .locals = &fast_locals,
+          .local_metas = &design->ProcessLocals(proc),
+          .sig_map = design->ProcessSigTable(proc),
+          .arr_map = design->ProcessArrTable(proc),
+          .pid = proc.id,
+          .scope = proc.scope,
+          .ff_nba_mode = ff_mode,
+          .log = fast_log,
+      };
+      ASSERT_TRUE(svpp::sim::detail::TryEvalFourStateWide256FastPathProcess(fast_ctx, proc, *cert,
+                                                                            true))
+          << "mode=" << mode << " proc=" << i;
+      EXPECT_EQ(fast_log.fastpath_evals, 1u);
+
+      ASSERT_EQ(fast_log.direct_writes.size(), ref_log.direct_writes.size()) << "proc=" << i;
+      for (size_t k = 0u; k < ref_log.direct_writes.size(); ++k) {
+        EXPECT_EQ(fast_log.direct_writes[k].sig, ref_log.direct_writes[k].sig);
+        EXPECT_EQ(fast_log.direct_writes[k].slice_lsb, ref_log.direct_writes[k].slice_lsb);
+        EXPECT_EQ(fast_log.direct_writes[k].slice_width, ref_log.direct_writes[k].slice_width);
+        EXPECT_EQ(fast_log.direct_writes[k].value, ref_log.direct_writes[k].value)
+            << "mode=" << mode << " proc=" << i << " direct=" << k;
+      }
+      ASSERT_EQ(fast_log.nba_sig_writes.size(), ref_log.nba_sig_writes.size()) << "proc=" << i;
+      for (size_t k = 0u; k < ref_log.nba_sig_writes.size(); ++k) {
+        EXPECT_EQ(fast_log.nba_sig_writes[k].sig, ref_log.nba_sig_writes[k].sig);
+        EXPECT_EQ(fast_log.nba_sig_writes[k].slice_lsb, ref_log.nba_sig_writes[k].slice_lsb);
+        EXPECT_EQ(fast_log.nba_sig_writes[k].slice_width, ref_log.nba_sig_writes[k].slice_width);
+        EXPECT_EQ(fast_log.nba_sig_writes[k].value, ref_log.nba_sig_writes[k].value)
+            << "mode=" << mode << " proc=" << i << " nba=" << k;
+      }
+      EXPECT_EQ(fast_locals, ref_locals) << "mode=" << mode << " proc=" << i;
+    }
+
+    // Verify `DepositFast4_256WithChange` and `DepositSliceFast4_256WithChange` on wide signals.
+    const SignalId s256 = *design->FindSignal("top.o256_ff");
+    const Logic4 wval = *Logic4::ParseSvLiteral(
+        "256'h1234_5678_9abc_def0_xxxx_zzzz_0000_ffff_aaaa_5555_1111_2222_3333_4444_5555_6666");
+    Logic4 prev_e;
+    Logic4 new_e;
+    const auto fv = svpp::sim::detail::UnpackLogic4ToFast4_256(wval);
+    ASSERT_TRUE(svpp::sim::detail::DepositFast4_256WithChange(st, s256, fv, prev_e, new_e).value());
+    EXPECT_EQ(new_e, wval);
+    EXPECT_EQ(svpp::sim::detail::PackFast4_256ToLogic4(
+                  svpp::sim::detail::ReadUnforced256Unchecked(st, s256)),
+              wval);
+    const auto slice_v =
+        svpp::sim::detail::UnpackLogic4ToFast4_256(*Logic4::ParseSvLiteral("16'h9z5x"));
+    ASSERT_TRUE(svpp::sim::detail::DepositSliceFast4_256WithChange(st, s256, 120u, 16u, slice_v,
+                                                                   prev_e, new_e)
+                    .value());
+    EXPECT_EQ(svpp::sim::detail::ExtractSlice(new_e, 120, 16u, false),
+              *Logic4::ParseSvLiteral("16'h9z5x"));
+  }
+
+  // End-to-end scalar vs parallel Kernel::Run parity.
+  auto run_kernel = [&](BackendKind backend, uint32_t threads) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = threads;
+    Kernel k(*design, opts);
+    auto r = k.Run();
+    EXPECT_TRUE(r.has_value()) << (r.has_value() ? "" : r.error().Format());
+    std::vector<Logic4> out;
+    out.reserve(design->signals.size());
+    for (size_t i = 0u; i < design->signals.size(); ++i) {
+      out.push_back(k.State().ReadEffective(SignalId(static_cast<uint32_t>(i))).value());
+    }
+    return out;
+  };
+  const auto scalar_sigs = run_kernel(BackendKind::kCpuScalar, 1u);
+  const auto parallel_sigs = run_kernel(BackendKind::kCpuParallel, 4u);
+  EXPECT_EQ(scalar_sigs, parallel_sigs);
 }
 
 }  // namespace

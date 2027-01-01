@@ -821,4 +821,293 @@ TEST(SvppSvaFastpathTest, BenchParallelSva2000AndSoundness) {
                static_cast<unsigned long long>(res_scalar.assertions_disabled));
 }
 
+// =============================================================================
+// Batch Reset `disable iff` Pre-Filter Soundness & Parity
+// =============================================================================
+
+TEST(SvppSvaFastpathTest, BatchResetDisablePrefilterActiveHighLowAndXZ) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic rst = 1'b1;
+      logic rst_n = 1'b0;
+      logic req = 1'b0;
+      logic ack = 1'b0;
+
+      always #5 clk = ~clk;
+
+      p_hi_bool:  assert property (@(posedge clk) disable iff (rst) ack);
+      p_lo_not:   assert property (@(posedge clk) disable iff (!rst_n) req |-> ack);
+      p_lo_bnot:  assert property (@(posedge clk) disable iff (~rst_n) req |=> ack);
+      p_hi_eq:    assert property (@(posedge clk) disable iff (rst == 1'b1) req |-> ack);
+      p_lo_eq:    assert property (@(posedge clk) disable iff (rst_n == 1'b0) req |=> ack);
+
+      initial begin
+        // Cycle 1: active reset (rst=1, rst_n=0) -> all disabled, no pending attempts.
+        rst = 1'b1; rst_n = 1'b0; req = 1'b1; ack = 1'b0;
+        @(negedge clk);
+
+        // Cycle 2: release reset, req=1, ack=1 -> pass bool & |->, spawn pending |=>.
+        rst = 1'b0; rst_n = 1'b1; req = 1'b1; ack = 1'b1;
+        @(negedge clk);
+
+        // Cycle 3: X on reset MUST NOT disable (IEEE 1800-2023 §16.12.1)!
+        // Pending |=> resolves with ack=0 (FAIL), fresh |-> fails, bool fails, spawns new |=>.
+        rst = 1'bx; rst_n = 1'bx; req = 1'b1; ack = 1'b0;
+        @(negedge clk);
+
+        // Cycle 4: Z on reset MUST NOT disable!
+        // Pending |=> resolves with ack=1 (PASS), fresh |-> vacuous (req=0), bool passes.
+        rst = 1'bz; rst_n = 1'bz; req = 1'b0; ack = 1'b1;
+        @(negedge clk);
+
+        // Cycle 5: release reset, spawn pending |=>.
+        rst = 1'b0; rst_n = 1'b1; req = 1'b1; ack = 1'b1;
+        @(negedge clk);
+
+        // Cycle 6: assert reset synchronously before posedge -> aborts pending |=>!
+        rst = 1'b1; rst_n = 1'b0; req = 1'b0; ack = 1'b0;
+        @(negedge clk);
+
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_reset_prefilter_xz.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto run_with = [&](BackendKind backend, uint32_t threads, bool force_general) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = threads;
+    Kernel kernel(*design, opts);
+    AssertionEventRecorder rec(/*want_vacuous=*/true);
+    kernel.SetPhaseHook(&rec);
+    svpp::sim::CodeCoverageCollector cov;
+    if (force_general) {
+      kernel.SetCodeCoverageCollector(&cov);
+    }
+    auto res = kernel.Run();
+    EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().Format());
+    return std::make_pair(res.value_or(RunResult{}), std::move(rec.events));
+  };
+
+  const auto [res_general, ev_general] = run_with(BackendKind::kCpuScalar, 1u, true);
+  const auto [res_scalar, ev_scalar] = run_with(BackendKind::kCpuScalar, 1u, false);
+  const auto [res_parallel, ev_parallel] = run_with(BackendKind::kCpuParallel, 4u, false);
+
+  ExpectResultsBitIdentical(res_general, res_scalar);
+  ExpectResultsBitIdentical(res_general, res_parallel);
+  EXPECT_EQ(ev_general, ev_scalar);
+  EXPECT_EQ(ev_general, ev_parallel);
+
+  // Verify exact counts under X/Z non-disable and reset abort.
+  const auto st_hi_bool = FindStats(res_scalar, "p_hi_bool");
+  ASSERT_TRUE(st_hi_bool.has_value());
+  EXPECT_EQ(st_hi_bool->attempts, 4u);              // cycles 2, 3(X), 4(Z), 5
+  EXPECT_EQ(st_hi_bool->nonvacuous_pass_count, 3u); // cycles 2, 4, 5
+  EXPECT_EQ(st_hi_bool->fail_count, 1u);            // cycle 3
+
+  const auto st_lo_bnot = FindStats(res_scalar, "p_lo_bnot");
+  ASSERT_TRUE(st_lo_bnot.has_value());
+  EXPECT_EQ(st_lo_bnot->attempts, 4u);
+  EXPECT_EQ(st_lo_bnot->nonvacuous_pass_count, 1u); // cycle 3 -> resolved cycle 4
+  EXPECT_EQ(st_lo_bnot->fail_count, 1u);            // cycle 2 -> resolved cycle 3
+  EXPECT_EQ(st_lo_bnot->vacuous_pass_count, 1u);    // cycle 4 (req=0)
+  EXPECT_EQ(st_lo_bnot->disabled_count, 1u);        // cycle 5 pending aborted on cycle 6
+}
+
+TEST(SvppSvaFastpathTest, BatchResetDisablePrefilterScale240AndMidTickMutation) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic rst = 1'b1;
+      logic rst_n = 1'b0;
+      logic trigger_rst = 1'b0;
+      logic [7:0] req_v = 8'h00;
+      logic [7:0] ack_v = 8'h00;
+      logic [7:0] ack_d1 = 8'h00;
+
+      always #5 clk = ~clk;
+
+      // Mutating pass action sets `rst = 1'b1` mid-tick to verify cache invalidation.
+      p_mut: assert property (@(posedge clk) trigger_rst) begin
+        rst = 1'b1;
+      end
+
+      genvar i;
+      generate
+        for (i = 0; i < 80; i = i + 1) begin : g_hi
+          p_bool_hi: assert property (@(posedge clk) disable iff (rst) ack_v[i % 8]);
+        end
+        for (i = 0; i < 80; i = i + 1) begin : g_lo_ov
+          p_ov_lo: assert property (@(posedge clk) disable iff (!rst_n)
+                     req_v[i % 8] |-> ack_v[i % 8]);
+        end
+        for (i = 0; i < 80; i = i + 1) begin : g_lo_nov
+          p_nov_lo: assert property (@(posedge clk) disable iff (~rst_n)
+                      req_v[i % 8] |=> ack_d1[i % 8]);
+        end
+      endgenerate
+
+      initial begin
+        // 3 cycles in full reset (all 240 shared-reset assertions skipped in batch).
+        rst = 1'b1; rst_n = 1'b0; trigger_rst = 1'b0;
+        req_v = 8'hFF; ack_v = 8'h00; ack_d1 = 8'h00;
+        repeat (3) @(negedge clk);
+
+        // 4 active cycles with mixed pass/vacuous/fail.
+        rst = 1'b0; rst_n = 1'b1;
+        for (int c = 0; c < 4; c = c + 1) begin
+          ack_d1 = (c == 2) ? 8'h0F : req_v;
+          req_v = ((c & 1) == 0) ? 8'hFF : 8'h0F;
+          ack_v = (c == 1) ? 8'hF0 : 8'hFF;
+          @(negedge clk);
+        end
+
+        // X/Z cycle on rst_n (must NOT disable).
+        rst = 1'b0; rst_n = 1'bx; ack_d1 = 8'hFF; req_v = 8'h00; ack_v = 8'hFF;
+        @(negedge clk);
+        rst_n = 1'bz; req_v = 8'hFF; ack_v = 8'hFF;
+        @(negedge clk);
+
+        // Trigger mid-tick live reset mutation via p_mut while ack_v=0.
+        rst = 1'b0; rst_n = 1'b1; trigger_rst = 1'b1;
+        ack_d1 = 8'hFF; req_v = 8'h00; ack_v = 8'h00;
+        @(negedge clk);
+        trigger_rst = 1'b0;
+
+        // Re-assert rst_n=0 after spawning pending |=> to verify batch disable counts.
+        rst = 1'b0; rst_n = 1'b1; req_v = 8'hFF; ack_v = 8'hFF; ack_d1 = 8'hFF;
+        @(negedge clk);
+        rst_n = 1'b0;
+        @(negedge clk);
+
+        // Exercise $assertoff / $asserton / $assertkill alongside reset pre-filter.
+        rst_n = 1'b1; req_v = 8'hFF; ack_v = 8'hFF; ack_d1 = 8'hFF;
+        $assertoff(0, top);
+        @(negedge clk);
+        $asserton(0, top);
+        @(negedge clk);
+        $assertkill(0, top);
+        @(negedge clk);
+
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_reset_prefilter_240.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  ASSERT_EQ(design->assertions.size(), 241u);
+
+  auto run_with = [&](BackendKind backend, uint32_t threads, bool force_general) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = threads;
+    Kernel kernel(*design, opts);
+    AssertionEventRecorder rec(/*want_vacuous=*/false);
+    kernel.SetPhaseHook(&rec);
+    svpp::sim::CodeCoverageCollector cov;
+    if (force_general) {
+      kernel.SetCodeCoverageCollector(&cov);
+    }
+    auto res = kernel.Run();
+    EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().Format());
+    return std::make_pair(res.value_or(RunResult{}), std::move(rec.events));
+  };
+
+  const auto [res_general, ev_general] = run_with(BackendKind::kCpuScalar, 1u, true);
+  const auto [res_scalar, ev_scalar] = run_with(BackendKind::kCpuScalar, 1u, false);
+  const auto [res_parallel, ev_parallel] = run_with(BackendKind::kCpuParallel, 4u, false);
+
+  ExpectResultsBitIdentical(res_general, res_scalar);
+  ExpectResultsBitIdentical(res_general, res_parallel);
+  EXPECT_EQ(ev_general, ev_scalar);
+  EXPECT_EQ(ev_general, ev_parallel);
+
+  EXPECT_GT(res_scalar.assertions_passed, 500u);
+  EXPECT_GT(res_scalar.assertions_failed, 0u);
+  EXPECT_GE(res_scalar.assertions_disabled, 80u);
+}
+
+TEST(SvppSvaFastpathTest, BatchResetDisablePrefilterPreservesSignedCastSemantics) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      logic rst = 1'b1;
+      logic ok  = 1'b1;
+
+      always #5 clk = ~clk;
+
+      // Per IEEE 1800-2023 §11.8.2, `signed'(1'b1)` sign-extends to -1 in 32-bit comparison:
+      //   `signed'(1'b1) == 1` is FALSE (must NOT disable when rst=1!)
+      //   `signed'(1'b1) != 1` is TRUE  (MUST disable when rst=1!)
+      p_signed_eq1:  assert property (@(posedge clk) disable iff (signed'(rst) == 1) ok);
+      p_signed_neq1: assert property (@(posedge clk) disable iff (signed'(rst) != 1) ok);
+
+      initial begin
+        // Cycle 1: rst=1'b1, ok=1'b0 -> p_signed_eq1 stays ACTIVE (FAILS), p_signed_neq1 DISABLED.
+        rst = 1'b1; ok = 1'b0;
+        @(negedge clk);
+
+        // Cycle 2: rst=1'b1, ok=1'b1 -> p_signed_eq1 stays ACTIVE (PASSES), p_signed_neq1 DISABLED.
+        rst = 1'b1; ok = 1'b1;
+        @(negedge clk);
+
+        // Cycle 3: rst=1'b0, ok=1'b1 -> signed'(1'b0) == 0 != 1 -> p_signed_eq1 ACTIVE (PASSES),
+        // p_signed_neq1 DISABLED.
+        rst = 1'b0; ok = 1'b1;
+        @(negedge clk);
+
+        // Cycle 4: rst=1'bx, ok=1'b0 -> X comparison produces X -> BOTH ACTIVE (BOTH FAIL).
+        rst = 1'bx; ok = 1'b0;
+        @(negedge clk);
+
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("sva_reset_signed_cast.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto run_with = [&](BackendKind backend, uint32_t threads, bool force_general) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = threads;
+    Kernel kernel(*design, opts);
+    AssertionEventRecorder rec(/*want_vacuous=*/true);
+    kernel.SetPhaseHook(&rec);
+    svpp::sim::CodeCoverageCollector cov;
+    if (force_general) {
+      kernel.SetCodeCoverageCollector(&cov);
+    }
+    auto res = kernel.Run();
+    EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().Format());
+    return std::make_pair(res.value_or(RunResult{}), std::move(rec.events));
+  };
+
+  const auto [res_general, ev_general] = run_with(BackendKind::kCpuScalar, 1u, true);
+  const auto [res_scalar, ev_scalar] = run_with(BackendKind::kCpuScalar, 1u, false);
+  const auto [res_parallel, ev_parallel] = run_with(BackendKind::kCpuParallel, 4u, false);
+
+  ExpectResultsBitIdentical(res_general, res_scalar);
+  ExpectResultsBitIdentical(res_general, res_parallel);
+  EXPECT_EQ(ev_general, ev_scalar);
+  EXPECT_EQ(ev_general, ev_parallel);
+
+  const auto st_eq1 = FindStats(res_scalar, "p_signed_eq1");
+  ASSERT_TRUE(st_eq1.has_value());
+  EXPECT_EQ(st_eq1->attempts, 4u);
+  EXPECT_EQ(st_eq1->nonvacuous_pass_count, 2u);  // cycles 2, 3
+  EXPECT_EQ(st_eq1->fail_count, 2u);              // cycles 1, 4
+
+  const auto st_neq1 = FindStats(res_scalar, "p_signed_neq1");
+  ASSERT_TRUE(st_neq1.has_value());
+  EXPECT_EQ(st_neq1->attempts, 1u);               // cycle 4 (X) only; cycles 1-3 disabled
+  EXPECT_EQ(st_neq1->fail_count, 1u);
+}
+
 }  // namespace

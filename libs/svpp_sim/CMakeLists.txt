@@ -12,6 +12,7 @@ add_library(
   src/kernel_pure_stmt.cpp
   src/kernel_fastpath.cpp
   src/kernel_fastpath_4s.cpp
+  src/kernel_fastpath_4s_wide.cpp
   src/kernel_template_bc.cpp
   src/kernel_template_bc_stmt.cpp
   src/kernel_template_bc_exec.cpp
