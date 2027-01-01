@@ -35,7 +35,7 @@ namespace svpp::sim {
 
 /// @brief Canonical binary `.ircache` format schema version shared by the core
 ///        serializer/deserializer and CLI cache key computation.
-inline constexpr uint32_t kIrCacheSchemaVersion = 17u;
+inline constexpr uint32_t kIrCacheSchemaVersion = 18u;
 
 /// @brief Highest valid `ir::HvlKind` enumerator for `.ircache` codec bounds and fingerprinting.
 inline constexpr ir::HvlKind kMaxHvlKind = ir::HvlKind::kFixedArrayRef;

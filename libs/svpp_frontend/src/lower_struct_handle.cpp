@@ -399,6 +399,13 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
     }
     if (total_udims > 0u) {
       sig_unpacked_dim_count_[sid.raw] = static_cast<uint32_t>(total_udims);
+      if (total_udims >= 2u) {
+        if (auto pu = BuildUnpackedDimsMeta(
+                &vd->type, std::span(vd->unpacked_dims.data(), vd->unpacked_dims.size()), rt,
+                std::nullopt, scopes_.size());
+            pu.size() >= 2u)
+          design_.signal_unpacked_dims.emplace(sid.raw, std::move(pu));
+      }
     }
     pkg_signal_types_.emplace(sid.raw, rt_ptr);
     pkg_var_ast_types_.emplace(sid.raw, std::make_pair(&vd->type, is_unit ? std::string{} : pname));

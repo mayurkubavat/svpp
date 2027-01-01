@@ -279,6 +279,18 @@ Status SerializeDesignPayload(const ir::SimDesign& d, BinWriter& w) {
       w.I32(lsb);
     }
   }
+  std::vector<std::pair<uint32_t, const std::vector<ir::ClassFieldDim>*>> sud_entries;
+  sud_entries.reserve(d.signal_unpacked_dims.size());
+  for (const auto& [sid_raw, dims] : d.signal_unpacked_dims) {
+    sud_entries.emplace_back(sid_raw, &dims);
+  }
+  std::sort(sud_entries.begin(), sud_entries.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  w.U32(static_cast<uint32_t>(sud_entries.size()));
+  for (const auto& [sid_raw, dims] : sud_entries) {
+    w.U32(sid_raw);
+    WriteClassFieldDims(w, *dims);
+  }
   w.U32(static_cast<uint32_t>(d.signal_aliases.size()));
   for (const auto& al : d.signal_aliases) {
     w.U32(al.scope.raw);
@@ -502,6 +514,23 @@ Result<ir::SimDesign> DeserializeDesignPayload(BinReader& r) {
     if (!r.ok || !d.signal_packed_dims.emplace(sid_raw, std::move(dims)).second) {
       return std::unexpected(
           Error::Make(ErrorCode::kIo, "corrupt or duplicate signal_packed_dims entry in IR cache"));
+    }
+  }
+  SVPP_ASSIGN_OR_RETURN(const uint32_t nsud,
+                        ReadCount(r, kMaxCacheElements, "invalid signal_unpacked_dims count"));
+  d.signal_unpacked_dims.reserve(nsud);
+  for (uint32_t i = 0; i < nsud && r.ok; ++i) {
+    const uint32_t sid_raw = r.U32();
+    if (!r.ok || sid_raw >= d.signals.size()) {
+      return std::unexpected(
+          Error::Make(ErrorCode::kIo, "invalid signal_unpacked_dims signal ID in IR cache"));
+    }
+    std::vector<ir::ClassFieldDim> dims;
+    SVPP_RETURN_IF_ERROR(
+        ReadClassFieldDims(r, dims, 64u, "invalid signal_unpacked_dims dim count"));
+    if (!r.ok || !d.signal_unpacked_dims.emplace(sid_raw, std::move(dims)).second) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kIo, "corrupt or duplicate signal_unpacked_dims entry in IR cache"));
     }
   }
   SVPP_ASSIGN_OR_RETURN(const uint32_t nal,

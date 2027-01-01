@@ -702,4 +702,91 @@ std::optional<uint32_t> Kernel::Impl::ResolveReceiverEnumId(const ir::SimDesign&
   return std::nullopt;
 }
 
+uint32_t Kernel::Impl::AllocUnpackedDimsContainer(
+    std::span<const ir::ClassFieldDim> dims, uint32_t elem_width, bool elem_signed,
+    bool elem_four_state, bool elem_is_string, bool elem_is_handle, ir::HvlKind leaf_elem_kind,
+    uint32_t leaf_elem_queue_cap, const std::vector<uint32_t>& leaf_handle_offsets,
+    const std::vector<ir::HvlKind>& leaf_handle_kinds) {
+  if (dims.empty()) return 0u;
+  static const std::vector<uint32_t> kNoOffs;
+  static const std::vector<ir::HvlKind> kNoKinds;
+  const auto alloc_dim = [&](auto&& self, size_t idx) -> uint32_t {
+    const ir::ClassFieldDim& dim = dims[idx];
+    const bool is_leaf = (idx + 1u == dims.size());
+    const uint32_t ew = is_leaf ? elem_width : 64u;
+    const bool esg = is_leaf ? elem_signed : false;
+    const bool estr = is_leaf && elem_is_string;
+    const bool ehandle = !is_leaf || elem_is_handle ||
+                         (dims.size() == 1u && detail::IsGcTracedHvlKind(leaf_elem_kind));
+    const uint32_t nqcap = (!is_leaf && dims[idx + 1u].kind == ir::HvlKind::kQueue)
+                               ? dims[idx + 1u].queue_capacity
+                               : (is_leaf ? leaf_elem_queue_cap : 0u);
+    const ir::HvlKind ekind =
+        !is_leaf ? dims[idx + 1u].kind
+                 : ((dims.size() == 1u || leaf_elem_kind == ir::HvlKind::kProcess)
+                        ? leaf_elem_kind
+                        : ir::HvlKind::kNone);
+    const auto& offs = is_leaf ? leaf_handle_offsets : kNoOffs;
+    const auto& kinds = is_leaf ? leaf_handle_kinds : kNoKinds;
+    if (dim.kind == ir::HvlKind::kDynArray) {
+      const uint32_t dh = hvl_heap.AllocDynArray(
+          ew, esg, estr, dim.fixed_size, (is_leaf && !ehandle) ? elem_four_state : false,
+          dim.fixed_lo, dim.fixed_descending, ehandle, offs, nqcap, ekind, kinds);
+      if (dh == 0u) {
+        ReportHeapLimitIfExceeded();
+        return 0u;
+      }
+      if (is_leaf && dim.fixed_size > 0u && leaf_elem_kind == ir::HvlKind::kEvent)
+        detail::InitFixedEventDynArray(hvl_heap, dh);
+      if (!is_leaf && dim.fixed_size > 0u) {
+        for (uint32_t k = 0u; k < dim.fixed_size; ++k) {
+          const uint32_t ch = self(self, idx + 1u);
+          if (ch == 0u) return 0u;
+          if (auto* da = hvl_heap.GetDynArray(dh); da != nullptr && k < da->Size())
+            da->Set(k, HvlValue::FromHandle(ch));
+        }
+      }
+      return dh;
+    }
+    if (dim.kind == ir::HvlKind::kQueue) {
+      const uint32_t qh = hvl_heap.AllocQueue(ew, esg, estr, dim.queue_capacity, ehandle, offs,
+                                              nqcap, ekind, kinds,
+                                              (is_leaf && !ehandle) ? elem_four_state : false);
+      if (qh == 0u) ReportHeapLimitIfExceeded();
+      return qh;
+    }
+    uint32_t aa_ew = ew;
+    bool aa_esg = esg, aa_estr = estr, aa_e4s = is_leaf && !ehandle && elem_four_state, efh = false;
+    uint32_t fsz = 0u;
+    int64_t flo = 0;
+    bool fdesc = false;
+    const auto* aa_offs = &offs;
+    const auto* aa_kinds = &kinds;
+    if (!is_leaf && dims[idx + 1u].kind == ir::HvlKind::kDynArray &&
+        dims[idx + 1u].fixed_size > 0u) {
+      const ir::ClassFieldDim& nd = dims[idx + 1u];
+      const bool next_leaf = (idx + 2u == dims.size());
+      fsz = nd.fixed_size;
+      flo = nd.fixed_lo;
+      fdesc = nd.fixed_descending;
+      aa_ew = next_leaf ? elem_width : 64u;
+      aa_esg = next_leaf && elem_signed;
+      aa_estr = next_leaf && elem_is_string;
+      efh = !next_leaf || elem_is_handle;
+      aa_e4s = next_leaf && !efh && elem_four_state;
+      if (next_leaf) {
+        aa_offs = &leaf_handle_offsets;
+        aa_kinds = &leaf_handle_kinds;
+      }
+    }
+    const uint32_t ah = hvl_heap.AllocAssocArray(
+        aa_ew, aa_esg, dim.key_is_string, ehandle, dim.key_class_id.IsValid(), *aa_offs, aa_estr,
+        nqcap, ekind, *aa_kinds, dim.key_width, dim.key_signed, aa_e4s, std::nullopt, fsz, flo,
+        fdesc, efh);
+    if (ah == 0u) ReportHeapLimitIfExceeded();
+    return ah;
+  };
+  return alloc_dim(alloc_dim, 0u);
+}
+
 }  // namespace svpp::sim

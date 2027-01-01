@@ -565,6 +565,7 @@ void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
   if (arr.Index() < array_fanout.size()) {
     for (ProcessId pid : array_fanout[arr.Index()]) EnqueueActive(pid);
   }
+  WakeArrayEventWaiters(arr);
   if (arr.Index() < cond_waiters_by_arr_.size() && !cond_waiters_by_arr_[arr.Index()].empty())
     MarkCondWaitersDirtyForArray(arr);
   if (arr.Index() < expr_waiters_by_arr_.size() && !expr_waiters_by_arr_[arr.Index()].empty())

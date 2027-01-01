@@ -393,7 +393,7 @@ void ClassifyProcessFastPath(const SimDesign& design, PartitionPlan& plan,
     } else if ((plan.parallel_level_comb[proc_idx] || plan.parallel_ff_eligible[proc_idx]) &&
                body != nullptr) {
       if (const auto* ew = std::get_if<EventWaitIrStmt>(&body->node);
-          ew != nullptr && ew->body != nullptr) {
+          ew != nullptr && ew->array_events.empty() && ew->body != nullptr) {
         plan.two_state_cone_eligible[proc_idx] = IsNarrowStmt<true>(fc, *ew->body);
       }
     }
@@ -420,7 +420,7 @@ void ClassifyProcessFastPath(const SimDesign& design, PartitionPlan& plan,
   } else if ((plan.parallel_level_comb[proc_idx] || plan.parallel_ff_eligible[proc_idx]) &&
              body != nullptr) {
     if (const auto* ew = std::get_if<EventWaitIrStmt>(&body->node);
-        ew != nullptr && ew->body != nullptr) {
+        ew != nullptr && ew->array_events.empty() && ew->body != nullptr) {
       plan.four_state_narrow_cone_eligible[proc_idx] = IsNarrowStmt<false>(fc, *ew->body);
     }
   }
@@ -750,7 +750,8 @@ bool EvalSubPureDfs(const SimDesign& design, uint32_t sub_id, std::vector<SubVis
        });
   ok = ok && std::ranges::all_of(sub.args, [&](const SubprogramArgMeta& arg) {
          return arg.dir == ArgDir::kInput && !arg.is_real && !arg.is_shortreal &&
-                !arg.is_open_array && arg.local_slot < sub.locals.size();
+                !arg.is_open_array && arg.dpi_fixed_dims.empty() &&
+                arg.local_slot < sub.locals.size();
        });
   uint32_t cost = 1u;
   ok = ok && std::ranges::all_of(sub.body, [&](const IrStmtPtr& st) {

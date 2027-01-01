@@ -334,6 +334,43 @@ void WriteSortedMap(BinWriter& w, const MapT& m, WriteValFn&& write_val) {
   }
 }
 
+inline void WriteClassFieldDims(BinWriter& w, const std::vector<ir::ClassFieldDim>& dims) {
+  w.U32(static_cast<uint32_t>(dims.size()));
+  for (const ir::ClassFieldDim& d : dims) {
+    w.U8(static_cast<uint8_t>(d.kind));
+    w.U32(d.fixed_size);
+    w.I64(d.fixed_lo);
+    w.Bool(d.fixed_descending);
+    w.U32(d.queue_capacity);
+    w.Bool(d.key_is_string);
+    w.U32(d.key_width);
+    w.Bool(d.key_signed);
+    w.U32(d.key_class_id.raw);
+    WriteOptU32(w, d.key_enum_id);
+  }
+}
+
+inline Status ReadClassFieldDims(BinReader& r, std::vector<ir::ClassFieldDim>& out,
+                                 size_t max_elems, const char* err_msg) {
+  SVPP_ASSIGN_OR_RETURN(const uint32_t n, ReadCount(r, max_elems, err_msg));
+  out.reserve(n);
+  for (uint32_t i = 0; i < n && r.ok; ++i) {
+    ir::ClassFieldDim d;
+    d.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
+    d.fixed_size = r.U32();
+    d.fixed_lo = r.I64();
+    d.fixed_descending = r.Bool();
+    d.queue_capacity = r.U32();
+    d.key_is_string = r.Bool();
+    d.key_width = r.U32();
+    d.key_signed = r.Bool();
+    d.key_class_id = ClassId(r.U32());
+    d.key_enum_id = ReadOptU32(r);
+    out.push_back(d);
+  }
+  return OkStatus();
+}
+
 // Expression & Lvalue codecs (`ir_cache_expr_codec.cpp`, `ir_cache_hvl_expr_codec.cpp`)
 Status WriteSliceTarget(BinWriter& w, const ir::OptionalBox<ir::BitSliceTarget>& sl);
 Result<ir::OptionalBox<ir::BitSliceTarget>> ReadSliceTarget(BinReader& r);

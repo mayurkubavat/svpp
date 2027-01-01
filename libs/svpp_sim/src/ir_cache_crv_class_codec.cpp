@@ -295,6 +295,7 @@ void WriteLocalMeta(BinWriter& w, const ir::LocalSlotMeta& lm) {
   for (ir::HvlKind hk : lm.embedded_handle_kinds) {
     w.U8(static_cast<uint8_t>(hk));
   }
+  WriteClassFieldDims(w, lm.unpacked_dims);
 }
 
 Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
@@ -338,6 +339,8 @@ Result<ir::LocalSlotMeta> ReadLocalMeta(BinReader& r) {
   for (uint32_t i = 0; i < nehk && r.ok; ++i) {
     lm.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
   }
+  SVPP_RETURN_IF_ERROR(ReadClassFieldDims(r, lm.unpacked_dims, kMaxCacheElements,
+                                          "invalid LocalSlotMeta unpacked_dims"));
   if (!r.ok) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "truncated LocalSlotMeta in IR cache"));
   }
@@ -430,19 +433,7 @@ void WriteClassDef(BinWriter& w, const ir::SimClassDef& c) {
     for (ir::HvlKind hk : f.embedded_handle_kinds) {
       w.U8(static_cast<uint8_t>(hk));
     }
-    w.U32(static_cast<uint32_t>(f.unpacked_dims.size()));
-    for (const auto& d : f.unpacked_dims) {
-      w.U8(static_cast<uint8_t>(d.kind));
-      w.U32(d.fixed_size);
-      w.I64(d.fixed_lo);
-      w.Bool(d.fixed_descending);
-      w.U32(d.queue_capacity);
-      w.Bool(d.key_is_string);
-      w.U32(d.key_width);
-      w.Bool(d.key_signed);
-      w.U32(d.key_class_id.raw);
-      WriteOptU32(w, d.key_enum_id);
-    }
+    WriteClassFieldDims(w, f.unpacked_dims);
     w.U32(f.packed_dim_count);
     w.I32(f.elem_msb);
     w.I32(f.elem_lsb);
@@ -531,23 +522,8 @@ Result<ir::SimClassDef> ReadClassDef(BinReader& r) {
     for (uint32_t j = 0; j < nehk && r.ok; ++j) {
       f.embedded_handle_kinds.push_back(ReadEnum<ir::HvlKind, kMaxHvlKind>(r));
     }
-    SVPP_ASSIGN_OR_RETURN(const uint32_t nud,
-                          ReadCount(r, kMaxCacheElements, "invalid ClassField unpacked_dims"));
-    f.unpacked_dims.reserve(nud);
-    for (uint32_t j = 0; j < nud && r.ok; ++j) {
-      ir::ClassFieldDim d;
-      d.kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);
-      d.fixed_size = r.U32();
-      d.fixed_lo = r.I64();
-      d.fixed_descending = r.Bool();
-      d.queue_capacity = r.U32();
-      d.key_is_string = r.Bool();
-      d.key_width = r.U32();
-      d.key_signed = r.Bool();
-      d.key_class_id = ClassId(r.U32());
-      d.key_enum_id = ReadOptU32(r);
-      f.unpacked_dims.push_back(d);
-    }
+    SVPP_RETURN_IF_ERROR(ReadClassFieldDims(r, f.unpacked_dims, kMaxCacheElements,
+                                            "invalid ClassField unpacked_dims"));
     f.packed_dim_count = r.U32();
     f.elem_msb = r.I32();
     f.elem_lsb = r.I32();

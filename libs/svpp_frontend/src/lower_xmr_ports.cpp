@@ -356,7 +356,7 @@ Status Lowerer::LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
                                            SourceLoc loc) {
   const ScopeContext& ctx = scopes_[sidx];
   const lang::ElaboratedInstance& celab = *scopes_[child_sidx].elab;
-  if (conn_expr == nullptr && celab.is_bind && from_wildcard &&
+  if (conn_expr == nullptr && (celab.is_bind || vcs_compat_ops_) && from_wildcard &&
       !ParentHasWildcardPortMatch(sidx, port.name)) {
     SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(celab, port.name, loc));
     return OkStatus();
@@ -785,8 +785,8 @@ Status Lowerer::HandleBindUnmatchedWildcard(const lang::ElaboratedInstance& cela
     return OkStatus();
   }
   std::string msg = fmt::format(
-      "unmatched '.*' port '{}' on bind instance '{}' (target '{}'); leaving unconnected",
-      port_name, celab.inst_name, celab.module_name);
+      "unmatched '.*' port '{}' on {}instance '{}' (target '{}'); leaving unconnected",
+      port_name, celab.is_bind ? "bind " : "", celab.inst_name, celab.module_name);
   const uint32_t span_len = static_cast<uint32_t>(std::max<size_t>(1u, port_name.size()));
   Diagnostic d = Diagnostic::MakeWarning(DiagnosticCode::kElabBindUnmatchedWildcard, std::move(msg),
                                          sources_.MakeSpan(loc, span_len));

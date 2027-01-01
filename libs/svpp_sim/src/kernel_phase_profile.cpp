@@ -230,6 +230,7 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
   for (size_t i = 0; i < procs.size(); ++i) {
     ProcRuntime& pr = procs[i];
     pr.waiting_signals.clear();
+    pr.waiting_arrays.clear();
     pr.waiting_delay_time = UINT64_MAX;
     pr.waiting_sva_mon = UINT32_MAX;
     pr.await_target = ProcessId::Invalid();
@@ -243,8 +244,8 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
            proc.kind == ir::SimProcessKind::kAlwaysFf) &&
           pbody != nullptr) {
         if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
-            ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
-            !ew->sequence_monitor.has_value() &&
+            ew != nullptr && (!ew->events.empty() || !ew->array_events.empty()) &&
+            ew->dynamic_events.empty() && !ew->sequence_monitor.has_value() &&
             std::ranges::none_of(ew->events, [](const ir::Sensitivity& ev) {
               return ev.clocking_block_id.has_value();
             })) {
@@ -280,6 +281,7 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
       }
     }
   }
+  SyncDynamicArrayWaitersAfterRestore();
 
   for (const auto& [ts, slot] : time_wheel) {
     for (ProcessId pid : slot.wake_procs) {
@@ -540,6 +542,7 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
   }
 
   static_edge_fanout_.assign(design.signals.size(), {});
+  static_array_event_fanout_.assign(design.arrays.size(), {});
   pending_ff_batch_gen_.assign(design.signals.size() * 2u, 0u);
   pending_ff_batch_idx_.assign(design.signals.size() * 2u, 0u);
   is_batch_ff_proc_.assign(design.processes.size(), 0u);
@@ -557,8 +560,8 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
       continue;
     }
     const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
-    if (ew == nullptr || ew->events.empty() || !ew->dynamic_events.empty() ||
-        ew->sequence_monitor.has_value() ||
+    if (ew == nullptr || (ew->events.empty() && ew->array_events.empty()) ||
+        !ew->dynamic_events.empty() || ew->sequence_monitor.has_value() ||
         std::ranges::any_of(ew->events, [](const ir::Sensitivity& ev) {
           return ev.clocking_block_id.has_value();
         })) {
@@ -568,7 +571,7 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
     pr.uses_static_edge_fanout = true;
     pr.static_event_wait_stmt = pbody;
     const bool can_batch =
-        ew->body != nullptr && i < plan.parallel_ff_eligible.size() &&
+        ew->body != nullptr && ew->array_events.empty() && i < plan.parallel_ff_eligible.size() &&
         plan.parallel_ff_eligible[i] && !IsXPropEnabled(proc.id) && !warn_2s &&
         !IsProcTouchedByGls(design, proc, *ew, gls_hooked) &&
         std::ranges::all_of(
@@ -610,6 +613,12 @@ void Kernel::Impl::InitSvaClockAndStaticEdgeMaps(const ir::SimDesign& design) {
       } else {
         b.other.push_back(sw);
       }
+    }
+    for (ArrayId aid : ew->array_events) {
+      const ArrayId raid = design.ResolveProcessArray(proc, aid);
+      if (!raid.IsValid() || raid.Index() >= static_array_event_fanout_.size()) continue;
+      auto& bucket = static_array_event_fanout_[raid.Index()];
+      if (bucket.empty() || bucket.back() != proc.id) bucket.push_back(proc.id);
     }
   }
   auto is_par_ff = [&](const StaticEdgeWaiter& w) noexcept {

@@ -713,8 +713,10 @@ void Lowerer::RegisterClassStaticField(ir::SimClassDef& def, const lang::VarDecl
   design_.signals.push_back(std::move(sig));
   if (hk == ir::HvlKind::kNone && !has_udims && frt.packed_dims.size() >= 2u)
     design_.signal_packed_dims.emplace(ssid.raw, frt.packed_dims);
-  if (!uinfo.fm_udims.empty())
+  if (!uinfo.fm_udims.empty()) {
     sig_unpacked_dim_count_[ssid.raw] = static_cast<uint32_t>(uinfo.fm_udims.size());
+    if (uinfo.fm_udims.size() >= 2u) design_.signal_unpacked_dims.emplace(ssid.raw, uinfo.fm_udims);
+  }
   if (has_udims || !frt.struct_fields.empty() || !frt.packed_dims.empty() || frt.width > 1u ||
       frt.kind == lang::BaseTypeKind::kString) {
     if (def.id.Index() >= class_field_types_.size())

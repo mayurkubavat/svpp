@@ -63,7 +63,9 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignmentExpr(const lang::AssignExpr& node,
   }
   const auto* hint = InferLhsStructType(*node.lhs, sidx, fb);
   std::optional<lang::ResolvedType> owned_hint;
-  if (hint == nullptr) {
+  if (hint == nullptr || ((!hint->packed_dims.empty() || !hint->unpacked_dims.empty()) &&
+                          !hint->struct_fields.empty() &&
+                          std::holds_alternative<lang::IndexExpr>(node.lhs->node))) {
     owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
     hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
   }
@@ -157,6 +159,13 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignRhsExpr(const lang::Expr& lhs_expr,
               TryLowerStructFieldAssignPattern(lhs_expr, *pat, sidx, fb, pkg_ctx, rhs_expr.loc)) {
         return std::move(*sf);
       }
+    }
+    lang::ResolvedType elem_hint;
+    if (struct_hint != nullptr && !struct_hint->unpacked_dims.empty() &&
+        std::holds_alternative<lang::IndexExpr>(lhs_expr.node)) {
+      elem_hint = *struct_hint;
+      elem_hint.unpacked_dims.clear();
+      struct_hint = &elem_hint;
     }
     return LowerExpr(rhs_expr, sidx, fb, struct_hint, pkg_ctx);
   }

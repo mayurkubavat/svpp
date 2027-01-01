@@ -64,29 +64,23 @@ struct KernelHdlTarget {
 
 namespace detail {
 
-/// Returns declared `(index_lo, index_descending)` bounds for fixed-size unpacked arrays.
+/// Returns declared `(index_lo, index_descending)` bounds for fixed-size unpacked arrays,
+/// honoring `unpacked_dims[0]` when present (`ClassFieldMeta`, `LocalSlotMeta`).
 template <typename Meta>
 [[nodiscard]] inline std::optional<std::pair<int64_t, bool>> FixedArrayBoundsOf(
     const Meta& m) noexcept {
+  if constexpr (requires { m.unpacked_dims; }) {
+    if (!m.unpacked_dims.empty()) {
+      const ir::ClassFieldDim& d = m.unpacked_dims[0];
+      if (d.kind == ir::HvlKind::kDynArray &&
+          (d.fixed_size > 0u || d.fixed_lo != 0 || d.fixed_descending)) {
+        return std::pair{d.fixed_lo, d.fixed_descending};
+      }
+      return std::nullopt;
+    }
+  }
   if (m.fixed_array_size > 0u || m.fixed_array_lo != 0 || m.fixed_array_descending) {
     return std::pair{m.fixed_array_lo, m.fixed_array_descending};
-  }
-  return std::nullopt;
-}
-
-/// Overload for `ClassFieldMeta` honoring `unpacked_dims[0]` when present.
-[[nodiscard]] inline std::optional<std::pair<int64_t, bool>> FixedArrayBoundsOf(
-    const ir::ClassFieldMeta& fm) noexcept {
-  if (!fm.unpacked_dims.empty()) {
-    const ir::ClassFieldDim& d = fm.unpacked_dims[0];
-    if (d.kind == ir::HvlKind::kDynArray &&
-        (d.fixed_size > 0u || d.fixed_lo != 0 || d.fixed_descending)) {
-      return std::pair{d.fixed_lo, d.fixed_descending};
-    }
-    return std::nullopt;
-  }
-  if (fm.fixed_array_size > 0u || fm.fixed_array_lo != 0 || fm.fixed_array_descending) {
-    return std::pair{fm.fixed_array_lo, fm.fixed_array_descending};
   }
   return std::nullopt;
 }
@@ -263,6 +257,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   // Signal / unpacked array -> sensitive processes waiting on it (static continuous/gate/comb).
   std::vector<std::vector<ProcessId>> static_fanout;
   std::vector<std::vector<ProcessId>> array_fanout;
+  std::vector<std::vector<ProcessId>> static_array_event_fanout_;
   std::vector<std::vector<ProcessId>> continuous_writers;
 
   struct StaticEdgeWaiter {
@@ -423,7 +418,12 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] static constexpr uint64_t MakeLocalCellWaitKey(uint32_t cell_id) noexcept {
     return static_cast<uint64_t>(cell_id);
   }
+  struct DynamicArrayWaiter {
+    ProcessId proc = ProcessId::Invalid();
+    uint64_t wait_gen = 0;
+  };
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+  std::vector<std::vector<DynamicArrayWaiter>> dynamic_array_waiters_;
   std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_sig_;
   std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_arr_;
   std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_clocking_;
@@ -608,6 +608,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
         shared_local_cells;  ///< Parallel to `locals`: >0 => `HvlHeap::local_cells_`.
     std::vector<ProcessId> await_waiters;
     std::vector<SignalId> waiting_signals;
+    std::vector<ArrayId> waiting_arrays;
     std::unique_ptr<std::vector<ProcessId>> child_procs;  ///< Live forked children (lazy alloc).
     const ir::IrStmt* static_event_wait_stmt = nullptr;   ///< Static top-level EventWaitIrStmt.
     uint64_t wait_gen = 0;                                ///< Monotonic wait generation counter.
@@ -1401,6 +1402,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     if (!pr.waiting_signals.empty()) {
       ClearProcessDynamicWaitsAfterWake(pid);
     }
+    if (!pr.waiting_arrays.empty()) {
+      ClearProcessDynamicArrayWaits(pid);
+    }
     if (!proc_waiting_obj_field_keys_.empty()) {
       UnregisterObjFieldEventWaitersForProc(pid);
     }
@@ -2130,7 +2134,32 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     bool elem_fixed_descending = false;
     bool is_intermediate = false;
     bool valid = false;
+    bool has_dim_meta = false;
+    uint32_t dim_fixed_size = 0u;
+    int64_t dim_fixed_lo = 0;
+    bool dim_fixed_descending = false;
+    uint32_t dim_queue_capacity = 0u;
+    bool dim_key_is_string = false;
+    uint32_t dim_key_width = 0u;
+    bool dim_key_signed = true;
+    bool dim_key_is_handle = false;
+    ir::HvlKind dim_elem_kind = ir::HvlKind::kNone;
+    uint32_t dim_elem_queue_capacity = 0u;
   };
+  /// Returns the sparse `unpacked_dims` descriptor span for signal @p sid, or empty if none.
+  [[nodiscard]] static std::span<const ir::ClassFieldDim> SignalUnpackedDims(
+      const ir::SimDesign& design, SignalId sid) noexcept {
+    const auto it = design.signal_unpacked_dims.find(sid.raw);
+    return (it != design.signal_unpacked_dims.end())
+               ? std::span<const ir::ClassFieldDim>(it->second)
+               : std::span<const ir::ClassFieldDim>{};
+  }
+  /// Allocates a multi-dimensional HVL container described by `dims` (outer first).
+  [[nodiscard]] uint32_t AllocUnpackedDimsContainer(
+      std::span<const ir::ClassFieldDim> dims, uint32_t elem_width, bool elem_signed,
+      bool elem_four_state, bool elem_is_string, bool elem_is_handle, ir::HvlKind leaf_elem_kind,
+      uint32_t leaf_elem_queue_cap, const std::vector<uint32_t>& leaf_handle_offsets,
+      const std::vector<ir::HvlKind>& leaf_handle_kinds);
   /// Resolves leaf metadata for a lazily allocated inner container (`q[i].push_back(...)`).
   [[nodiscard]] LazyInnerMeta ResolveLazyInnerMeta(const ir::SimDesign& design,
                                                    const ir::HvlIndexReadIrExpr& rd) const;
@@ -2445,6 +2474,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                              const ir::IrExpr* iff_expr = nullptr,
                              const ir::IrExpr* cb_iff_expr = nullptr,
                              bool wake_in_observed = false);
+  void RegisterDynamicArrayWaiter(ProcessId pid, ArrayId arr);
+  void ClearProcessDynamicArrayWaits(ProcessId pid);
+  void WakeArrayEventWaiters(ArrayId arr);
+  void SyncDynamicArrayWaitersAfterRestore();
   [[nodiscard]] int64_t ProcessStatusCode(ProcessId tpid) const noexcept;
   void ClearProcessDynamicWaitsAfterWake(ProcessId pid);
   void CancelAllProcessWaits(ProcessId pid, std::vector<uint32_t>* out_affected_sems = nullptr);
@@ -2693,6 +2726,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     std::vector<NbaSignalWrite> nba_signal_queue;
     std::vector<NbaArrayWrite> nba_array_queue;
     std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
+    std::vector<std::vector<DynamicArrayWaiter>> dynamic_array_waiters;
     std::vector<std::shared_ptr<ExprEventWaiter>> expr_event_waiters;
     std::map<uint64_t, TimeSlot> time_wheel;
     HvlHeap hvl_heap;
@@ -2725,6 +2759,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void WriteExtendedCheckpointSection(void* writer_ptr, const void* stbl_ptr) const;
   void WriteExprEventWaitersSection(void* writer_ptr, const void* stbl_ptr) const;
   void WriteClockingDrivesSection(void* writer_ptr, const ir::SimDesign& design) const;
+  void WriteDynamicArrayWaitersSection(void* writer_ptr) const;
   [[nodiscard]] static Status ReadExtendedCheckpointSectionStaged(void* reader_ptr,
                                                                   const void* stbl_ptr,
                                                                   const ir::SimDesign& design,
@@ -2737,6 +2772,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] static Status ReadClockingDrivesSectionStaged(void* reader_ptr,
                                                               const ir::SimDesign& design,
                                                               StagedCheckpoint& staged);
+  [[nodiscard]] static Status ReadDynamicArrayWaitersSectionStaged(void* reader_ptr,
+                                                                   const ir::SimDesign& design,
+                                                                   StagedCheckpoint& staged);
   void ApplyRestoredClockingDrives(StagedCheckpoint& staged);
   static void ReconstructLegacyWaitKinds(StagedCheckpoint& staged) noexcept;
 

@@ -683,20 +683,18 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   meta.is_real = (rt.kind == lang::BaseTypeKind::kReal) && unpacked_dims.empty();
   meta.queue_capacity = QueueCapacity(unpacked_dims, sidx.value_or(scopes_.size()));
   meta.fixed_array_size = fixed_arr_sz, meta.fixed_array_lo = fixed_arr_lo;
+  if (unpacked_dims.size() >= 2u) {
+    meta.unpacked_dims = BuildUnpackedDimsMeta(nullptr, unpacked_dims, rt, sidx, sidx.value_or(scopes_.size()), &fb);
+  }
   CollectStructHandleOffsets(nullptr, rt, sidx, meta.name, meta.embedded_handle_offsets);
-  AlignStructHandleKinds(rt.struct_fields, meta.embedded_handle_offsets,
-                         meta.embedded_handle_kinds);
+  AlignStructHandleKinds(rt.struct_fields, meta.embedded_handle_offsets, meta.embedded_handle_kinds);
   return slot;
 }
 
 Status Lowerer::EmitClassStaticInitProcess() {
   ir::BlockIrStmt init_blk;
   std::vector<ir::LocalSlotMeta> init_locals;
-
-  // IEEE 1800-2023 §6.21. Only pending initializers need execution. Re-evaluating
-  // constants here would incorrectly consult parameters from the first module.
-  // Package classes precede package globals. Initialize compilation-unit variables
-  // before class properties that may read them.
+  // IEEE 1800-2023 §6.21: package classes precede package globals; init compilation-unit vars first.
   if (!pkg_signals_.at("$unit").empty()) {
     std::ranges::stable_partition(global_inits_, [&](const auto& init) {
       return !init.owner_class.IsValid() || !class_pkg_by_id_[init.owner_class.Index()].empty();

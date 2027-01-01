@@ -176,6 +176,7 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid, std::vector<uint32_t>* o
         }
       }
       pr.waiting_signals.clear();
+      if (!pr.waiting_arrays.empty()) ClearProcessDynamicArrayWaits(pid);
       if (pr.waiting_sva_mon < sva_monitors.size()) {
         std::erase(sva_monitors[pr.waiting_sva_mon].event_waiters, pid);
       }

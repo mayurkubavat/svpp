@@ -436,7 +436,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
         }
         continue;
       }
-      if (entry.expr == nullptr && celab.is_bind && entry.from_wildcard &&
+      if (entry.expr == nullptr && (celab.is_bind || vcs_compat_ops_) && entry.from_wildcard &&
           !ParentHasWildcardPortMatch(sidx, port.name)) {
         SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(celab, port.name, iast.loc));
         continue;
@@ -733,9 +733,34 @@ Status Lowerer::LowerContinuousAssign(size_t sidx, const lang::ContinuousAssignD
 
   const lang::ResolvedType* struct_hint = InferLhsStructType(*ca.lhs, sidx, nullptr);
   std::optional<lang::ResolvedType> owned_hint;
-  if (struct_hint == nullptr) {
+  if (struct_hint == nullptr ||
+      ((!struct_hint->packed_dims.empty() || !struct_hint->unpacked_dims.empty()) &&
+       !struct_hint->struct_fields.empty() && std::holds_alternative<lang::IndexExpr>(ca.lhs->node))) {
     owned_hint = InferLhsStructTypeOwned(*ca.lhs, sidx, nullptr);
     struct_hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+  }
+  if (struct_hint == nullptr) {
+    if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lhs.target);
+        arr != nullptr && arr->array.IsValid() && !arr->indices.empty() && !arr->slice.has_value() &&
+        arr->array.Index() < design_.arrays.size() &&
+        arr->indices.size() == design_.arrays[arr->array.Index()].dims.size()) {
+      const ir::SimArray& sim_arr = design_.arrays[arr->array.Index()];
+      const lang::ResolvedType* elem_rt =
+          sim_arr.scope.IsValid() && sim_arr.scope.Index() < scopes_.size()
+              ? scopes_[sim_arr.scope.Index()].FindDirectArrayElemType(sim_arr.name)
+              : nullptr;
+      if (elem_rt == nullptr) {
+        if (const auto pit = pkg_array_elem_types_.find(arr->array.raw);
+            pit != pkg_array_elem_types_.end()) {
+          elem_rt = pit->second;
+        }
+      }
+      if (elem_rt != nullptr && !elem_rt->struct_fields.empty()) {
+        owned_hint = *elem_rt;
+        owned_hint->unpacked_dims.clear();
+        struct_hint = &(*owned_hint);
+      }
+    }
   }
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
                         LowerAssignRhsExpr(*ca.lhs, lhs, *ca.rhs, struct_hint, sidx, nullptr, ""));

@@ -586,8 +586,8 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   if (cit == port_conn_map.end()) {
     return false;
   }
-  if (cit->second.expr == nullptr && inst.is_bind && cit->second.from_wildcard &&
-      !ParentHasWildcardPortMatch(parent_ctx_idx, eff_port.name)) {
+  if (cit->second.expr == nullptr && (inst.is_bind || vcs_compat_ops_) &&
+      cit->second.from_wildcard && !ParentHasWildcardPortMatch(parent_ctx_idx, eff_port.name)) {
     return false;
   }
   std::string parent_name;

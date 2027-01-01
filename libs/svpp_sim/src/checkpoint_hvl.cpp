@@ -727,3 +727,53 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
 }
 
 }  // namespace svpp::sim::ckpt_detail
+
+namespace svpp::sim {
+
+void Kernel::Impl::WriteDynamicArrayWaitersSection(void* writer_ptr) const {
+  auto& w = *static_cast<ckpt_detail::BinWriter*>(writer_ptr);
+  w.U32(static_cast<uint32_t>(dynamic_array_waiters_.size()));
+  for (const auto& wlist : dynamic_array_waiters_) {
+    std::vector<ProcessId> live;
+    for (const DynamicArrayWaiter& dw : wlist) {
+      if (dw.proc.IsValid() && dw.proc.Index() < procs.size() &&
+          procs[dw.proc.Index()].wait_gen == dw.wait_gen &&
+          procs[dw.proc.Index()].IsBlockedOn(ProcWaitKind::kEvent)) {
+        live.push_back(dw.proc);
+      }
+    }
+    w.U32(static_cast<uint32_t>(live.size()));
+    for (ProcessId pid : live) {
+      w.U32(pid.raw);
+    }
+  }
+}
+
+Status Kernel::Impl::ReadDynamicArrayWaitersSectionStaged(void* reader_ptr,
+                                                          const ir::SimDesign& design,
+                                                          StagedCheckpoint& staged) {
+  auto& r = *static_cast<ckpt_detail::BinReader*>(reader_ptr);
+  uint32_t na = 0u;
+  if (!r.U32(na) || na != design.arrays.size() || !r.NeedElements(na, 4u)) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "checkpoint dynamic array waiters mismatch"));
+  }
+  staged.dynamic_array_waiters.assign(na, {});
+  for (uint32_t i = 0u; i < na; ++i) {
+    uint32_t nw = 0u;
+    if (!r.U32(nw) || !r.NeedElements(nw, 4u)) {
+      return std::unexpected(Error::Make(ErrorCode::kIo, "truncated dynamic array waiter list"));
+    }
+    staged.dynamic_array_waiters[i].resize(nw);
+    for (uint32_t k = 0u; k < nw; ++k) {
+      if (!r.U32(staged.dynamic_array_waiters[i][k].proc.raw) ||
+          !staged.dynamic_array_waiters[i][k].proc.IsValid() ||
+          staged.dynamic_array_waiters[i][k].proc.Index() >= staged.procs.size()) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kIo, "invalid ProcessId in checkpoint dynamic array waiters"));
+      }
+    }
+  }
+  return OkStatus();
+}
+
+}  // namespace svpp::sim

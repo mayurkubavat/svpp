@@ -312,6 +312,9 @@ void Kernel::Impl::RearmEventWaitProcesses(const ir::SimDesign& design,
         RegisterDynamicWaiter(pid, design.ResolveProcessSignal(proc, ev.signal), ev.edge,
                               ev.iff_expr.get(), cb_iff, is_cb);
       }
+      for (ArrayId aid : ew->array_events) {
+        RegisterDynamicArrayWaiter(pid, design.ResolveProcessArray(proc, aid));
+      }
     }
   }
 }

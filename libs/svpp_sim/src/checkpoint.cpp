@@ -58,7 +58,7 @@ namespace {
 constexpr std::array<uint8_t, 16> kCkptMagic = {
     'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
 };
-constexpr uint32_t kCkptVersion = 9u;
+constexpr uint32_t kCkptVersion = 10u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxCkptPayloadBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
@@ -461,6 +461,7 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   impl_->WriteExtendedCheckpointSection(&w, &stbl);
   impl_->WriteExprEventWaitersSection(&w, &stbl);
   impl_->WriteClockingDrivesSection(&w, design_);
+  impl_->WriteDynamicArrayWaitersSection(&w);
   if (impl_->preponed_captured) {
     const StateBuffer& preponed_src =
         (impl_->preponed_state.SignalCount() == design_.signals.size()) ? impl_->preponed_state

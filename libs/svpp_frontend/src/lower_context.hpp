@@ -339,6 +339,7 @@ struct ClassConstArrayParam {
   std::vector<lang::ConstValue> elems;
   int64_t left = 0;
   int64_t right = 0;
+  std::vector<std::pair<int64_t, int64_t>> dims;  ///< Outer-to-inner `(left, right)` bounds when N-D.
   bool is_four_state = false;
   lang::ResolvedType elem_type;
 };

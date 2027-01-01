@@ -709,13 +709,18 @@ std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
       return make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
     }
     if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
-        base_rt != nullptr && !base_rt->packed_dims.empty() && !base_rt->struct_fields.empty()) {
+        base_rt != nullptr && !base_rt->struct_fields.empty()) {
       const size_t urank = ComputeExprUnpackedRank(*base, sidx, fb);
       if (depth < urank || depth > urank + base_rt->packed_dims.size()) {
         return std::nullopt;
       }
       if (depth == urank) {
-        return *base_rt;
+        lang::ResolvedType elem_rt = *base_rt;
+        elem_rt.unpacked_dims.clear();
+        return elem_rt;
+      }
+      if (base_rt->packed_dims.empty()) {
+        return std::nullopt;
       }
       lang::ResolvedType elem_rt = *base_rt;
       const size_t peel = depth - urank;

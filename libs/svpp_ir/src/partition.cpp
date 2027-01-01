@@ -727,8 +727,9 @@ PartitionPlan BuildPartitionPlan(const SimDesign& design, uint32_t num_partition
         return false;
       };
       if (const auto* ew = std::get_if<EventWaitIrStmt>(&body->node);
-          ew != nullptr && !ew->events.empty() && ew->dynamic_events.empty() &&
-          !ew->sequence_monitor.has_value() && !has_iff_or_cb(ew->events) && ew->body != nullptr) {
+          ew != nullptr && !ew->events.empty() && ew->array_events.empty() &&
+          ew->dynamic_events.empty() && !ew->sequence_monitor.has_value() &&
+          !has_iff_or_cb(ew->events) && ew->body != nullptr) {
         if (proc.kind == SimProcessKind::kAlways && AllLevelEvents(ew->events)) {
           uint32_t comb_cost = 1u;
           if (IsParallelSafePureStmt(design, sm, subs, *ew->body, false, comb_cost)) {

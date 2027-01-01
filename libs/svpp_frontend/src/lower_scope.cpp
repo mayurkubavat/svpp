@@ -503,8 +503,8 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       if (port.port_dir == lang::PortDir::kInout && parent_ctx_idx.has_value()) {
         const auto cit = port_conn_map.find(port.name);
         if (cit != port_conn_map.end()) {
-          if (cit->second.expr == nullptr && inst.is_bind && cit->second.from_wildcard &&
-              !ParentHasWildcardPortMatch(*parent_ctx_idx, port.name)) {
+          if (cit->second.expr == nullptr && (inst.is_bind || vcs_compat_ops_) &&
+              cit->second.from_wildcard && !ParentHasWildcardPortMatch(*parent_ctx_idx, port.name)) {
             const SourceLoc bind_loc = (inst.inst_ast != nullptr) ? inst.inst_ast->loc : inst.loc;
             SVPP_RETURN_IF_ERROR(HandleBindUnmatchedWildcard(inst, port.name, bind_loc));
             AllocateSignalOrArray(ctx_idx, port, /*is_port=*/true);

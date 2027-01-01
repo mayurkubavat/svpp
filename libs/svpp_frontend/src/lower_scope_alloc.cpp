@@ -515,11 +515,10 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
   design_.scopes[ctx.scope_id.Index()].signals.push_back(sid);
   design_.InsertSignalPath(sid);
   if (!resolved_udims.empty()) {
-    size_t sig_ud = resolved_udims.size();
-    if (var_decl != nullptr && sig_ud == var_decl->unpacked_dims.size())
-      if (const auto* td_u = LookupTypedefUnpackedDims(var_decl->type, ctx_idx); td_u != nullptr)
-        sig_ud += td_u->size();
-    sig_unpacked_dim_count_[sid.raw] = static_cast<uint32_t>(sig_ud);
+    auto sig_udims = BuildSignalUnpackedDimsMeta(resolved_udims, var_decl, ctx_idx);
+    sig_unpacked_dim_count_[sid.raw] = static_cast<uint32_t>(
+        std::max(resolved_udims.size(), sig_udims.size()));
+    if (sig_udims.size() >= 2u) design_.signal_unpacked_dims.emplace(sid.raw, std::move(sig_udims));
     TryEmitMixedArrayInnerFixedInit(ctx_idx, sid, resolved_udims, sig_type, esig.loc);
   }
   ctx.signals.emplace(esig.name, sid);
@@ -725,18 +724,20 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
       }
     }
   }
-  fb.slot_unpacked_dims[slot] = total_udims;
-  fb.slot_ast_types[slot] = &dt;
+  fb.slot_unpacked_dims[slot] = total_udims, fb.slot_ast_types[slot] = &dt;
+  if (total_udims >= 2u)
+    if (auto lu = BuildUnpackedDimsMeta(&dt, std::span(var_udims.data(), var_udims.size()), lrt,
+                                        sidx, sidx.value_or(scopes_.size()), &fb);
+        lu.size() >= 2u)
+      meta.unpacked_dims = std::move(lu);
   meta.embedded_handle_offsets.clear();
   CollectStructHandleOffsets(&dt, lrt, sidx, meta.name, meta.embedded_handle_offsets);
-  AlignEmbeddedHandleKinds(lrt.struct_fields, meta.embedded_handle_offsets,
-                           meta.embedded_handle_kinds);
+  AlignEmbeddedHandleKinds(lrt.struct_fields, meta.embedded_handle_offsets, meta.embedded_handle_kinds);
   meta.queue_capacity = OuterQueueCapacity(dt, var_udims, sidx);
   const ir::HvlKind prev_elem_kind = meta.hvl_elem_kind;
   meta.hvl_elem_kind = LookupInnerElemHvlKind(dt, var_udims, sidx);
-  if (meta.hvl_elem_kind == ir::HvlKind::kNone && prev_elem_kind != ir::HvlKind::kNone) {
+  if (meta.hvl_elem_kind == ir::HvlKind::kNone && prev_elem_kind != ir::HvlKind::kNone)
     meta.hvl_elem_kind = prev_elem_kind;
-  }
   if (meta.hvl_elem_kind == ir::HvlKind::kNone && !lrt.unpacked_dims.empty() &&
       var_udims.size() <= 1u) {
     const size_t inner_i = var_udims.empty() ? 1u : 0u;

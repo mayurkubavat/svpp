@@ -291,6 +291,9 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                                            : nullptr;
             RegisterDynamicWaiter(pid, ev_sig, ev.edge, ev.iff_expr.get(), cb_iff, is_cb);
           }
+          for (ArrayId aid : node.array_events) {
+            RegisterDynamicArrayWaiter(pid, ResolveActiveArray(aid));
+          }
           for (const ir::DynamicSensitivity& dev : node.dynamic_events) {
             if (dev.target_expr == nullptr) {
               continue;
@@ -693,6 +696,98 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
       },
       cur_stmt->node);
   return st;
+}
+
+void Kernel::Impl::RegisterDynamicArrayWaiter(ProcessId pid, ArrayId arr) {
+  if (!pid.IsValid() || pid.Index() >= procs.size() || !arr.IsValid() ||
+      arr.Index() >= dynamic_array_waiters_.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[pid.Index()];
+  if (std::ranges::find(pr.waiting_arrays, arr) == pr.waiting_arrays.end()) {
+    pr.waiting_arrays.push_back(arr);
+  }
+  auto& wl = dynamic_array_waiters_[arr.Index()];
+  if (wl.size() >= 8u && wl.size() == wl.capacity()) {
+    std::erase_if(wl, [&](const DynamicArrayWaiter& dw) {
+      return !dw.proc.IsValid() || dw.proc.Index() >= procs.size() ||
+             procs[dw.proc.Index()].wait_gen != dw.wait_gen ||
+             !procs[dw.proc.Index()].IsBlockedOn(ProcWaitKind::kEvent);
+    });
+  }
+  wl.push_back(DynamicArrayWaiter{.proc = pid, .wait_gen = pr.wait_gen});
+}
+
+void Kernel::Impl::ClearProcessDynamicArrayWaits(ProcessId pid) {
+  if (!pid.IsValid() || pid.Index() >= procs.size()) {
+    return;
+  }
+  ProcRuntime& pr = procs[pid.Index()];
+  for (ArrayId arr : pr.waiting_arrays) {
+    if (arr.IsValid() && arr.Index() < dynamic_array_waiters_.size()) {
+      std::erase_if(dynamic_array_waiters_[arr.Index()],
+                    [pid](const DynamicArrayWaiter& dw) { return dw.proc == pid; });
+    }
+  }
+  pr.waiting_arrays.clear();
+}
+
+void Kernel::Impl::WakeArrayEventWaiters(ArrayId arr) {
+  if (!arr.IsValid()) {
+    return;
+  }
+  if (static_edges_armed_ && arr.Index() < static_array_event_fanout_.size()) {
+    for (ProcessId pid : static_array_event_fanout_[arr.Index()]) {
+      if (!pid.IsValid() || pid.Index() >= procs.size()) {
+        continue;
+      }
+      ProcRuntime& pr = procs[pid.Index()];
+      if (pr.IsTerminal() || !pr.waiting_on_static_event || !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+        continue;
+      }
+      pr.pending_definite_edge = true;
+      if (owner_kernel_ != nullptr && pr.last_deferred_assert_time == owner_kernel_->now_) {
+        FlushDeferredAssertionsForProcess(pid);
+      }
+      (void)WakeBlockedProcess(pid);
+    }
+  }
+  if (arr.Index() < dynamic_array_waiters_.size() && !dynamic_array_waiters_[arr.Index()].empty()) {
+    std::vector<DynamicArrayWaiter> snap = std::move(dynamic_array_waiters_[arr.Index()]);
+    dynamic_array_waiters_[arr.Index()].clear();
+    for (const DynamicArrayWaiter& dw : snap) {
+      if (!dw.proc.IsValid() || dw.proc.Index() >= procs.size()) {
+        continue;
+      }
+      ProcRuntime& pr = procs[dw.proc.Index()];
+      if (pr.wait_gen != dw.wait_gen || !pr.IsBlockedOn(ProcWaitKind::kEvent)) {
+        continue;
+      }
+      pr.pending_definite_edge = true;
+      if (owner_kernel_ != nullptr && pr.last_deferred_assert_time == owner_kernel_->now_) {
+        FlushDeferredAssertionsForProcess(dw.proc);
+      }
+      (void)WakeBlockedProcess(dw.proc, ProcWaitKind::kEvent);
+    }
+  }
+}
+
+void Kernel::Impl::SyncDynamicArrayWaitersAfterRestore() {
+  for (size_t ai = 0; ai < dynamic_array_waiters_.size(); ++ai) {
+    auto& wl = dynamic_array_waiters_[ai];
+    std::erase_if(wl, [&](const DynamicArrayWaiter& dw) {
+      return !dw.proc.IsValid() || dw.proc.Index() >= procs.size() ||
+             procs[dw.proc.Index()].waiting_on_static_event;
+    });
+    for (DynamicArrayWaiter& dw : wl) {
+      ProcRuntime& pr = procs[dw.proc.Index()];
+      dw.wait_gen = pr.wait_gen;
+      const ArrayId aid(static_cast<uint32_t>(ai));
+      if (std::ranges::find(pr.waiting_arrays, aid) == pr.waiting_arrays.end()) {
+        pr.waiting_arrays.push_back(aid);
+      }
+    }
+  }
 }
 
 }  // namespace svpp::sim

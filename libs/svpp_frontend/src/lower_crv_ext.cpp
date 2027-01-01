@@ -661,24 +661,128 @@ Result<ir::CCastExpr> Lowerer::ResolveCrvCastExpr(const lang::CastExpr& cast,
     }
     cc.target_width = static_cast<uint32_t>(wv);
   } else if (!matched && !cast.target_type.empty()) {
-    lang::DataType named_dt;
-    named_dt.kind = lang::BaseTypeKind::kNamed;
-    const std::string_view tt = cast.target_type;
-    if (const size_t sep = tt.rfind("::"); sep != std::string_view::npos) {
-      named_dt.package_name = lang::CompactString(tt.substr(0u, sep));
-      named_dt.type_name = lang::CompactString(tt.substr(sep + 2u));
-    } else {
-      named_dt.package_name = lang::CompactString(cast.package_scope);
-      named_dt.type_name = lang::CompactString(tt);
-    }
-    const auto rt = ResolveAstTypeQuick(named_dt, sidx);
-    if (rt.kind != lang::BaseTypeKind::kNamed && rt.width > 0u) {
-      if (rt.width > 4096u) {
-        return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                           "cast width out of supported range (1..4096)", loc));
+    auto apply_width = [&](int64_t wv) -> Status {
+      if (wv <= 0 || wv > 4096) {
+        return std::unexpected(
+            Error::Make(ErrorCode::kElaboration, "cast width out of supported range (1..4096)", loc));
       }
-      cc.target_width = rt.width;
-      cc.target_signed = rt.is_signed;
+      cc.target_width = static_cast<uint32_t>(wv);
+      return OkStatus();
+    };
+    auto lookup_class_param = [&](ClassId start, std::string_view sym) -> std::optional<bool> {
+      ClassId cur = start;
+      for (uint32_t g = 0u; g < 32u && cur.IsValid() && cur.Index() < design_.classes.size();
+           ++g, cur = design_.classes[cur.Index()].base_class) {
+        if (cur.Index() >= class_param_envs_.size()) continue;
+        const auto& pe = class_param_envs_[cur.Index()];
+        if (const auto it = pe.typedefs.find(std::string(sym));
+            it != pe.typedefs.end() && it->second.width > 0u) {
+          cc.target_width = it->second.width, cc.target_signed = it->second.is_signed;
+          return true;
+        }
+        if (const auto it = pe.type_params.find(std::string(sym));
+            it != pe.type_params.end() && it->second.width > 0u) {
+          cc.target_width = it->second.width, cc.target_signed = it->second.is_signed;
+          return true;
+        }
+        if (const auto vit = pe.val_params.find(std::string(sym)); vit != pe.val_params.end()) {
+          if (vit->second.IsKnown()) {
+            const int64_t wv = static_cast<int64_t>(
+                vit->second.Resize(64u, vit->second.IsSigned()).ToU64().value_or(0u));
+            if (wv <= 0 || wv > 4096) return false;
+            cc.target_width = static_cast<uint32_t>(wv);
+            return true;
+          }
+          return false;
+        }
+      }
+      return std::nullopt;
+    };
+
+    bool resolved = false;
+    if (!cast.scope_chain.empty()) {
+      if (const auto scid = ResolveScopedClassChain(cast.scope_chain, cast.package_scope, sidx, loc);
+          scid.has_value()) {
+        if (const auto res = lookup_class_param(*scid, cast.target_type); res.has_value()) {
+          if (!*res) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration, "cast width out of supported range (1..4096)", loc));
+          }
+          if (cc.target_width > 4096u) {
+            return std::unexpected(Error::Make(
+                ErrorCode::kElaboration, "cast width out of supported range (1..4096)", loc));
+          }
+          resolved = true;
+        }
+      }
+      if (!resolved && cast.scope_chain.size() == 1u) {
+        const std::string eff_pkg = !cast.package_scope.empty() ? std::string(cast.package_scope)
+                                                                : cast.scope_chain[0].name;
+        lang::DataType pkg_dt{.kind = lang::BaseTypeKind::kNamed,
+                              .type_name = lang::CompactString(cast.target_type),
+                              .package_name = lang::CompactString(eff_pkg)};
+        const auto rt = ResolveAstTypeQuick(pkg_dt, sidx);
+        if (rt.kind != lang::BaseTypeKind::kNamed && rt.width > 0u) {
+          SVPP_RETURN_IF_ERROR(apply_width(static_cast<int64_t>(rt.width)));
+          cc.target_signed = rt.is_signed;
+          resolved = true;
+        } else {
+          const lang::Expr w_expr{
+              .node = lang::IdentExpr{.package_scope = lang::CompactString(eff_pkg),
+                                      .name = cast.target_type},
+              .loc = loc};
+          if (const auto lv = EvalStaticLogic(w_expr, eval_sidx, fb); lv.has_value() && lv->IsKnown()) {
+            SVPP_RETURN_IF_ERROR(apply_width(
+                static_cast<int64_t>(lv->Resize(64u, lv->IsSigned()).ToU64().value_or(0u))));
+            resolved = true;
+          }
+        }
+      }
+    }
+    if (!resolved) {
+      lang::DataType named_dt;
+      named_dt.kind = lang::BaseTypeKind::kNamed;
+      const std::string_view tt = cast.target_type;
+      std::vector<std::string_view> parts;
+      for (size_t pos = 0u; pos <= tt.size();) {
+        const size_t sep = tt.find("::", pos);
+        if (sep == std::string_view::npos) {
+          parts.push_back(tt.substr(pos));
+          break;
+        }
+        parts.push_back(tt.substr(pos, sep - pos));
+        pos = sep + 2u;
+      }
+      if (parts.size() == 2u) {
+        named_dt.package_name = lang::CompactString(parts[0]);
+        named_dt.type_name = lang::CompactString(parts[1]);
+      } else {
+        named_dt.package_name = lang::CompactString(cast.package_scope);
+        named_dt.type_name = lang::CompactString(parts.back());
+      }
+      const auto rt = (parts.size() <= 2u) ? ResolveAstTypeQuick(named_dt, sidx)
+                                           : lang::ResolvedType{.kind = lang::BaseTypeKind::kNamed};
+      if (rt.kind != lang::BaseTypeKind::kNamed && rt.width > 0u) {
+        SVPP_RETURN_IF_ERROR(apply_width(static_cast<int64_t>(rt.width)));
+        cc.target_signed = rt.is_signed;
+      } else {
+        // Named integer parameter/localparam size cast (`W'(x)`, `pkg::W'(x)`, `pkg::Cls::W'(x)`).
+        lang::IdentExpr wid;
+        if (parts.size() >= 2u) {
+          wid.name = lang::CompactString(parts.back());
+          if (parts.size() == 2u) wid.package_scope = lang::CompactString(parts[0]);
+          for (size_t i = 0u; i + 1u < parts.size(); ++i)
+            wid.scope_chain.push_back(lang::ScopeSegment{.name = std::string(parts[i])});
+        } else {
+          wid.package_scope = cast.package_scope;
+          wid.name = cast.target_type;
+        }
+        const lang::Expr w_expr{.node = std::move(wid), .loc = loc};
+        if (const auto lv = EvalStaticLogic(w_expr, eval_sidx, fb); lv.has_value() && lv->IsKnown()) {
+          SVPP_RETURN_IF_ERROR(apply_width(
+              static_cast<int64_t>(lv->Resize(64u, lv->IsSigned()).ToU64().value_or(0u))));
+        }
+      }
     }
   }
   return cc;

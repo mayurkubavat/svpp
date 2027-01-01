@@ -688,8 +688,14 @@ SignalId Lowerer::RegisterStaticLocalSignal(const lang::VarDecl& lv, const lang:
     design_.signal_packed_dims.emplace(ssid.raw, lrt.packed_dims);
   if (eff_udims.size() == 1u)
     BindFixedScalarHandleSignal(design_.signals.back(), eff_udims[0], sidx.value_or(0));
-  if (const size_t total_ud = std::max(eff_udims.size(), lrt.unpacked_dims.size()); total_ud > 0u)
+  if (const size_t total_ud = std::max(eff_udims.size(), lrt.unpacked_dims.size()); total_ud > 0u) {
     sig_unpacked_dim_count_[ssid.raw] = static_cast<uint32_t>(total_ud);
+    if (total_ud >= 2u)
+      if (auto lu = BuildUnpackedDimsMeta(&lv.type, std::span(lv.unpacked_dims.data(), lv.unpacked_dims.size()),
+                                          lrt, sidx, sidx.value_or(scopes_.size()));
+          lu.size() >= 2u)
+        design_.signal_unpacked_dims.emplace(ssid.raw, std::move(lu));
+  }
   return ssid;
 }
 

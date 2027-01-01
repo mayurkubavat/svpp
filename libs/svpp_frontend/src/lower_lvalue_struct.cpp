@@ -485,6 +485,15 @@ const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
         }
       }
     }
+    if (base != nullptr) {
+      if (const auto ca = LookupConstArrayParamForExpr(*base, sidx, fb, current_pkg_ctx_);
+          ca.has_value() && !ca->elem_type.struct_fields.empty()) {
+        const size_t ca_dims = ca->dims.empty() ? 1u : ca->dims.size();
+        if (index_depth >= ca_dims) {
+          return &cached_cast_struct_types_.emplace_back(ca->elem_type);
+        }
+      }
+    }
   }
   // Class struct field (`obj.topo`) or hierarchical packed struct signal (`u_dut.u_sub.pkt`).
   if (const auto* mem = std::get_if<lang::MemberExpr>(&expr.node);

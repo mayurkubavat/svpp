@@ -726,29 +726,38 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLower2dPackedOrArrayParamRval(
         }
         return Result<ir::IrExprPtr>(default_elem());
       }
-      // Dynamic index into small constant parameter table -> ternary mux chain.
+      // Dynamic index into constant parameter table -> single-eval ternary mux chain.
+      uint32_t idx_slot = 0u;
+      std::optional<ir::IrExprPtr> hoisted_idx =
+          (arr.Size() > 1u) ? HoistSingleEvalIndexSlot(*node.index, sidx, fb, pkg_ctx, loc, idx_slot)
+                            : std::nullopt;
+      size_t first_valid = arr.Size();
+      for (size_t i = 0u; i < arr.Size(); ++i)
+        if (elem_ir(i) != nullptr) { first_valid = i; break; }
       ir::IrExprPtr acc = default_elem();
       for (size_t i = arr.Size(); i-- > 0;) {
         ir::IrExprPtr val = elem_ir(i);
-        if (val == nullptr) {
-          continue;
+        if (val == nullptr) continue;
+        ir::IrExprPtr lhs_idx;
+        if (hoisted_idx.has_value()) {
+          lhs_idx = (i == first_valid)
+                        ? std::move(*hoisted_idx)
+                        : std::make_unique<ir::IrExpr>(ir::IrExpr{
+                              .node = ir::LocalReadExpr{
+                                  .slot = idx_slot, .width = 64u, .is_signed = true, .four_state = true},
+                              .loc = loc});
+        } else {
+          auto ic = LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx);
+          if (!ic.has_value()) return Result<ir::IrExprPtr>(std::unexpected(std::move(ic).error()));
+          lhs_idx = std::move(*ic);
         }
-        auto idx_copy = LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx);
-        if (!idx_copy.has_value()) {
-          return Result<ir::IrExprPtr>(std::unexpected(std::move(idx_copy).error()));
-        }
-        const int64_t sv_i = arr.SvIndexForSlot(i);
-        ir::IrExprPtr rhs_i = MakeConstI64(sv_i, loc);
-        ir::IrExprPtr cmp = std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::BinaryIrExpr{.op = ir::IrBinaryOp::kEq,
-                                                .lhs = std::move(*idx_copy),
-                                                .rhs = std::move(rhs_i)},
-                       .loc = loc});
-        acc = std::make_unique<ir::IrExpr>(
-            ir::IrExpr{.node = ir::TernaryIrExpr{.cond = std::move(cmp),
-                                                 .then_expr = std::move(val),
-                                                 .else_expr = std::move(acc)},
-                       .loc = loc});
+        auto cmp = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::BinaryIrExpr{.op = hoisted_idx.has_value() ? ir::IrBinaryOp::kCaseEq : ir::IrBinaryOp::kEq,
+                                     .lhs = std::move(lhs_idx), .rhs = MakeConstI64(arr.SvIndexForSlot(i), loc)},
+            .loc = loc});
+        acc = std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::TernaryIrExpr{.cond = std::move(cmp), .then_expr = std::move(val), .else_expr = std::move(acc)},
+            .loc = loc});
       }
       return Result<ir::IrExprPtr>(std::move(acc));
     }

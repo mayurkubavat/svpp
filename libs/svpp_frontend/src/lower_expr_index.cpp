@@ -119,20 +119,17 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
     if (!aid->scope_chain.empty() || !aid->package_scope.empty()) {
       SVPP_RETURN_IF_ERROR(CheckClassScope(*aid, sidx, node.base->loc));
       if (auto slv = TryLowerScopedStaticLval(*aid, sidx); slv.has_value()) {
+        if (const auto cid = ResolveScopedClassTarget(*aid, sidx, node.base->loc); cid.has_value())
+          SVPP_RETURN_IF_ERROR(CheckFieldAccess(design_.classes[cid->Index()], aid->name, expr.loc));
         if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
             sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
           const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
+          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
           return std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::HvlIndexReadIrExpr{.handle_sig = sl->signal,
-                                             .local_slot = std::nullopt,
-                                             .kind = sig.hvl_kind,
-                                             .elem_kind = sig.hvl_elem_kind,
-                                             .elem_is_real = sig.hvl_elem_is_real,
-                                             .key_expr = std::move(ke)},
-              .loc = expr.loc,
-          });
+              .node = ir::HvlIndexReadIrExpr{.handle_sig = sl->signal, .local_slot = std::nullopt,
+                                             .kind = sig.hvl_kind, .elem_kind = sig.hvl_elem_kind,
+                                             .elem_is_real = sig.hvl_elem_is_real, .key_expr = std::move(ke)},
+              .loc = expr.loc});
         }
       }
     }
@@ -145,6 +142,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
           // hvl_elem_kind tracks nested containers or scalar handles. Fall back to the local's
           // resolved element type when not already recorded on the slot metadata.
           auto elem_kind = lmeta.hvl_elem_kind;
+          if (elem_kind == ir::HvlKind::kNone && lmeta.unpacked_dims.size() >= 2u) {
+            elem_kind = lmeta.unpacked_dims[1].kind;
+          }
           if (const auto type = fb->type_by_name.find(aid->name);
               elem_kind == ir::HvlKind::kNone && lmeta.hvl_kind != ir::HvlKind::kString &&
               type != fb->type_by_name.end()) {
@@ -455,63 +455,71 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
           leaf_hk = ir::HvlKind::kCovergroup;
       }
     };
+    auto apply_udims = [&](const std::vector<ir::ClassFieldDim>& udims) {
+      if (udims.empty()) return;
+      total_udims = std::max(total_udims, udims.size());
+      if (idx_depth <= udims.size()) nested_hk = udims[idx_depth - 1u].kind;
+      if (idx_depth < udims.size()) next_hk = udims[idx_depth].kind;
+    };
+    auto apply_sig_meta = [&](SignalId sid) {
+      const auto& sig = design_.signals[sid.Index()];
+      nested_hk = next_hk = sig.hvl_elem_kind, elem_is_real = sig.hvl_elem_is_real;
+      if (sig.class_id.IsValid()) leaf_hk = ir::HvlKind::kClassObject;
+      else if (sig.covergroup_id.has_value()) leaf_hk = ir::HvlKind::kCovergroup;
+      if (const auto dit = sig_unpacked_dim_count_.find(sid.raw); dit != sig_unpacked_dim_count_.end())
+        total_udims = std::max<size_t>(total_udims, dit->second);
+      if (const auto uit = design_.signal_unpacked_dims.find(sid.raw);
+          uit != design_.signal_unpacked_dims.end())
+        apply_udims(uit->second);
+    };
     if (const auto* outer_id = root_e ? std::get_if<lang::IdentExpr>(&root_e->node) : nullptr;
-        outer_id != nullptr &&
-        (outer_id->scope_chain.empty() || !outer_id->package_scope.empty())) {
+        outer_id != nullptr) {
       const bool unqual = outer_id->scope_chain.empty() && outer_id->package_scope.empty();
       if (unqual && fb != nullptr) {
         if (const auto lit = fb->slot_by_name.find(outer_id->name); lit != fb->slot_by_name.end()) {
           const auto& lm = (*fb->slots)[lit->second];
-          nested_hk = next_hk = lm.hvl_elem_kind;
-          elem_is_real = lm.hvl_elem_is_real;
-          if (lm.class_id.IsValid())
-            leaf_hk = ir::HvlKind::kClassObject;
-          else if (lm.covergroup_id.has_value())
-            leaf_hk = ir::HvlKind::kCovergroup;
+          nested_hk = next_hk = lm.hvl_elem_kind, elem_is_real = lm.hvl_elem_is_real;
+          if (lm.class_id.IsValid()) leaf_hk = ir::HvlKind::kClassObject;
+          else if (lm.covergroup_id.has_value()) leaf_hk = ir::HvlKind::kCovergroup;
           if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
-              dit != fb->slot_unpacked_dims.end()) {
+              dit != fb->slot_unpacked_dims.end())
             total_udims = dit->second;
-          }
+          apply_udims(lm.unpacked_dims);
           if (nested_hk == ir::HvlKind::kNone && total_udims >= 2u &&
-              lm.hvl_kind == ir::HvlKind::kDynArray) {
+              (lm.hvl_kind == ir::HvlKind::kDynArray ||
+               lm.hvl_kind == ir::HvlKind::kFixedArrayRef)) {
             nested_hk = next_hk = ir::HvlKind::kDynArray;
           }
         } else if (const auto stit = fb->static_signals.find(outer_id->name);
                    stit != fb->static_signals.end()) {
-          const auto& sig = design_.signals[stit->second.Index()];
-          nested_hk = next_hk = sig.hvl_elem_kind;
-          elem_is_real = sig.hvl_elem_is_real;
-          if (sig.class_id.IsValid())
-            leaf_hk = ir::HvlKind::kClassObject;
           if (const auto dit = fb->static_sig_unpacked_dims.find(stit->second.raw);
-              dit != fb->static_sig_unpacked_dims.end()) {
+              dit != fb->static_sig_unpacked_dims.end())
             total_udims = dit->second;
-          }
-          if (total_udims == 0u) {
-            if (const auto dit = sig_unpacked_dim_count_.find(stit->second.raw);
-                dit != sig_unpacked_dim_count_.end())
-              total_udims = dit->second;
-          }
+          apply_sig_meta(stit->second);
         }
       }
       if (unqual && nested_hk == ir::HvlKind::kNone && current_class_.IsValid()) {
-        inspect_class_field(design_.classes[current_class_.Index()], outer_id->name);
+        const auto& cdef = design_.classes[current_class_.Index()];
+        inspect_class_field(cdef, outer_id->name);
+        if (nested_hk == ir::HvlKind::kNone) {
+          if (const auto sfit = cdef.static_fields.find(outer_id->name);
+              sfit != cdef.static_fields.end())
+            apply_sig_meta(sfit->second);
+        }
+      }
+      if (!unqual && nested_hk == ir::HvlKind::kNone) {
+        if (const auto ssid = LookupScopedStaticHvlSignal(*outer_id, sidx); ssid.has_value())
+          apply_sig_meta(*ssid);
       }
       if (unqual && nested_hk == ir::HvlKind::kNone && sidx.has_value()) {
         if (const auto sid = LookupScopeSignal(*sidx, outer_id->name); sid.has_value()) {
           const auto& sig = design_.signals[sid->Index()];
-          nested_hk = next_hk = sig.hvl_elem_kind;
-          elem_is_real = sig.hvl_elem_is_real;
-          if (sig.class_id.IsValid())
-            leaf_hk = ir::HvlKind::kClassObject;
-          else if (sig.covergroup_id.has_value())
-            leaf_hk = ir::HvlKind::kCovergroup;
-          else if (const auto* st = LookupScopeSignalType(*sidx, sig.name); st != nullptr)
-            leaf_hk = ClassifyHvlKind(*st, {}, sidx);
-          if (const auto dit = sig_unpacked_dim_count_.find(sid->raw);
-              dit != sig_unpacked_dim_count_.end())
-            total_udims = dit->second;
-          if (scopes_[*sidx].elab != nullptr) {
+          apply_sig_meta(*sid);
+          if (leaf_hk == ir::HvlKind::kNone) {
+            if (const auto* st = LookupScopeSignalType(*sidx, sig.name); st != nullptr)
+              leaf_hk = ClassifyHvlKind(*st, {}, sidx);
+          }
+          if (scopes_[*sidx].elab != nullptr && !design_.signal_unpacked_dims.contains(sid->raw)) {
             for (const lang::ElaboratedSignal& es : scopes_[*sidx].elab->Signals()) {
               if (es.name == sig.name) {
                 const size_t n1 = es.unpacked_dims.size(), n2 = es.type.unpacked_dims.size();
@@ -530,18 +538,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       }
       if (nested_hk == ir::HvlKind::kNone && !HasInnerNonPackageBinding(*outer_id, sidx, fb)) {
         if (const auto psid = LookupPackageGlobalSignal(*outer_id, sidx, fb, root_e->loc);
-            psid.has_value()) {
-          const auto& sig = design_.signals[psid->Index()];
-          nested_hk = next_hk = sig.hvl_elem_kind;
-          elem_is_real = sig.hvl_elem_is_real;
-          if (sig.class_id.IsValid())
-            leaf_hk = ir::HvlKind::kClassObject;
-          else if (sig.covergroup_id.has_value())
-            leaf_hk = ir::HvlKind::kCovergroup;
-          if (const auto dit = sig_unpacked_dim_count_.find(psid->raw);
-              dit != sig_unpacked_dim_count_.end())
-            total_udims = dit->second;
-        }
+            psid.has_value())
+          apply_sig_meta(*psid);
       }
     } else if (const auto* omem = root_e ? std::get_if<lang::MemberExpr>(&root_e->node) : nullptr;
                omem != nullptr && omem->base != nullptr) {

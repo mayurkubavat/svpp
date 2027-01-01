@@ -315,20 +315,27 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
         matched = fill_sig(design_.signals[b.signal->Index()], b.type, rec);
     }
   }
+  ir::IrExprPtr prebuilt_coll_expr;
   if (!matched) {
     if (const auto* bmem = std::get_if<lang::MemberExpr>(&mem->base->node); bmem != nullptr) {
       if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb))
         if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end())
           matched = fill_cls(*cdef, cdef->fields[fit->second], rec);
+    } else if (const auto* bix = std::get_if<lang::IndexExpr>(&mem->base->node); bix != nullptr) {
+      if (auto r = TryResolveIndexedArrayMethodReceiver(*bix, sidx, fb, pkg_ctx, loc)) {
+        if (!r->has_value()) return std::unexpected(std::move(*r).error());
+        auto& i = **r;
+        rec.collection_kind = i.collection_kind, rec.elem_width = i.elem_width,
+        rec.elem_signed = i.elem_signed, rec.elem_four_state = i.elem_four_state,
+        rec.elem_is_string = i.elem_is_string, rec.elem_is_real = i.elem_is_real,
+        rec.index_is_string = i.index_is_string, rec.elem_class_id = i.elem_class_id,
+        rec.elem_rt = std::move(i.elem_rt), rec.is_assoc = i.is_assoc;
+        prebuilt_coll_expr = std::move(i.prebuilt_collection_expr), matched = true;
+      }
     }
   }
-  if (!matched && !call.has_array_with) {
-    return std::nullopt;
-  }
-  if (!matched) {
-    // Fallback when `with (expr)` is explicitly present on a queue/dynarray expression.
-    rec.collection_kind = ir::HvlKind::kQueue;
-  }
+  if (!matched && !call.has_array_with) return std::nullopt;
+  if (!matched) rec.collection_kind = ir::HvlKind::kQueue;
   if (RequiresWithClause(*kind_opt) && !call.has_array_with) {
     return std::unexpected(
         Error::Make(ErrorCode::kElaboration,
@@ -339,20 +346,18 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
   }
 
   ir::ArrayMethodIrExpr am;
-  am.kind = *kind_opt;
-  am.fixed_array = rec.fixed_array;
-  am.collection_kind = rec.collection_kind;
-  am.elem_width = rec.elem_width;
-  am.elem_signed = rec.elem_signed;
-  am.elem_is_string = rec.elem_is_string;
-  am.index_is_string = rec.index_is_string;
+  am.kind = *kind_opt, am.fixed_array = rec.fixed_array, am.collection_kind = rec.collection_kind,
+  am.elem_width = rec.elem_width, am.elem_signed = rec.elem_signed,
+  am.elem_is_string = rec.elem_is_string, am.index_is_string = rec.index_is_string;
 
   if (!am.fixed_array.IsValid()) {
-    auto ce = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);
-    if (!ce.has_value()) {
-      return std::unexpected(std::move(ce).error());
+    if (prebuilt_coll_expr != nullptr) {
+      am.collection_expr = std::move(prebuilt_coll_expr);
+    } else {
+      auto ce = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);
+      if (!ce.has_value()) return std::unexpected(std::move(ce).error());
+      am.collection_expr = std::move(*ce);
     }
-    am.collection_expr = std::move(*ce);
   }
 
   if (call.has_array_with && call.array_with_expr != nullptr && fb != nullptr) {
@@ -643,18 +648,13 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
   }
 
   ir::ArrayMethodIrStmt am;
-  am.kind = *kind_opt;
-  am.fixed_array = rec.fixed_array;
-  am.collection_kind = rec.collection_kind;
-  am.elem_width = rec.elem_width;
-  am.elem_signed = rec.elem_signed;
+  am.kind = *kind_opt, am.fixed_array = rec.fixed_array, am.collection_kind = rec.collection_kind,
+  am.elem_width = rec.elem_width, am.elem_signed = rec.elem_signed,
   am.elem_is_string = rec.elem_is_string;
 
   if (!am.fixed_array.IsValid()) {
     auto ce = LowerExpr(*mem->base, sidx, fb, nullptr, pkg_ctx);
-    if (!ce.has_value()) {
-      return std::unexpected(std::move(ce).error());
-    }
+    if (!ce.has_value()) return std::unexpected(std::move(ce).error());
     am.collection_expr = std::move(*ce);
   }
 

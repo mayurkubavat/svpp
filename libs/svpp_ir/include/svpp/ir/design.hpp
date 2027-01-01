@@ -450,6 +450,8 @@ struct SimDesign {
   std::vector<SimSignal> signals;              ///< Packed/HVL signals (`SignalId`).
   /// Sparse `(msb, lsb)` packed dims (outer-to-inner) keyed by `SignalId::raw` (`size >= 2`).
   std::unordered_map<uint32_t, std::vector<std::pair<int32_t, int32_t>>> signal_packed_dims;
+  /// Sparse unpacked HVL dimension descriptors (outer-to-inner) keyed by `SignalId::raw`.
+  std::unordered_map<uint32_t, std::vector<ClassFieldDim>> signal_unpacked_dims;
   std::vector<SimSignalAlias> signal_aliases;  ///< Collapsed port aliases (`SimSignalAlias`).
   std::vector<SimArray> arrays;                ///< Fixed unpacked arrays (`ArrayId`).
   std::vector<SimNet> nets;                    ///< Multi-driver nets (`NetId`).

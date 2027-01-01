@@ -145,6 +145,10 @@ Status WriteStmt(BinWriter& w, const ir::IrStmt* stmt) {
           for (const auto& ev : n.events) {
             SVPP_RETURN_IF_ERROR(WriteSensitivity(w, ev));
           }
+          w.U32(static_cast<uint32_t>(n.array_events.size()));
+          for (ArrayId aid : n.array_events) {
+            w.U32(aid.raw);
+          }
           w.U32(static_cast<uint32_t>(n.dynamic_events.size()));
           for (const auto& de : n.dynamic_events) {
             SVPP_RETURN_IF_ERROR(WriteExpr(w, de.target_expr.get()));
@@ -382,6 +386,13 @@ Result<ir::IrStmtPtr> ReadStmt(BinReader& r) {
       for (uint32_t i = 0; i < ne && r.ok; ++i) {
         SVPP_ASSIGN_OR_RETURN(auto s, ReadSensitivity(r));
         ew.events.push_back(std::move(s));
+      }
+      SVPP_ASSIGN_OR_RETURN(
+          const uint32_t nae,
+          ReadCount(r, kMaxCacheElements, "invalid EventWait array_events count", 4u));
+      ew.array_events.reserve(nae);
+      for (uint32_t i = 0; i < nae && r.ok; ++i) {
+        ew.array_events.emplace_back(r.U32());
       }
       SVPP_ASSIGN_OR_RETURN(const uint32_t nde,
                             ReadCount(r, kMaxCacheElements, "invalid EventWait dynamic events"));

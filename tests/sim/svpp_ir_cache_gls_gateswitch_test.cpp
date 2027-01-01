@@ -36,6 +36,7 @@
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 #include "svpp/base/error.hpp"
@@ -238,13 +239,13 @@ endmodule
 
   auto s1 = SaveSimDesignCache(orig, p1, fp);
   ASSERT_TRUE(s1.has_value()) << s1.error().Format();
-  EXPECT_EQ(s1->schema_version, 17u);
+  EXPECT_EQ(s1->schema_version, 18u);
   EXPECT_EQ(s1->schema_version, kIrCacheSchemaVersion);
 
   IrCacheMetadata meta;
   auto loaded = LoadSimDesignCache(p1, fp, &meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
-  EXPECT_EQ(meta.schema_version, 17u);
+  EXPECT_EQ(meta.schema_version, 18u);
 
   // Verify structural GLS fields preserved losslessly.
   EXPECT_EQ(loaded->gls.udp_defs.size(), orig.gls.udp_defs.size());
@@ -753,6 +754,259 @@ TEST(SvppIrCacheGlsGateSwitchTest, SaveErrorSurfacesActionableIoDiagnostic) {
   EXPECT_FALSE(res.error().message.empty());
   EXPECT_NE(res.error().message.find(blocker.filename().string()), std::string::npos)
       << res.error().message;
+}
+
+// =============================================================================
+// 8. Schema v18: EventWaitIrStmt::array_events & Local/Signal unpacked_dims
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, SchemaV18ArrayEventsAndUnpackedDimsRoundTrip) {
+  svpp::ir::SimDesign orig;
+  svpp::ir::SimScope sc;
+  sc.id = svpp::ScopeId(0u);
+  sc.name = "top";
+  sc.full_path = "top";
+  orig.scopes.push_back(sc);
+
+  svpp::ir::SimSignal sig;
+  sig.id = svpp::SignalId(0u);
+  sig.scope = svpp::ScopeId(0u);
+  sig.name = "mat";
+  sig.full_path = "top.mat";
+  sig.width = 64u;
+  sig.hvl_kind = svpp::ir::HvlKind::kAssocArray;
+  sig.hvl_elem_is_string = true;
+  sig.init_val = Logic4::Zero(64, false);
+  orig.signals.push_back(sig);
+
+  svpp::ir::SimArray arr;
+  arr.id = svpp::ArrayId(0u);
+  arr.scope = svpp::ScopeId(0u);
+  arr.name = "mem";
+  arr.full_path = "top.mem";
+  arr.elem_width = 8u;
+  arr.total_elems = 4u;
+  arr.elem_init = Logic4::Zero(8, false);
+  arr.dims.push_back(svpp::ir::ArrayDimInfo{.left = 0, .right = 3, .count = 4u});
+  orig.arrays.push_back(arr);
+
+  const svpp::ir::ClassFieldDim assoc_dim{
+      .kind = svpp::ir::HvlKind::kAssocArray,
+      .fixed_size = 0u,
+      .fixed_lo = 0,
+      .fixed_descending = false,
+      .queue_capacity = 0u,
+      .key_is_string = false,
+      .key_width = 32u,
+      .key_signed = true,
+      .key_class_id = svpp::ClassId::Invalid(),
+      .key_enum_id = 3u,
+  };
+  const svpp::ir::ClassFieldDim fixed_dim{
+      .kind = svpp::ir::HvlKind::kDynArray,
+      .fixed_size = 3u,
+      .fixed_lo = 1,
+      .fixed_descending = true,
+      .queue_capacity = 0u,
+      .key_is_string = false,
+      .key_width = 0u,
+      .key_signed = true,
+      .key_class_id = svpp::ClassId::Invalid(),
+      .key_enum_id = std::nullopt,
+  };
+  const svpp::ir::ClassFieldDim queue_dim{
+      .kind = svpp::ir::HvlKind::kQueue,
+      .fixed_size = 0u,
+      .fixed_lo = 0,
+      .fixed_descending = false,
+      .queue_capacity = 5u,
+      .key_is_string = false,
+      .key_width = 0u,
+      .key_signed = true,
+      .key_class_id = svpp::ClassId::Invalid(),
+      .key_enum_id = std::nullopt,
+  };
+  orig.signal_unpacked_dims.emplace(0u, std::vector<svpp::ir::ClassFieldDim>{assoc_dim, fixed_dim});
+
+  svpp::ir::SimProcess proc;
+  proc.id = svpp::ProcessId(0u);
+  proc.scope = svpp::ScopeId(0u);
+  proc.kind = svpp::ir::SimProcessKind::kAlways;
+  svpp::ir::LocalSlotMeta lm;
+  lm.name = "loc_q";
+  lm.width = 64u;
+  lm.hvl_kind = svpp::ir::HvlKind::kQueue;
+  lm.hvl_elem_is_string = true;
+  lm.unpacked_dims = {queue_dim, fixed_dim};
+  proc.locals.push_back(lm);
+  svpp::ir::EventWaitIrStmt ew;
+  ew.array_events = {svpp::ArrayId(0u)};
+  ew.body = std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{.node = svpp::ir::NopStmt{}});
+  proc.body = std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{.node = std::move(ew)});
+  orig.processes.push_back(std::move(proc));
+
+  ScopedTempDir tmp("v18_rt");
+  const auto p1 = tmp.dir / "v18_a.ircache";
+  const auto p2 = tmp.dir / "v18_b.ircache";
+  const std::string fp = "v18_struct_fp";
+
+  auto s1 = SaveSimDesignCache(orig, p1, fp);
+  ASSERT_TRUE(s1.has_value()) << s1.error().Format();
+  EXPECT_EQ(s1->schema_version, 18u);
+
+  IrCacheMetadata meta;
+  auto loaded = LoadSimDesignCache(p1, fp, &meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_EQ(meta.schema_version, 18u);
+
+  // Verify `EventWaitIrStmt::array_events` survived losslessly.
+  ASSERT_EQ(loaded->processes.size(), 1u);
+  ASSERT_NE(loaded->processes[0].body, nullptr);
+  const auto* lew = std::get_if<svpp::ir::EventWaitIrStmt>(&loaded->processes[0].body->node);
+  ASSERT_NE(lew, nullptr);
+  ASSERT_EQ(lew->array_events.size(), 1u);
+  EXPECT_EQ(lew->array_events[0], svpp::ArrayId(0u));
+
+  // Verify `LocalSlotMeta::unpacked_dims` survived losslessly.
+  ASSERT_EQ(loaded->processes[0].locals.size(), 1u);
+  const auto& ldims = loaded->processes[0].locals[0].unpacked_dims;
+  ASSERT_EQ(ldims.size(), 2u);
+  EXPECT_EQ(ldims[0].kind, svpp::ir::HvlKind::kQueue);
+  EXPECT_EQ(ldims[0].queue_capacity, 5u);
+  EXPECT_EQ(ldims[1].kind, svpp::ir::HvlKind::kDynArray);
+  EXPECT_EQ(ldims[1].fixed_size, 3u);
+  EXPECT_EQ(ldims[1].fixed_lo, 1);
+  EXPECT_TRUE(ldims[1].fixed_descending);
+
+  // Verify `SimDesign::signal_unpacked_dims` survived losslessly.
+  const auto sdit = loaded->signal_unpacked_dims.find(0u);
+  ASSERT_NE(sdit, loaded->signal_unpacked_dims.end());
+  ASSERT_EQ(sdit->second.size(), 2u);
+  EXPECT_EQ(sdit->second[0].kind, svpp::ir::HvlKind::kAssocArray);
+  EXPECT_EQ(sdit->second[0].key_width, 32u);
+  EXPECT_TRUE(sdit->second[0].key_signed);
+  EXPECT_EQ(sdit->second[0].key_enum_id, std::optional<uint32_t>(3u));
+  EXPECT_EQ(sdit->second[1].fixed_size, 3u);
+  EXPECT_EQ(sdit->second[1].fixed_lo, 1);
+  EXPECT_TRUE(sdit->second[1].fixed_descending);
+
+  // Deterministic re-save SHA-256 identity.
+  auto s2 = SaveSimDesignCache(*loaded, p2, fp);
+  ASSERT_TRUE(s2.has_value()) << s2.error().Format();
+  EXPECT_EQ(s2->content_sha256, s1->content_sha256);
+
+  // Negative validation: OOB `array_events` and OOB `signal_unpacked_dims` are rejected.
+  {
+    auto bad = LoadSimDesignCache(p1, fp);
+    ASSERT_TRUE(bad.has_value());
+    std::get<svpp::ir::EventWaitIrStmt>(bad->processes[0].body->node)
+        .array_events.push_back(svpp::ArrayId(99u));
+    const auto bad_p = tmp.dir / "v18_oob_arr.ircache";
+    ASSERT_TRUE(SaveSimDesignCache(*bad, bad_p, "bad_arr").has_value());
+    auto res = LoadSimDesignCache(bad_p, "bad_arr");
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::kIo);
+  }
+  {
+    auto bad = LoadSimDesignCache(p1, fp);
+    ASSERT_TRUE(bad.has_value());
+    bad->signal_unpacked_dims.emplace(77u, std::vector<svpp::ir::ClassFieldDim>{fixed_dim});
+    const auto bad_p = tmp.dir / "v18_oob_sud.ircache";
+    ASSERT_TRUE(SaveSimDesignCache(*bad, bad_p, "bad_sud").has_value());
+    auto res = LoadSimDesignCache(bad_p, "bad_sud");
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().code, ErrorCode::kIo);
+  }
+}
+
+TEST(SvppIrCacheGlsGateSwitchTest, SchemaV18AlwaysStarArrayAndMixedHvlSimEquivalence) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ns
+module top;
+  logic [7:0] mem [0:3];
+  logic [7:0] sum;
+  string sig_s2d [0:1][];
+  string sig_m [int][0:2];
+
+  always @(*) begin
+    sum = mem[0] + mem[1] + mem[2] + mem[3];
+  end
+
+  initial begin
+    string loc_s2d [0:1][];
+    string loc_m [int][0:2];
+    logic [7:0] loc_d [][0:1];
+    string dyn2d [][];
+
+    mem[0] = 8'd10;
+    mem[1] = 8'd20;
+    mem[2] = 8'd30;
+    mem[3] = 8'd40;
+    #1 $display("SUM0=%0d", sum);
+    mem[2] = 8'd35;
+    #1 $display("SUM1=%0d", sum);
+    mem[0] <= 8'd15;
+    #1 $display("SUM2=%0d", sum);
+
+    sig_s2d[0] = new[2];
+    sig_s2d[0][0] = "alpha";
+    sig_s2d[0][1] = "beta";
+    sig_m[5][2] = "gamma";
+
+    loc_s2d[1] = new[2];
+    loc_s2d[1][0] = "delta";
+    loc_s2d[1][1] = "eps";
+    loc_m[7][1] = "zeta";
+    loc_d = new[2];
+    loc_d[0][1] = 8'hA5;
+    loc_d[1][0] = 8'h3C;
+
+    dyn2d = new[1];
+    dyn2d[0] = new[2];
+    dyn2d[0][0] = "hi";
+    dyn2d[0][1] = "sv";
+
+    $display("SIG=%s,%s,%s", sig_s2d[0][0], sig_s2d[0][1], sig_m[5][2]);
+    $display("LOC=%s,%s,%s,%h,%h", loc_s2d[1][0], loc_s2d[1][1], loc_m[7][1], loc_d[0][1],
+             loc_d[1][0]);
+    $display("DYN=%s,%s", dyn2d[0][0], dyn2d[0][1]);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto compiled = svpp::frontend::CompileString("v18_sim.sv", std::string(kSv));
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().Format();
+  const svpp::ir::SimDesign& orig = *compiled;
+
+  ScopedTempDir tmp("v18_sim");
+  const auto p1 = tmp.dir / "v18_sim1.ircache";
+  const auto p2 = tmp.dir / "v18_sim2.ircache";
+  const std::string fp = ComputeSha256Hex(kSv);
+
+  auto s1 = SaveSimDesignCache(orig, p1, fp);
+  ASSERT_TRUE(s1.has_value()) << s1.error().Format();
+  EXPECT_EQ(s1->schema_version, 18u);
+
+  auto loaded = LoadSimDesignCache(p1, fp);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+
+  auto s2 = SaveSimDesignCache(*loaded, p2, fp);
+  ASSERT_TRUE(s2.has_value()) << s2.error().Format();
+  EXPECT_EQ(s2->content_sha256, s1->content_sha256);
+
+  const SimOutcome ref_out = RunDesign(orig);
+  const SimOutcome cache_out = RunDesign(*loaded);
+  EXPECT_EQ(cache_out.stdout_text, ref_out.stdout_text);
+  EXPECT_EQ(cache_out.sim_time, ref_out.sim_time);
+  EXPECT_NE(ref_out.stdout_text.find("SUM0=100"), std::string::npos) << ref_out.stdout_text;
+  EXPECT_NE(ref_out.stdout_text.find("SUM1=105"), std::string::npos) << ref_out.stdout_text;
+  EXPECT_NE(ref_out.stdout_text.find("SUM2=110"), std::string::npos) << ref_out.stdout_text;
+  EXPECT_NE(ref_out.stdout_text.find("SIG=alpha,beta,gamma"), std::string::npos)
+      << ref_out.stdout_text;
+  EXPECT_NE(ref_out.stdout_text.find("LOC=delta,eps,zeta,a5,3c"), std::string::npos)
+      << ref_out.stdout_text;
+  EXPECT_NE(ref_out.stdout_text.find("DYN=hi,sv"), std::string::npos) << ref_out.stdout_text;
 }
 
 }  // namespace

@@ -421,10 +421,9 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
   // Case 1: Unpacked array localparam (`localparam T arr [L:R] = '{...};` or typedef-carried dim).
   const auto* eff_udims = EffectiveUnpackedDims(lv.type, &lv.unpacked_dims, opt_sidx);
   if (eff_udims != nullptr && !eff_udims->empty()) {
-    if (eff_udims->size() != 1u) {
-      return false;
-    }
-    auto arr = EvalConstArrayLocalParam(lrt, (*eff_udims)[0], *lv.init, eval_sidx, &fb);
+    auto arr = (eff_udims->size() == 1u)
+                   ? EvalConstArrayLocalParam(lrt, (*eff_udims)[0], *lv.init, eval_sidx, &fb)
+                   : EvalConstArrayLocalParamNd(lrt, *eff_udims, *lv.init, eval_sidx, &fb);
     if (!arr.has_value()) {
       return false;
     }

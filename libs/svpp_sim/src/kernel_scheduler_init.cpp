@@ -81,6 +81,8 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     }
     if (s.hvl_kind == ir::HvlKind::kEvent) {
       init = Logic4::FromU64(64, impl_->hvl_heap.AllocEvent(), false);
+    } else if (const auto sd = Impl::SignalUnpackedDims(design_, SignalId(static_cast<uint32_t>(i))); !sd.empty()) {
+      init = Logic4::FromU64(64, impl_->AllocUnpackedDimsContainer(sd, s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string, s.class_id.IsValid() || s.covergroup_id.has_value(), s.hvl_elem_kind, s.elem_queue_capacity, elem_offs, elem_kinds), false);
     } else if (s.hvl_kind == ir::HvlKind::kQueue) {
       init = Logic4::FromU64(
           64,
@@ -193,8 +195,10 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->static_fanout.resize(design_.signals.size());
   impl_->static_edge_fanout_.resize(design_.signals.size());
   impl_->array_fanout.resize(design_.arrays.size());
+  impl_->static_array_event_fanout_.resize(design_.arrays.size());
   impl_->continuous_writers.resize(design_.signals.size());
   impl_->dynamic_waiters.resize(design_.signals.size());
+  impl_->dynamic_array_waiters_.resize(design_.arrays.size());
   impl_->cond_waiters_by_sig_.resize(design_.signals.size());
   impl_->cond_waiters_by_arr_.resize(design_.arrays.size());
   impl_->event_cov_by_signal_.resize(design_.signals.size());

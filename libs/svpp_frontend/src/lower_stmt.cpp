@@ -225,7 +225,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           }
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
           std::optional<lang::ResolvedType> owned_hint;
-          if (hint == nullptr || (!hint->packed_dims.empty() && !hint->struct_fields.empty() &&
+          if (hint == nullptr || ((!hint->packed_dims.empty() || !hint->unpacked_dims.empty()) &&
+                                  !hint->struct_fields.empty() &&
                                   std::holds_alternative<lang::IndexExpr>(node.lhs->node))) {
             owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
             hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
@@ -685,12 +686,14 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           }
           if (node.control.is_star) {
             std::vector<SignalId> reads;
-            CollectStmtReads(*ew.body, reads);
-            std::ranges::sort(reads);
-            reads.erase(std::ranges::unique(reads).begin(), reads.end());
-            for (SignalId rsig : reads) {
+            std::vector<ArrayId> arr_reads;
+            CollectStmtReads(*ew.body, reads, nullptr, &arr_reads);
+            std::ranges::sort(reads), reads.erase(std::ranges::unique(reads).begin(), reads.end());
+            for (SignalId rsig : reads)
               ew.events.push_back(ir::Sensitivity{.signal = rsig, .edge = ir::IrEdge::kLevel});
-            }
+            std::ranges::sort(arr_reads);
+            arr_reads.erase(std::ranges::unique(arr_reads).begin(), arr_reads.end());
+            ew.array_events = std::move(arr_reads);
           } else {
             for (const lang::EventTerm& term : node.control.terms) {
               const ir::IrEdge e = (term.edge == lang::EdgeKind::kPosedge)  ? ir::IrEdge::kPosedge

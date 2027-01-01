@@ -330,6 +330,10 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
       if (!hid->scope_chain.empty() || !hid->package_scope.empty()) {
         SVPP_RETURN_IF_ERROR(CheckClassScope(*hid, sidx, ix->base->loc));
         if (auto slv = TryLowerScopedStaticLval(*hid, sidx, ix->base->loc); slv.has_value()) {
+          if (const auto cid = ResolveScopedClassTarget(*hid, sidx, ix->base->loc); cid.has_value()) {
+            SVPP_RETURN_IF_ERROR(
+                CheckFieldAccess(design_.classes[cid->Index()], hid->name, expr.loc));
+          }
           if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
               sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
             const ir::SimSignal& sig = design_.signals[sl->signal.Index()];

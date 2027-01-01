@@ -598,6 +598,11 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     if (f.meta.version >= 9u) {
       SVPP_RETURN_IF_ERROR(Impl::ReadClockingDrivesSectionStaged(&r, design_, staged));
     }
+    if (f.meta.version >= 10u) {
+      SVPP_RETURN_IF_ERROR(Impl::ReadDynamicArrayWaitersSectionStaged(&r, design_, staged));
+    } else {
+      staged.dynamic_array_waiters.assign(design_.arrays.size(), {});
+    }
     if (f.meta.version >= 3u && preponed_cap_flag) {
       staged.preponed_state = state_;
       SVPP_RETURN_IF_ERROR(ckpt_detail::ReadStateBufferSection(r, design_, staged.preponed_state));
@@ -631,6 +636,10 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->narrow_nba_queue.clear();
   impl_->nba_array_queue = std::move(staged.nba_array_queue);
   impl_->dynamic_waiters = std::move(staged.dynamic_waiters);
+  impl_->dynamic_array_waiters_ = (staged.dynamic_array_waiters.size() == design_.arrays.size())
+                                      ? std::move(staged.dynamic_array_waiters)
+                                      : std::vector<std::vector<Impl::DynamicArrayWaiter>>(
+                                            design_.arrays.size());
   impl_->time_wheel = std::move(staged.time_wheel);
 
   if (f.meta.version >= 2u) {

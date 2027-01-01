@@ -7,6 +7,9 @@
 #ifdef SVPP_HAS_FC4SC
 #include "svpp/fc4sc/fc4sc_collector.hpp"
 #endif
+#ifdef SVPP_HAS_CRAVE
+#include "svpp/crave/crave_solver.hpp"
+#endif
 
 namespace {
 
@@ -23,6 +26,13 @@ svpp::Result<svpp::sim::RunResult> CompileAndRun(const std::string& src,
   if (copts.features.enable_coverage) {
     cov = svpp::fc4sc_adapter::CreateFc4scCollector();
     kernel.SetCoverageCollector(cov.get());
+  }
+#endif
+#ifdef SVPP_HAS_CRAVE
+  std::unique_ptr<svpp::sim::ConstraintSolver> solver;
+  if (copts.features.enable_crv) {
+    solver = svpp::crave_adapter::CreateCraveSolver();
+    kernel.SetConstraintSolver(solver.get());
   }
 #endif
   return kernel.Run();
@@ -1310,6 +1320,334 @@ endmodule
 )sv");
   ASSERT_TRUE(res.has_value()) << res.error().Format();
   EXPECT_EQ(res->stdout_text, "pkg=35 mod=47\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, AlwaysStarUnpackedArraySensitivity) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  logic [7:0] mem[4];
+  logic [7:0] out;
+
+  always @(*) begin
+    out = mem[0] + mem[1];
+  end
+
+  initial begin
+    mem[0] = 8'd10;
+    mem[1] = 8'd20;
+    #1;
+    $display("t1=%0d", out);
+    mem[0] = 8'd45;
+    #1;
+    $display("t2=%0d", out);
+    mem[1] = 8'd5;
+    #1;
+    $display("t3=%0d", out);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "t1=30\nt2=65\nt3=50\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, MultiDimConstArrayParamRomAndStructTableLookup) {
+  const auto res = CompileAndRun(R"sv(
+package rom_pkg;
+  typedef struct packed {
+    logic [7:0] tag;
+    logic [7:0] val;
+  } entry_t;
+
+  localparam int ROM2D[0:1][0:3] = '{'{10, 20, 30, 40}, '{50, 60, 70, 80}};
+  localparam int DESC2D[2:1][3:2] = '{'{101, 102}, '{201, 202}};
+  localparam int ROM3D[2][2][2] = '{'{'{1, 2}, '{3, 4}}, '{'{5, 6}, '{7, 8}}};
+  localparam entry_t STRUCT_TABLE[2] = '{'{tag: 8'ha1, val: 8'h11}, '{tag: 8'hb2, val: 8'h22}};
+endpackage
+
+module top;
+  int r_calls = 0;
+  int c_calls = 0;
+
+  function automatic int next_row();
+    int r = r_calls;
+    r_calls++;
+    return r;
+  endfunction
+
+  function automatic int next_col();
+    int c = c_calls;
+    c_calls++;
+    return c;
+  endfunction
+
+  initial begin
+    automatic int i = 1;
+    automatic int j = 2;
+    automatic int k = 1;
+    automatic int v0 = rom_pkg::ROM2D[next_row()][next_col()];
+    automatic int v1 = rom_pkg::ROM2D[next_row()][next_col()];
+    automatic int d0 = rom_pkg::DESC2D[2][2];
+    automatic int d1 = rom_pkg::DESC2D[i][j];
+    automatic int t3 = rom_pkg::ROM3D[i][0][k];
+    automatic int s_idx = 1;
+    $display("rc=%0d,%0d v=%0d,%0d desc=%0d,%0d r3=%0d st=%02h,%02h",
+             r_calls, c_calls, v0, v1, d0, d1, t3,
+             rom_pkg::STRUCT_TABLE[s_idx].tag, rom_pkg::STRUCT_TABLE[0].val);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "rc=2,2 v=10,60 desc=102,202 r3=6 st=b2,11\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, NestedClassScopedStaticHvlIndexing) {
+  const auto res = CompileAndRun(R"sv(
+class Registry;
+  static int m_db[string][string];
+  static int m_q[string][$];
+endclass
+
+module top;
+  initial begin
+    Registry::m_db["blk"]["a"] = 17;
+    Registry::m_db["blk"]["b"] = 25;
+    Registry::m_q["ch"].push_back(100);
+    Registry::m_q["ch"].push_back(200);
+    Registry::m_q["ch"][1] = 250;
+    $display("db=%0d,%0d q=%0d,%0d",
+             Registry::m_db["blk"]["a"], Registry::m_db["blk"]["b"],
+             Registry::m_q["ch"][0], Registry::m_q["ch"][1]);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "db=17,25 q=100,250\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, NonBindUnmatchedWildcardCompatAndContStructElemAssign) {
+  const std::string wildcard_src = R"sv(
+module leaf(input logic [7:0] a, input logic [7:0] extra_in, output logic [7:0] y);
+  assign y = a + 8'd1;
+endmodule
+
+module top;
+  logic [7:0] a = 8'd9;
+  logic [7:0] y;
+  leaf u(.*);
+  initial begin
+    #1;
+    $display("y=%0d", y);
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions strict_opts;
+  strict_opts.vcs_compat_ops = false;
+  const auto strict_res = svpp::frontend::CompileString("strict_star.sv", wildcard_src, strict_opts);
+  EXPECT_FALSE(strict_res.has_value());
+
+  svpp::frontend::CompileOptions compat_opts;
+  compat_opts.vcs_compat_ops = true;
+  const auto compat_res = CompileAndRun(wildcard_src, compat_opts);
+  ASSERT_TRUE(compat_res.has_value()) << compat_res.error().Format();
+  EXPECT_EQ(compat_res->stdout_text, "y=10\n");
+
+  const auto elem_res = CompileAndRun(R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pair_t;
+  typedef pair_t pair_arr_t[2];
+
+  pair_t s_arr[2];
+  pair_arr_t td_arr;
+  logic [7:0] x = 8'h34;
+
+  assign s_arr[0] = '{hi: 8'h12, lo: x};
+  assign s_arr[1] = '{8'h56, 8'h78};
+  assign td_arr[0] = '{hi: 8'hab, lo: 8'hcd};
+
+  initial begin
+    #1;
+    $display("s=%02h,%02h,%02h td=%02h,%02h",
+             s_arr[0].hi, s_arr[0].lo, s_arr[1].lo, td_arr[0].hi, td_arr[0].lo);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(elem_res.has_value()) << elem_res.error().Format();
+  EXPECT_EQ(elem_res->stdout_text, "s=12,34,78 td=ab,cd\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, TypedefStructArrayFunctionReturnLayout) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    logic [7:0] tag;
+    int payload[2];
+  } pkt_t;
+  typedef pkt_t pkt_arr_t[2];
+
+  function automatic pkt_arr_t make_arr(int base);
+    pkt_arr_t r;
+    r[0].tag = 8'h11;
+    r[0].payload[0] = base + 1;
+    r[0].payload[1] = base + 2;
+    r[1].tag = 8'h22;
+    r[1].payload[0] = base + 3;
+    r[1].payload[1] = base + 4;
+    return r;
+  endfunction
+
+  initial begin
+    automatic pkt_arr_t got = make_arr(100);
+    $display("p0=%02h,%0d,%0d p1=%02h,%0d,%0d",
+             got[0].tag, got[0].payload[0], got[0].payload[1],
+             got[1].tag, got[1].payload[0], got[1].payload[1]);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "p0=11,101,102 p1=22,103,104\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, LocalAndSignalMixedFixedHvlStringArrays) {
+  const auto res = CompileAndRun(R"sv(
+module top;
+  string sig_s_mat[2][];
+  int sig_m[int][3];
+  string sig_q_arr[2][$];
+
+  initial begin
+    string loc_s_mat[2][];
+    int loc_m[int][3];
+    string loc_q_arr[2][$];
+
+    sig_s_mat[0] = new[2];
+    sig_s_mat[0][1] = "sig_hi";
+    sig_m[7][2] = 72;
+    sig_q_arr[1].push_back("sq0");
+    sig_q_arr[1].push_back("sq1");
+
+    loc_s_mat[1] = new[3];
+    loc_s_mat[1][2] = "loc_ok";
+    loc_m[9][1] = 91;
+    loc_q_arr[0].push_back("lq0");
+
+    $display("sig=%s,%0d,%s loc=%s,%0d,%s",
+             sig_s_mat[0][1], sig_m[7][2], sig_q_arr[1][1],
+             loc_s_mat[1][2], loc_m[9][1], loc_q_arr[0][0]);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "sig=sig_hi,72,sq1 loc=loc_ok,91,lq0\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, IndexedArrayMethodsCrvParamCastClassStructArrayAndRef2d) {
+#ifndef SVPP_HAS_CRAVE
+  GTEST_SKIP() << "Requires CRAVE";
+#endif
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  const auto res = CompileAndRun(R"sv(
+class ParamWidth #(int CW = 4);
+  localparam int W = CW;
+endclass
+
+class CrvAndItems;
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } item_t;
+
+  localparam int W = 4;
+  rand logic [7:0] x;
+  rand logic [7:0] y;
+  item_t items[2];
+
+  constraint c_low {
+    W'(x) == 4'h5;
+    x < 8'h20;
+    ParamWidth#(4)::W'(y) == 4'h5;
+    y < 8'h20;
+  }
+endclass
+
+module top;
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } s_t;
+
+  function automatic s_t get_m(int r, int c);
+    localparam s_t M[2][2] = '{default: '{a: 8'hAA, b: 8'h55}};
+    return M[r][c];
+  endfunction
+
+  int mat[2][4];
+  int dmat[2][7:4];
+  int q_arr[2][$];
+
+  function automatic int read_ref2d(ref int a[2][4], input int r, input int c);
+    return a[r][c];
+  endfunction
+
+  initial begin
+    automatic CrvAndItems h = new();
+    automatic int idx_q[$];
+    automatic int didx_q[$];
+    automatic int found_q[$];
+    automatic int ok = 0;
+
+    mat = '{'{1, 3, 5, 3}, '{2, 4, 6, 8}};
+    dmat[0][7] = 10;
+    dmat[0][6] = 99;
+    dmat[0][5] = 20;
+    dmat[0][4] = 30;
+    q_arr[1].push_back(10);
+    q_arr[1].push_back(3);
+    q_arr[1].push_back(7);
+
+    idx_q = mat[0].find_first_index(x) with (x == 3);
+    didx_q = dmat[0].find_first_index(x) with (x == 99);
+    found_q = q_arr[1].find(x) with (x > 5);
+
+    h.items[0] = '{a: 8'h41, b: 8'h42};
+    h.items[1] = '{a: 8'h51, b: 8'h52};
+    ok = h.randomize();
+
+    $display("idx=%0d didx=%0d sum=%0d fsz=%0d f0=%0d crv=%0d,%01h,%01h item=%02h,%02h ref=%0d m=%02h,%02h",
+             idx_q[0], didx_q[0], mat[1].sum(), found_q.size(), found_q[0],
+             ok, h.x[3:0], h.y[3:0], h.items[1].a, h.items[1].b, read_ref2d(mat, 1, 2),
+             get_m(1, 0).a, get_m(1, 0).b);
+  end
+endmodule
+)sv", copts);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "idx=1 didx=6 sum=20 fsz=2 f0=10 crv=1,5,5 item=51,52 ref=6 m=aa,55\n");
+
+  // IEEE §8.18 ACL enforcement on `local static` nested HVL containers (read & write).
+  const auto bad_read = svpp::frontend::CompileString("acl_static_read.sv", R"sv(
+class Vault;
+  local static int m_secret[2][2];
+endclass
+module top;
+  initial $display("%0d", Vault::m_secret[0][0]);
+endmodule
+)sv");
+  EXPECT_FALSE(bad_read.has_value());
+
+  const auto bad_write = svpp::frontend::CompileString("acl_static_write.sv", R"sv(
+class Vault;
+  local static int m_secret[2][2];
+endclass
+module top;
+  initial Vault::m_secret[0][0] = 7;
+endmodule
+)sv");
+  EXPECT_FALSE(bad_write.has_value());
 }
 
 }  // namespace

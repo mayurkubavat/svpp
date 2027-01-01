@@ -177,10 +177,17 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticLogicExt(const lang::Expr& e, s
       if (const auto* rid = std::get_if<lang::IdentExpr>(&root->node))
         root_rt = resolve_param_type(*rid);
       else if (const auto* rix = std::get_if<lang::IndexExpr>(&root->node); rix && rix->base) {
-        if (const auto* bid = std::get_if<lang::IdentExpr>(&rix->base->node)) {
-          const auto* ca = LookupClassConstArrayParam(*bid, opt_sidx, eff_fb);
-          root_rt =
-              ca ? std::optional<lang::ResolvedType>{ca->elem_type} : resolve_param_type(*bid);
+        const lang::Expr* abase = rix->base.get();
+        while (const auto* nix = abase ? std::get_if<lang::IndexExpr>(&abase->node) : nullptr) {
+          abase = nix->base.get();
+        }
+        if (abase != nullptr) {
+          if (const auto ca = LookupConstArrayParamForExpr(*abase, opt_sidx, eff_fb, current_pkg_ctx_);
+              ca.has_value() && !ca->elem_type.struct_fields.empty()) {
+            root_rt = ca->elem_type;
+          } else if (const auto* bid = std::get_if<lang::IdentExpr>(&abase->node)) {
+            root_rt = resolve_param_type(*bid);
+          }
         }
       } else if (const auto* rc = std::get_if<lang::CastExpr>(&root->node)) {
         if (rc->target_data_type)

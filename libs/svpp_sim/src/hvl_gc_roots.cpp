@@ -197,15 +197,54 @@ Kernel::Impl::LazyInnerMeta Kernel::Impl::ResolveLazyInnerMeta(
   const ir::HvlIndexReadIrExpr* root = &rd;
   while (root->handle_expr != nullptr) {
     const auto* inner = std::get_if<ir::HvlIndexReadIrExpr>(&root->handle_expr->node);
-    if (inner == nullptr) {
-      break;
-    }
+    if (inner == nullptr) break;
     root = inner;
     ++depth;
   }
-  LazyInnerMeta out;
-  if (root->handle_sig.IsValid() && root->handle_sig.Index() < design.signals.size()) {
-    const ir::SimSignal& s = design.signals[root->handle_sig.Index()];
+  auto apply_dims = [&](LazyInnerMeta& out, std::span<const ir::ClassFieldDim> dims) {
+    if (depth >= dims.size()) return;
+    const ir::ClassFieldDim& cur = dims[depth];
+    out.has_dim_meta = true;
+    out.dim_fixed_size = cur.fixed_size;
+    out.dim_fixed_lo = cur.fixed_lo;
+    out.dim_fixed_descending = cur.fixed_descending;
+    out.dim_queue_capacity = cur.queue_capacity;
+    out.dim_key_is_string = cur.key_is_string;
+    out.dim_key_width = cur.key_width;
+    out.dim_key_signed = cur.key_signed;
+    out.dim_key_is_handle = cur.key_class_id.IsValid();
+    if ((depth + 1u) < dims.size()) {
+      const ir::ClassFieldDim& next_d = dims[depth + 1u];
+      out.dim_elem_kind = next_d.kind;
+      if (next_d.kind == ir::HvlKind::kQueue) out.dim_elem_queue_capacity = next_d.queue_capacity;
+      if (cur.kind == ir::HvlKind::kAssocArray && next_d.kind == ir::HvlKind::kDynArray &&
+          next_d.fixed_size > 0u) {
+        out.elem_fixed_size = next_d.fixed_size;
+        out.elem_fixed_lo = next_d.fixed_lo;
+        out.elem_fixed_descending = next_d.fixed_descending;
+        out.is_intermediate = (dims.size() > depth + 2u);
+        if (out.is_intermediate) {
+          out.elem_width = 64u;
+          out.elem_signed = false;
+          out.elem_four_state = false;
+          out.elem_is_string = false;
+          out.elem_is_real = false;
+          out.elem_is_handle = true;
+          out.elem_handle_offsets = nullptr;
+        }
+        return;
+      }
+      out.is_intermediate = true;
+    } else {
+      out.is_intermediate = false;
+      out.elem_max_bound = cur.queue_capacity;
+    }
+  };
+  auto fill_signal = [&](SignalId raw_sid) -> LazyInnerMeta {
+    LazyInnerMeta out;
+    const SignalId sid = ResolveActiveSignal(raw_sid);
+    if (!sid.IsValid() || sid.Index() >= design.signals.size()) return out;
+    const ir::SimSignal& s = design.signals[sid.Index()];
     out.elem_width = s.hvl_elem_width;
     out.elem_signed = s.hvl_elem_signed;
     out.elem_four_state = s.hvl_elem_four_state;
@@ -215,17 +254,20 @@ Kernel::Impl::LazyInnerMeta Kernel::Impl::ResolveLazyInnerMeta(
     out.elem_handle_offsets =
         s.embedded_handle_offsets.empty() ? nullptr : &s.embedded_handle_offsets;
     out.elem_max_bound = s.elem_queue_capacity;
-    if (s.hvl_kind == ir::HvlKind::kAssocArray && s.fixed_array_size > 0u) {
+    if (const auto dims = SignalUnpackedDims(design, sid); !dims.empty()) {
+      apply_dims(out, dims);
+    } else if (s.hvl_kind == ir::HvlKind::kAssocArray && s.fixed_array_size > 0u) {
       out.elem_fixed_size = s.fixed_array_size;
       out.elem_fixed_lo = s.fixed_array_lo;
       out.elem_fixed_descending = s.fixed_array_descending;
     }
     out.valid = true;
     return out;
-  }
-  if (root->local_slot.has_value() && current_local_metas_ != nullptr &&
-      *root->local_slot < current_local_metas_->size()) {
-    const ir::LocalSlotMeta& lm = (*current_local_metas_)[*root->local_slot];
+  };
+  auto fill_local = [&](uint32_t slot) -> LazyInnerMeta {
+    LazyInnerMeta out;
+    if (current_local_metas_ == nullptr || slot >= current_local_metas_->size()) return out;
+    const ir::LocalSlotMeta& lm = (*current_local_metas_)[slot];
     out.elem_width = lm.hvl_elem_width;
     out.elem_signed = lm.hvl_elem_signed;
     out.elem_four_state = lm.hvl_elem_four_state;
@@ -235,17 +277,31 @@ Kernel::Impl::LazyInnerMeta Kernel::Impl::ResolveLazyInnerMeta(
     out.elem_handle_offsets =
         lm.embedded_handle_offsets.empty() ? nullptr : &lm.embedded_handle_offsets;
     out.elem_max_bound = lm.elem_queue_capacity;
-    if (lm.hvl_kind == ir::HvlKind::kAssocArray && lm.fixed_array_size > 0u) {
+    if (!lm.unpacked_dims.empty()) {
+      apply_dims(out, lm.unpacked_dims);
+    } else if (lm.hvl_kind == ir::HvlKind::kAssocArray && lm.fixed_array_size > 0u) {
       out.elem_fixed_size = lm.fixed_array_size;
       out.elem_fixed_lo = lm.fixed_array_lo;
       out.elem_fixed_descending = lm.fixed_array_descending;
     }
     out.valid = true;
     return out;
+  };
+  if (root->handle_sig.IsValid()) {
+    if (auto out = fill_signal(root->handle_sig); out.valid) return out;
   }
+  if (root->local_slot.has_value()) {
+    if (auto out = fill_local(*root->local_slot); out.valid) return out;
+  }
+  LazyInnerMeta out;
   if (root->handle_expr != nullptr) {
-    if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&root->handle_expr->node);
-        of != nullptr && of->obj_expr != nullptr) {
+    if (const auto* sr = std::get_if<ir::SignalReadExpr>(&root->handle_expr->node); sr != nullptr) {
+      if (auto s_out = fill_signal(sr->signal); s_out.valid) return s_out;
+    } else if (const auto* lr = std::get_if<ir::LocalReadExpr>(&root->handle_expr->node);
+               lr != nullptr) {
+      if (auto l_out = fill_local(lr->slot); l_out.valid) return l_out;
+    } else if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&root->handle_expr->node);
+               of != nullptr && of->obj_expr != nullptr) {
       const ClassId cid = InferReceiverClassId(design, *of->obj_expr);
       if (cid.IsValid() && cid.Index() < design.classes.size()) {
         const ir::SimClassDef& cdef = design.classes[cid.Index()];
@@ -260,30 +316,13 @@ Kernel::Impl::LazyInnerMeta Kernel::Impl::ResolveLazyInnerMeta(
           out.elem_handle_offsets =
               fm.embedded_handle_offsets.empty() ? nullptr : &fm.embedded_handle_offsets;
           out.elem_max_bound = fm.elem_queue_capacity;
-          if (depth < fm.unpacked_dims.size() &&
-              fm.unpacked_dims[depth].kind == ir::HvlKind::kAssocArray &&
-              (depth + 1u) < fm.unpacked_dims.size() &&
-              fm.unpacked_dims[depth + 1u].kind == ir::HvlKind::kDynArray &&
-              fm.unpacked_dims[depth + 1u].fixed_size > 0u) {
-            const ir::ClassFieldDim& next_d = fm.unpacked_dims[depth + 1u];
-            out.elem_fixed_size = next_d.fixed_size;
-            out.elem_fixed_lo = next_d.fixed_lo;
-            out.elem_fixed_descending = next_d.fixed_descending;
-            out.is_intermediate = (fm.unpacked_dims.size() > depth + 2u);
-            if (out.is_intermediate) {
-              out.elem_width = 64u;
-              out.elem_signed = false;
-              out.elem_four_state = false;
-              out.elem_is_string = false;
-              out.elem_is_real = false;
-              out.elem_is_handle = true;
-              out.elem_handle_offsets = nullptr;
-            }
-          } else {
-            out.is_intermediate = (fm.unpacked_dims.size() > depth + 1u);
-          }
+          apply_dims(out, fm.unpacked_dims);
           out.valid = true;
           return out;
+        }
+        if (const auto sfit = cdef.static_fields.find(of->field_name);
+            sfit != cdef.static_fields.end()) {
+          if (auto s_out = fill_signal(sfit->second); s_out.valid) return s_out;
         }
       }
     }
@@ -642,6 +681,16 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
   }
   if (m.hvl_kind == ir::HvlKind::kEvent) {
     return Logic4::FromU64(64, hvl_heap.AllocEvent(), false);
+  }
+  if (!m.unpacked_dims.empty()) {
+    const bool leaf_h = m.class_id.IsValid() || m.covergroup_id.has_value();
+    return Logic4::FromU64(
+        64,
+        AllocUnpackedDimsContainer(m.unpacked_dims, m.hvl_elem_width, m.hvl_elem_signed,
+                                   m.hvl_elem_four_state, m.hvl_elem_is_string, leaf_h,
+                                   m.hvl_elem_kind, m.elem_queue_capacity,
+                                   m.embedded_handle_offsets, m.embedded_handle_kinds),
+        false);
   }
   if (m.hvl_kind == ir::HvlKind::kQueue) {
     return Logic4::FromU64(

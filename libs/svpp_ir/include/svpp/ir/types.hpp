@@ -468,6 +468,20 @@ struct SubprogramArgMeta {
       dpi_struct_fields;  ///< Recursive field layout tree when `dpi_type == kUnpackedStruct`.
 };
 
+/// @brief Declared dimension descriptor for one unpacked dimension of a container/field/local.
+struct ClassFieldDim {
+  HvlKind kind = HvlKind::kNone;  ///< Container kind for this unpacked dimension.
+  uint32_t fixed_size = 0;        ///< Element count for fixed-size dimensions (`0`=dyn).
+  int64_t fixed_lo = 0;           ///< Lowest declared index for fixed-size dimensions.
+  bool fixed_descending = false;  ///< True when fixed-size range is descending.
+  uint32_t queue_capacity = 0;    ///< Bounded queue capacity (`bound + 1`, `0`=inf).
+  bool key_is_string = false;     ///< For `kAssocArray`: true if keyed by `string`.
+  uint32_t key_width = 0;         ///< For `kAssocArray`: integral key width (`0` = `[*]`).
+  bool key_signed = true;         ///< For `kAssocArray`: integral key signedness.
+  ClassId key_class_id = ClassId::Invalid();  ///< For `kAssocArray`: class key type.
+  std::optional<uint32_t> key_enum_id;        ///< For `kAssocArray`: enum key type.
+};
+
 /// @brief Automatic/static local variable slot metadata inside a process, subprogram, or SVA.
 struct LocalSlotMeta {
   std::string name;                               ///< Local variable name.
@@ -499,6 +513,7 @@ struct LocalSlotMeta {
   std::string init_str;                           ///< Default string initializer for `kString`.
   std::vector<uint32_t> embedded_handle_offsets;  ///< Bit LSBs of 64-bit string/handle fields.
   std::vector<HvlKind> embedded_handle_kinds;     ///< Container kinds parallel to handle offsets.
+  std::vector<ClassFieldDim> unpacked_dims;       ///< Unpacked dimension descriptors (outer first).
 };
 
 /// @brief IEEE 1800-2023 §8.18 / §8.19 access control qualifiers on a class member.
@@ -509,20 +524,6 @@ struct ClassMemberAccess {
   bool has_const_init = false;  ///< True for global `const` with declaration initializer.
   bool is_virtual = false;      ///< True for `virtual` (or inherited virtual) methods (§8.20).
   ClassId owner_class = ClassId::Invalid();  ///< Declaring class that owns access visibility.
-};
-
-/// @brief Declared dimension descriptor for one unpacked dimension of a `ClassFieldMeta`.
-struct ClassFieldDim {
-  HvlKind kind = HvlKind::kNone;  ///< Container kind for this unpacked dimension.
-  uint32_t fixed_size = 0;        ///< Element count for fixed-size dimensions (`0`=dyn).
-  int64_t fixed_lo = 0;           ///< Lowest declared index for fixed-size dimensions.
-  bool fixed_descending = false;  ///< True when fixed-size range is descending.
-  uint32_t queue_capacity = 0;    ///< Bounded queue capacity (`bound + 1`, `0`=inf).
-  bool key_is_string = false;     ///< For `kAssocArray`: true if keyed by `string`.
-  uint32_t key_width = 0;         ///< For `kAssocArray`: integral key width (`0` = `[*]`).
-  bool key_signed = true;         ///< For `kAssocArray`: integral key signedness.
-  ClassId key_class_id = ClassId::Invalid();  ///< For `kAssocArray`: class key type.
-  std::optional<uint32_t> key_enum_id;        ///< For `kAssocArray`: enum key type.
 };
 
 /// @brief Instance property layout and type metadata inside a `SimClassDef`.

@@ -412,6 +412,10 @@ struct TemplateCheckCtx {
                   (ev.iff_expr.use_count() != 1 || !CheckExpr(*ev.iff_expr)))
                 return false;
             }
+            for (const ArrayId aid : n.array_events) {
+              if (!CheckArr(aid))
+                return false;
+            }
             return n.body == nullptr || CheckStmt(*n.body);
           } else {
             return false;
@@ -594,6 +598,9 @@ struct TemplateRewriter {
               ev.signal = ir::MakeTemplateSignalSlot(sig_to_slot.at(ev.signal.raw));
               if (ev.iff_expr != nullptr)
                 RewriteExpr(*ev.iff_expr);
+            }
+            for (ArrayId& aid : n.array_events) {
+              aid = ir::MakeTemplateArraySlot(arr_to_slot.at(aid.raw));
             }
             if (n.body != nullptr)
               RewriteStmt(*n.body);

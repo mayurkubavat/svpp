@@ -497,9 +497,101 @@ struct DynamicSensitivity {
   std::shared_ptr<IrExpr> iff_expr;  ///< Optional IEEE §9.4.2.3 `iff` guard expression.
 };
 
+/// @brief Out-of-line 8-byte vector wrapper keeping rare `IrStmt` fields zero-overhead when empty.
+/// @tparam T Element value type.
+template <typename T>
+struct SparseVec {
+  std::unique_ptr<std::vector<T>> ptr;  ///< Lazily allocated backing storage (`nullptr` = empty).
+
+  /// @brief Assigns from a moved `std::vector<T>`, releasing storage if empty.
+  /// @param v Source vector.
+  /// @return Reference to `*this`.
+  SparseVec& operator=(std::vector<T>&& v) {
+    if (v.empty()) {
+      ptr.reset();
+    } else {
+      ptr = std::make_unique<std::vector<T>>(std::move(v));
+    }
+    return *this;
+  }
+
+  /// @brief Assigns from an initializer list, releasing storage if empty.
+  /// @param il Initializer list of elements.
+  /// @return Reference to `*this`.
+  SparseVec& operator=(std::initializer_list<T> il) {
+    if (il.size() == 0u) {
+      ptr.reset();
+    } else {
+      ptr = std::make_unique<std::vector<T>>(il);
+    }
+    return *this;
+  }
+
+  /// @brief Returns true when no elements are stored.
+  /// @return True if empty.
+  [[nodiscard]] bool empty() const noexcept { return ptr == nullptr || ptr->empty(); }
+  /// @brief Returns the number of stored elements.
+  /// @return Element count.
+  [[nodiscard]] size_t size() const noexcept { return ptr != nullptr ? ptr->size() : 0u; }
+  /// @brief Returns the allocated element capacity.
+  /// @return Allocated capacity.
+  [[nodiscard]] size_t capacity() const noexcept { return ptr != nullptr ? ptr->capacity() : 0u; }
+  /// @brief Returns heap memory consumed by the backing vector in bytes.
+  /// @return Heap byte count.
+  [[nodiscard]] uint64_t HeapBytes() const noexcept {
+    return ptr == nullptr ? 0u
+                          : sizeof(std::vector<T>) + static_cast<uint64_t>(ptr->capacity()) * sizeof(T);
+  }
+  /// @brief Reserves storage for at least @p n elements when `n > 0`.
+  /// @param n Minimum capacity to reserve.
+  void reserve(size_t n) {
+    if (n == 0u) return;
+    if (ptr == nullptr) ptr = std::make_unique<std::vector<T>>();
+    ptr->reserve(n);
+  }
+  /// @brief Appends a copy of @p v.
+  /// @param v Element to append.
+  void push_back(const T& v) {
+    if (ptr == nullptr) ptr = std::make_unique<std::vector<T>>();
+    ptr->push_back(v);
+  }
+  /// @brief Constructs an element in place at the end.
+  /// @tparam Args Constructor argument types.
+  /// @param args Constructor arguments forwarded to `T`.
+  /// @return Reference to the inserted element.
+  template <typename... Args>
+  T& emplace_back(Args&&... args) {
+    if (ptr == nullptr) ptr = std::make_unique<std::vector<T>>();
+    return ptr->emplace_back(std::forward<Args>(args)...);
+  }
+  /// @brief Returns mutable reference to element @p i.
+  /// @param i Zero-based element index.
+  /// @return Mutable reference to element @p i.
+  [[nodiscard]] T& operator[](size_t i) noexcept { return (*ptr)[i]; }
+  /// @brief Returns const reference to element @p i.
+  /// @param i Zero-based element index.
+  /// @return Const reference to element @p i.
+  [[nodiscard]] const T& operator[](size_t i) const noexcept { return (*ptr)[i]; }
+  /// @brief Mutable begin pointer (`nullptr` when empty).
+  /// @return Begin pointer.
+  [[nodiscard]] T* begin() noexcept { return ptr != nullptr ? ptr->data() : nullptr; }
+  /// @brief Mutable end pointer (`nullptr` when empty).
+  /// @return End pointer.
+  [[nodiscard]] T* end() noexcept { return ptr != nullptr ? ptr->data() + ptr->size() : nullptr; }
+  /// @brief Const begin pointer (`nullptr` when empty).
+  /// @return Begin pointer.
+  [[nodiscard]] const T* begin() const noexcept { return ptr != nullptr ? ptr->data() : nullptr; }
+  /// @brief Const end pointer (`nullptr` when empty).
+  /// @return End pointer.
+  [[nodiscard]] const T* end() const noexcept {
+    return ptr != nullptr ? ptr->data() + ptr->size() : nullptr;
+  }
+};
+
 /// @brief Procedural event control `@(...) body`.
 struct EventWaitIrStmt {
   std::vector<Sensitivity> events;                 ///< Static signal event list.
+  SparseVec<ArrayId> array_events;                 ///< Static unpacked-array level sensitivity list.
   std::vector<DynamicSensitivity> dynamic_events;  ///< Dynamic handle/VIF event list.
   std::optional<uint32_t> sequence_monitor;        ///< IEEE §9.4.2.4 named sequence endpoint ID.
   IrStmtPtr body;                                  ///< Statement executed once an event fires.

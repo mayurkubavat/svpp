@@ -126,7 +126,12 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
   }
   const LazyInnerMeta meta =
       (create_queue || h == 0u) ? ResolveLazyInnerMeta(design, rd) : LazyInnerMeta{};
-  const bool is_mid = meta.is_intermediate || (force_elem_is_handle && meta.elem_fixed_size == 0u);
+  const bool is_mid =
+      meta.is_intermediate ||
+      (!meta.has_dim_meta && force_elem_is_handle && meta.elem_fixed_size == 0u);
+  const bool create_fixed_dyn =
+      (rd.elem_kind == ir::HvlKind::kDynArray || rd.elem_kind == ir::HvlKind::kFixedArrayRef) &&
+      meta.dim_fixed_size > 0u;
   const auto create = [&](const auto& outer, bool elem_string, auto store) {
     const uint32_t ew = is_mid ? 64u : (meta.valid ? meta.elem_width : outer.elem_width);
     const bool esg = !is_mid && (meta.valid ? meta.elem_signed : outer.elem_signed);
@@ -143,13 +148,25 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     const std::vector<ir::HvlKind> kinds =
         is_mid ? std::vector<ir::HvlKind>{} : outer.elem_handle_kinds;
     const bool efh = meta.elem_fixed_size > 0u && (meta.is_intermediate || meta.elem_is_handle);
+    const bool key_str = meta.has_dim_meta ? meta.dim_key_is_string : create_assoc_key_str;
+    const bool key_h = meta.has_dim_meta && meta.dim_key_is_handle;
+    const uint32_t kw = meta.has_dim_meta ? meta.dim_key_width : 0u;
+    const bool ksg = meta.has_dim_meta ? meta.dim_key_signed : true;
+    const ir::HvlKind inner_ek = meta.has_dim_meta ? meta.dim_elem_kind : ir::HvlKind::kNone;
+    const uint32_t inner_qcap = meta.has_dim_meta ? meta.dim_elem_queue_capacity : 0u;
+    const uint32_t q_cap = meta.has_dim_meta ? meta.dim_queue_capacity : mb;
     const uint32_t qh =
-        (rd.elem_kind == ir::HvlKind::kAssocArray)
-            ? hvl_heap.AllocAssocArray(ew, esg, create_assoc_key_str, eh, false, offs, estr, mb,
-                                       ir::HvlKind::kNone, kinds, 0u, true, e4s, std::nullopt,
-                                       meta.elem_fixed_size, meta.elem_fixed_lo,
-                                       meta.elem_fixed_descending, efh)
-            : hvl_heap.AllocQueue(ew, esg, estr, mb, eh, offs, 0u, ir::HvlKind::kNone, kinds, e4s);
+        create_fixed_dyn
+            ? hvl_heap.AllocDynArray(ew, esg, estr, meta.dim_fixed_size, e4s, meta.dim_fixed_lo,
+                                     meta.dim_fixed_descending, eh, offs, inner_qcap, inner_ek,
+                                     kinds)
+            : (rd.elem_kind == ir::HvlKind::kAssocArray)
+                  ? hvl_heap.AllocAssocArray(ew, esg, key_str, eh, key_h, offs, estr,
+                                             meta.has_dim_meta ? inner_qcap : mb, inner_ek, kinds,
+                                             kw, ksg, e4s, std::nullopt, meta.elem_fixed_size,
+                                             meta.elem_fixed_lo, meta.elem_fixed_descending, efh)
+                  : hvl_heap.AllocQueue(ew, esg, estr, q_cap, eh, offs, inner_qcap, inner_ek, kinds,
+                                        e4s);
     if (qh == 0u) {
       ReportHeapLimitIfExceeded();
     } else {
@@ -162,17 +179,19 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
 
   const bool can_lazy_create =
       create_queue &&
-      (rd.elem_kind == ir::HvlKind::kQueue || rd.elem_kind == ir::HvlKind::kAssocArray);
+      (rd.elem_kind == ir::HvlKind::kQueue || rd.elem_kind == ir::HvlKind::kAssocArray ||
+       create_fixed_dyn);
   const std::optional<ir::HvlKind> rhk =
       (rd.elem_kind != ir::HvlKind::kNone) ? std::optional<ir::HvlKind>(rd.elem_kind)
                                            : std::nullopt;
+  const bool rhk_is_non_string = rhk.has_value() && *rhk != ir::HvlKind::kString;
   const auto default_val = [&](uint32_t w, bool sg, bool four_s, bool is_str,
                                bool force_handle = false,
                                const std::optional<Logic4>& elem_def = std::nullopt) -> EvalVal {
-    if (force_handle || rhk.has_value()) {
+    if (force_handle || rhk_is_non_string) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(64, false), .runtime_hvl_kind = rhk};
     }
-    if (is_str) {
+    if (is_str || rhk == ir::HvlKind::kString) {
       return EvalVal{.is_string = true,
                      .logic = Logic4::Zero(1),
                      .runtime_hvl_kind = ir::HvlKind::kString};
@@ -200,10 +219,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     if (rd.elem_is_real) {
       return make_real(e.bits);
     }
-    const bool is_s = e.is_string && !rhk.has_value();
+    const bool is_s = (e.is_string || rhk == ir::HvlKind::kString) && !rhk_is_non_string;
     return EvalVal{.is_string = is_s,
                    .logic = e.bits,
-                   .str = rhk.has_value() ? std::string{} : e.str,
+                   .str = rhk_is_non_string ? std::string{} : e.str,
                    .runtime_hvl_kind = is_s ? std::optional<ir::HvlKind>(ir::HvlKind::kString)
                                             : rhk};
   };

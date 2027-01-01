@@ -372,6 +372,13 @@ struct TemplateSlotValidator {
                        CheckSig(ev.signal);
                        WalkExpr(ev.iff_expr.get(), depth + 1u);
                      }
+                     for (ArrayId aid : n.array_events) {
+                       if (!aid.IsValid()) {
+                         ok = false;
+                       } else {
+                         CheckArr(aid);
+                       }
+                     }
                      for (const auto& de : n.dynamic_events) {
                        WalkExpr(de.target_expr.get(), depth + 1u);
                        WalkExpr(de.iff_expr.get(), depth + 1u);

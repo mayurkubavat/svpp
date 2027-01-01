@@ -463,7 +463,7 @@ struct IrMemWalker {
             [&](const WaitEventHandleIrStmt& n) { WalkStmt(n.body.get()); },
             [&](const DelayIrStmt& n) { WalkExpr(n.delay.get()), WalkStmt(n.body.get()); },
             [&](const EventWaitIrStmt& n) {
-              sb += VecCap(n.events) + VecCap(n.dynamic_events);
+              sb += VecCap(n.events) + n.array_events.HeapBytes() + VecCap(n.dynamic_events);
               for (const Sensitivity& ev : n.events)
                 WalkSharedExpr(ev.iff_expr);
               for (const DynamicSensitivity& de : n.dynamic_events) {

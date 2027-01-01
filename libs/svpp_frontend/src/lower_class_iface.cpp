@@ -502,7 +502,8 @@ void Lowerer::LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubpr
     }
   }
   if (!ir_sub.returns_void) {
-    const lang::ResolvedType ret_rt = ResolveDataTypeFull(sub.return_type, ps.scope_idx);
+    lang::ResolvedType ret_rt = ResolveDataTypeFull(sub.return_type, ps.scope_idx);
+    NormalizeUnpackedStructLayout(ret_rt);
     current_return_type_ = ret_rt;
     const size_t sep = sub.name.rfind("::");
     const std::string ret_name = (sep != std::string::npos) ? sub.name.substr(sep + 2u) : sub.name;

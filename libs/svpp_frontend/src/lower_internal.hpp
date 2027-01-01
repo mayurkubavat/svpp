@@ -471,6 +471,40 @@ class Lowerer {
       size_t sidx, const std::string& name) const;
   [[nodiscard]] std::optional<ClassConstArrayParam> EvalParamDeclConstArray(
       const lang::ParamDecl& pd, std::optional<size_t> sidx, const std::string& pkg_scope) const;
+  [[nodiscard]] std::optional<ClassConstArrayParam> EvalConstArrayLocalParamNd(
+      const lang::ResolvedType& ert, std::span<const lang::RangeDim> dims,
+      const lang::Expr& init_expr, size_t eval_sidx, const LocalFrameBuilder* fb = nullptr) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerSingleEvalConstArrayIndexNd(
+      const lang::IndexExpr& node, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::vector<ir::ClassFieldDim> BuildUnpackedDimsMeta(
+      const lang::DataType* dt, std::span<const lang::RangeDim> var_udims,
+      const lang::ResolvedType& rt, std::optional<size_t> owner_sidx, size_t eval_sidx,
+      const LocalFrameBuilder* fb = nullptr);
+  [[nodiscard]] std::vector<ir::ClassFieldDim> BuildSignalUnpackedDimsMeta(
+      const std::vector<lang::ResolvedUnpackedDim>& resolved_udims,
+      const lang::VarDecl* var_decl, size_t ctx_idx);
+  [[nodiscard]] std::optional<SignalId> LookupScopedStaticHvlSignal(
+      const lang::IdentExpr& id, std::optional<size_t> sidx) const;
+  struct IndexedArrayReceiverInfo {
+    ir::HvlKind collection_kind = ir::HvlKind::kNone;
+    uint32_t elem_width = 32u;
+    bool elem_signed = true;
+    bool elem_four_state = false;
+    bool elem_is_string = false;
+    bool elem_is_real = false;
+    bool index_is_string = false;
+    ClassId elem_class_id = ClassId::Invalid();
+    lang::ResolvedType elem_rt;
+    bool is_assoc = false;
+    ir::IrExprPtr prebuilt_collection_expr;
+  };
+  [[nodiscard]] std::optional<Result<IndexedArrayReceiverInfo>> TryResolveIndexedArrayMethodReceiver(
+      const lang::IndexExpr& bix, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<ir::IrExprPtr> HoistSingleEvalIndexSlot(
+      const lang::Expr& index_expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, SourceLoc loc, uint32_t& out_slot);
   [[nodiscard]] bool IsConstArrayIdentShadowedInLocalOrClass(const std::string& name,
                                                              const LocalFrameBuilder* fb) const;
   [[nodiscard]] bool IsConstArrayIdentShadowedInModule(size_t sidx, const std::string& name) const;
