@@ -101,9 +101,12 @@ class StateVarRefExpr final : public crave::ReferenceExpression {
   Logic4 val_;
 };
 
-/// @brief Binding between a SystemVerilog state variable name and its CRAVE `StateVarRefExpr`.
+/// @brief Binding between a SystemVerilog state variable (scalar or array element) and its CRAVE
+/// `StateVarRefExpr`.
 struct StateVarBinding {
   std::string name;
+  std::string array_name;  ///< Non-empty when bound to `req.array_values[array_name][array_elem_idx]`.
+  size_t array_elem_idx = 0u;
   uint32_t width = 32;
   bool is_signed = false;
   int vid = -1;
@@ -119,6 +122,19 @@ struct StateRefRegistry {
 
   crave::NodePtr GetOrCreate(crave::VariableContainer& vcon, crave::Context& ctx,
                              const std::string& name, uint32_t width, bool is_signed) {
+    return GetOrCreateInternal(vcon, ctx, name, {}, 0u, width, is_signed);
+  }
+
+  crave::NodePtr GetOrCreateArrayElem(crave::VariableContainer& vcon, crave::Context& ctx,
+                                      const std::string& key_name, const std::string& array_name,
+                                      size_t elem_idx, uint32_t width, bool is_signed) {
+    return GetOrCreateInternal(vcon, ctx, key_name, array_name, elem_idx, width, is_signed);
+  }
+
+ private:
+  crave::NodePtr GetOrCreateInternal(crave::VariableContainer& vcon, crave::Context& ctx,
+                                     const std::string& name, const std::string& array_name,
+                                     size_t elem_idx, uint32_t width, bool is_signed) {
     const uint32_t w = std::max<uint32_t>(1u, width);
     if (w > 64u) {
       unsupported = true;
@@ -126,10 +142,11 @@ struct StateRefRegistry {
     }
     if (const auto it = by_name.find(name); it != by_name.end()) {
       const StateVarBinding& existing = bindings[it->second];
-      if (existing.width == w && existing.is_signed == is_signed) {
+      if (existing.width == w && existing.is_signed == is_signed &&
+          existing.array_name == array_name && existing.array_elem_idx == elem_idx) {
         return existing.node;
       }
-      // Same state variable referenced with conflicting width/signedness -> fall back safely.
+      // Same state variable referenced with conflicting width/signedness/source -> fall back safely.
       unsupported = true;
       return existing.node;
     }
@@ -141,6 +158,8 @@ struct StateRefRegistry {
     by_name.emplace(name, idx);
     bindings.push_back(StateVarBinding{
         .name = name,
+        .array_name = array_name,
+        .array_elem_idx = elem_idx,
         .width = w,
         .is_signed = is_signed,
         .vid = vid,
@@ -204,44 +223,53 @@ struct LowerContext {
   }
 };
 
+/// @brief Structural schema entry for a flattened nested sub-object field in `req.adhoc_fields`.
+struct AdhocFieldKey {
+  std::string name;
+  uint32_t width = 32;
+  bool is_signed = false;
+  ir::RandQualifier qual = ir::RandQualifier::kNone;
+  bool is_array = false;
+  bool is_dynamic_array = false;
+  uint32_t fixed_array_size = 0;
+  uint32_t elem_width = 32;
+  bool elem_signed = false;
+
+  bool operator==(const AdhocFieldKey&) const = default;
+};
+
 /// @brief Cache key uniquely identifying a structural CRAVE constraint template.
 struct TemplateCacheKey {
   uint32_t class_id_raw = 0;
-  uint32_t object_id_raw = 0;              ///< Valid only when `has_randc` is true.
-  bool has_randc = false;                  ///< Disambiguates `ObjectId(0)` from no-randc sentinel.
-  std::vector<bool> field_rand_mask;       ///< Per-field effective `rand_mode`.
-  std::vector<bool> constraint_mode_mask;  ///< Per-block effective `constraint_mode`.
-  std::vector<size_t> array_sizes;         ///< Concrete lengths of all array fields.
+  uint32_t object_id_raw = 0;               ///< Valid only when `has_randc` is true.
+  bool has_randc = false;                   ///< Disambiguates `ObjectId(0)` from no-randc sentinel.
+  std::vector<bool> field_rand_mask;        ///< Per-field effective `rand_mode`.
+  std::vector<bool> constraint_mode_mask;   ///< Per-block effective `constraint_mode`.
+  std::vector<size_t> array_sizes;          ///< Concrete lengths of all array fields.
+  std::vector<AdhocFieldKey> adhoc_fields;  ///< Structural schema of flattened sub-object fields.
+  std::string inline_constraints_sig;       ///< Exact structural encoding of `req.inline_constraints`.
 
   bool operator==(const TemplateCacheKey&) const = default;
 };
 
-/// @brief Hash functor for `TemplateCacheKey`.
+/// @brief Hash functor for `TemplateCacheKey` (implemented in `crave_template_key.cpp`).
 struct TemplateCacheKeyHash {
-  size_t operator()(const TemplateCacheKey& k) const noexcept {
-    uint64_t h = 14695981039346656037ULL;
-    auto mix = [&](uint64_t v) noexcept {
-      h ^= v;
-      h *= 1099511628211ULL;
-    };
-    mix(k.class_id_raw);
-    mix(k.has_randc ? 1u : 0u);
-    mix(k.object_id_raw);
-    mix(k.field_rand_mask.size());
-    for (bool b : k.field_rand_mask) {
-      mix(b ? 1u : 0u);
-    }
-    mix(k.constraint_mode_mask.size());
-    for (bool b : k.constraint_mode_mask) {
-      mix(b ? 1u : 0u);
-    }
-    mix(k.array_sizes.size());
-    for (size_t sz : k.array_sizes) {
-      mix(static_cast<uint64_t>(sz));
-    }
-    return static_cast<size_t>(h);
-  }
+  size_t operator()(const TemplateCacheKey& k) const noexcept;
 };
+
+/// @brief Output of `BuildTemplateCacheKey` when a solve request is eligible for template caching.
+struct TemplateCacheKeyBuildResult {
+  TemplateCacheKey key;
+  std::vector<const ir::RandFieldDecl*> dedup_fields;
+  std::unordered_set<std::string> referenced_names;
+};
+
+/// @brief Builds a structural `TemplateCacheKey` or returns `std::nullopt` if uncacheable.
+[[nodiscard]] std::optional<TemplateCacheKeyBuildResult> BuildTemplateCacheKey(
+    const sim::SolveRequest& req, const ir::ConstraintClassIR& cls,
+    const std::vector<ir::RandFieldDecl>& fields,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::map<std::string, size_t>& size_overrides);
 
 /// @brief Metadata for an unconstrained non-`randc` `rand` scalar drawn directly from PRNG.
 struct UnconstrainedRandScalar {
@@ -489,7 +517,8 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   Result<std::optional<sim::SolveOutcome>> TrySolveWithTemplateCache(
       const sim::SolveRequest& req, const ir::ConstraintClassIR& cls,
       const std::vector<ir::RandFieldDecl>& fields,
-      const std::vector<const ir::ConstraintBlockIR*>& blocks, std::mt19937& active_rng,
+      const std::vector<const ir::ConstraintBlockIR*>& blocks,
+      const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
       bool record_unsat, bool refine_unsat);
 
   void InvalidateClassTemplates(uint32_t class_id_raw);
@@ -617,11 +646,25 @@ struct ForeachIterRange {
                                            const std::vector<ir::CIndexedPathHop>& hops,
                                            std::string_view extra_suffix = {}) noexcept;
 
+/// @brief Returns `true` iff flattened field name `fname` matches `<arr_name>__elem_<digits>.<field_suffix>`.
+[[nodiscard]] bool MatchSingleHopFieldName(std::string_view fname, std::string_view arr_name,
+                                           std::string_view field_suffix) noexcept;
+
 /// @brief Resolves `hops` to a concrete flattened array key when every hop index constant-folds.
 /// Returns `std::nullopt` if any hop index is non-constant, or `""` if any hop index is OOB.
 [[nodiscard]] std::optional<std::string> ResolveConcreteIndexedPath(
     const std::vector<ir::CIndexedPathHop>& hops,
     const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars = nullptr,
+    const std::unordered_map<std::string, std::vector<Logic4>>* array_values = nullptr);
+
+/// @brief Resolves a `CArrayIndexExpr` carrying a non-empty `field_suffix` (both 1-hop and
+///        multi-hop `outer_hops`) to a concrete flattened member/array key when all indices fold.
+/// Returns `std::nullopt` if any index is non-constant or `field_suffix` is empty, or `""` on OOB.
+[[nodiscard]] std::optional<std::string> ResolveConcreteArrayKeyFromIndexExpr(
+    const ir::CArrayIndexExpr& node, const std::unordered_map<std::string, Logic4>& state_values,
     const std::unordered_map<std::string, int64_t>& iter_env,
     const std::unordered_map<std::string, size_t>& array_sizes,
     const std::unordered_map<std::string, VarInfo>* active_vars = nullptr,
@@ -666,9 +709,9 @@ void CollectOuterHopsReferencedFields(const std::vector<ir::CIndexedPathHop>& ho
 /// @brief Computes per-array upper bounds on dynamic array lengths from constraints referencing
 /// each array's `.size()` (or transitively coupled variables), capped at 4096.
 [[nodiscard]] std::unordered_map<std::string, uint32_t> ComputeDynArraySizeCaps(
+    const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
-    const std::unordered_set<std::string>& dyn_arrays,
-    const std::unordered_map<std::string, Logic4>& state_values);
+    const std::unordered_set<std::string>& dyn_arrays, const sim::SolveRequest& req);
 
 /// @brief Emits Phase-1 constraints excluding any item that touches dynamic-array elements.
 [[nodiscard]] Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
@@ -793,7 +836,7 @@ void EmitWideRandcExclusions(crave::Context& ctx, crave::ConstraintManager& cm,
                              const std::vector<Logic4>& history);
 
 /// @brief Context-width-safe constant folder for `CUnaryExpr` / `CBinaryExpr` / `CTernaryExpr` /
-/// `CSliceExpr` / `CCastExpr` (implemented in `crave_randc_wide.cpp`).
+/// `CSliceExpr` / `CCastExpr` (implemented in `crave_const_fold.cpp`).
 [[nodiscard]] crave::NodePtr TryFoldUnaryConst(ir::CUnaryOp op, const crave::NodePtr& operand);
 [[nodiscard]] crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
                                                 const crave::NodePtr& rhs);

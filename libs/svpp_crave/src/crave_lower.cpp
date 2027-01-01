@@ -95,6 +95,11 @@ class DynamicDistRefExpr final : public crave::ReferenceExpression {
 /// @brief Collects all variable/array names referenced in `expr` for `disable soft` tracking.
 void CollectConstraintVarNames(const ir::ConstraintExpr& expr,
                                std::unordered_set<std::string>& out) {
+  auto sub = [&](const ir::ConstraintExprPtr& p) {
+    if (p) {
+      CollectConstraintVarNames(*p, out);
+    }
+  };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -102,89 +107,46 @@ void CollectConstraintVarNames(const ir::ConstraintExpr& expr,
           out.insert(node.name);
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
           out.insert(node.array_name);
-          if (node.index) {
-            CollectConstraintVarNames(*node.index, out);
-          }
+          sub(node.index);
           for (const ir::CIndexedPathHop& hop : node.outer_hops) {
             out.insert(hop.array_name);
-            if (hop.index) {
-              CollectConstraintVarNames(*hop.index, out);
-            }
+            sub(hop.index);
           }
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           out.insert(node.array_name);
           for (const ir::CIndexedPathHop& hop : node.outer_hops) {
             out.insert(hop.array_name);
-            if (hop.index) {
-              CollectConstraintVarNames(*hop.index, out);
-            }
+            sub(hop.index);
           }
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           out.insert(node.array_name);
-          if (node.with_expr) {
-            CollectConstraintVarNames(*node.with_expr, out);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
-          if (node.operand) {
-            CollectConstraintVarNames(*node.operand, out);
-          }
+          sub(node.with_expr);
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> ||
+                             std::is_same_v<T, ir::CCastExpr>) {
+          sub(node.operand);
         } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          if (node.lhs) {
-            CollectConstraintVarNames(*node.lhs, out);
-          }
-          if (node.rhs) {
-            CollectConstraintVarNames(*node.rhs, out);
-          }
+          sub(node.lhs);
+          sub(node.rhs);
         } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          if (node.cond) {
-            CollectConstraintVarNames(*node.cond, out);
-          }
-          if (node.then_expr) {
-            CollectConstraintVarNames(*node.then_expr, out);
-          }
-          if (node.else_expr) {
-            CollectConstraintVarNames(*node.else_expr, out);
-          }
+          sub(node.cond);
+          sub(node.then_expr);
+          sub(node.else_expr);
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
-          if (node.base) {
-            CollectConstraintVarNames(*node.base, out);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
-          if (node.operand) {
-            CollectConstraintVarNames(*node.operand, out);
-          }
+          sub(node.base);
         } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
-          if (node.arg) {
-            CollectConstraintVarNames(*node.arg, out);
-          }
+          sub(node.arg);
         } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
-          if (node.value) {
-            CollectConstraintVarNames(*node.value, out);
-          }
+          sub(node.value);
           for (const ir::CInsideRange& r : node.ranges) {
-            if (r.low) {
-              CollectConstraintVarNames(*r.low, out);
-            }
-            if (r.high) {
-              CollectConstraintVarNames(*r.high, out);
-            }
+            sub(r.low);
+            sub(r.high);
           }
         } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
-          if (node.init_expr) {
-            CollectConstraintVarNames(*node.init_expr, out);
-          }
-          if (node.limit_expr) {
-            CollectConstraintVarNames(*node.limit_expr, out);
-          }
-          if (node.step_expr) {
-            CollectConstraintVarNames(*node.step_expr, out);
-          }
-          if (node.init_acc) {
-            CollectConstraintVarNames(*node.init_acc, out);
-          }
-          if (node.body_expr) {
-            CollectConstraintVarNames(*node.body_expr, out);
-          }
+          sub(node.init_expr);
+          sub(node.limit_expr);
+          sub(node.step_expr);
+          sub(node.init_acc);
+          sub(node.body_expr);
         }
       },
       expr.node);
@@ -514,10 +476,16 @@ void ResolveSolveOrderExprVars(const ir::ConstraintExpr& expr, LowerContext& lc,
               (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
           std::string arr_key = node.array_name;
           if (!node.outer_hops.empty()) {
-            const auto p = ResolveConcreteIndexedPath(node.outer_hops, fold_state, lc.iter_env,
-                                                      lc.array_sizes, &lc.vars,
-                                                      &lc.req.array_values);
-            if (!p.has_value() || p->empty()) {
+            const auto p = ResolveConcreteIndexedPath(
+                node.outer_hops, fold_state, lc.iter_env, lc.array_sizes, &lc.vars,
+                (lc.state_refs != nullptr) ? nullptr : &lc.req.array_values);
+            if (!p.has_value()) {
+              if (lc.state_refs != nullptr) {
+                lc.state_refs->unsupported = true;
+              }
+              return;
+            }
+            if (p->empty()) {
               return;
             }
             arr_key = *p;
@@ -582,6 +550,10 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
           if (node.is_disable_soft) {
+            if (guard && lc.state_refs != nullptr) {
+              lc.state_refs->unsupported = true;
+              return OkStatus();
+            }
             std::unordered_set<std::string> targets;
             if (node.expr) {
               CollectConstraintVarNames(*node.expr, targets);
@@ -733,19 +705,51 @@ Status EmitConstraintItem(LowerContext& lc, const std::string& bname,
           return OkStatus();
         } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
           std::vector<crave::NodePtr> elems;
+          static const std::unordered_map<std::string, Logic4> kEmptyStateVals;
+          const auto& fold_state =
+              (lc.state_refs != nullptr) ? kEmptyStateVals : lc.req.state_values;
+          const auto* arr_vals = (lc.state_refs != nullptr) ? nullptr : &lc.req.array_values;
           for (const ir::ConstraintExprPtr& t : node.targets) {
             if (!t) {
               continue;
             }
-            if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node);
-                vr != nullptr && lc.array_elem_names.contains(vr->name)) {
-              for (const std::string& en : lc.array_elem_names.at(vr->name)) {
-                elems.push_back(lc.vars.at(en).node);
+            if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node); vr != nullptr) {
+              if (const auto aeit = lc.array_elem_names.find(vr->name);
+                  aeit != lc.array_elem_names.end()) {
+                for (const std::string& en : aeit->second) {
+                  elems.push_back(lc.vars.at(en).node);
+                }
+                continue;
               }
-            } else {
-              SVPP_ASSIGN_OR_RETURN(crave::NodePtr enode, LowerConstraintExpr(lc, *t));
-              elems.push_back(std::move(enode));
+              if (lc.state_refs != nullptr &&
+                  (lc.array_sizes.contains(vr->name) || lc.req.array_values.contains(vr->name))) {
+                lc.state_refs->unsupported = true;
+                return OkStatus();
+              }
+            } else if (const auto* idx = std::get_if<ir::CArrayIndexExpr>(&t->node);
+                       idx != nullptr && !idx->field_suffix.empty()) {
+              const auto ck = ResolveConcreteArrayKeyFromIndexExpr(
+                  *idx, fold_state, lc.iter_env, lc.array_sizes, &lc.vars, arr_vals);
+              if (ck.has_value() && !ck->empty()) {
+                if (const auto aeit = lc.array_elem_names.find(*ck);
+                    aeit != lc.array_elem_names.end()) {
+                  for (const std::string& en : aeit->second) {
+                    elems.push_back(lc.vars.at(en).node);
+                  }
+                  continue;
+                }
+                if (lc.state_refs != nullptr &&
+                    (lc.array_sizes.contains(*ck) || lc.req.array_values.contains(*ck))) {
+                  lc.state_refs->unsupported = true;
+                  return OkStatus();
+                }
+              } else if (!ck.has_value() && lc.state_refs != nullptr) {
+                lc.state_refs->unsupported = true;
+                return OkStatus();
+              }
             }
+            SVPP_ASSIGN_OR_RETURN(crave::NodePtr enode, LowerConstraintExpr(lc, *t));
+            elems.push_back(std::move(enode));
           }
           for (size_t a = 0; a < elems.size(); ++a) {
             for (size_t b = a + 1u; b < elems.size(); ++b) {

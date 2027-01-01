@@ -2,6 +2,8 @@ add_library(svpp_crave STATIC
   src/crave_solver.cpp
   src/crave_solve_phases.cpp
   src/crave_template_cache.cpp
+  src/crave_template_key.cpp
+  src/crave_const_fold.cpp
   src/crave_expr.cpp
   src/crave_loop.cpp
   src/crave_indexed_path.cpp

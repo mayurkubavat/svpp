@@ -88,6 +88,22 @@ namespace {
   return true;
 }
 
+[[nodiscard]] size_t LookupKeyedArrayLen(LowerContext& lc, const std::string& arr_name) noexcept {
+  if (const auto it = lc.array_sizes.find(arr_name); it != lc.array_sizes.end()) {
+    return it->second;
+  }
+  if (lc.state_refs != nullptr) {
+    if (lc.req.array_values.contains(arr_name)) {
+      lc.state_refs->unsupported = true;
+    }
+    return 0u;
+  }
+  if (const auto ait = lc.req.array_values.find(arr_name); ait != lc.req.array_values.end()) {
+    return ait->second.size();
+  }
+  return 0u;
+}
+
 [[nodiscard]] Result<crave::NodePtr> LowerLeafArraySize(LowerContext& lc,
                                                         const std::string& arr_key) {
   if (lc.array_size_vars != nullptr) {
@@ -95,7 +111,7 @@ namespace {
       return svit->second.node;
     }
   }
-  const size_t sz = LookupArrayLen(arr_key, lc.array_sizes, &lc.req.array_values);
+  const size_t sz = LookupKeyedArrayLen(lc, arr_key);
   return crave::NodePtr(new crave::Constant(static_cast<uint64_t>(sz), 32u, true));
 }
 
@@ -109,7 +125,7 @@ namespace {
   const ir::CIndexedPathHop& hop = node.outer_hops[hop_idx];
   const std::string hop_arr =
       cur_prefix.empty() ? hop.array_name : (cur_prefix + "." + hop.array_name);
-  const size_t hop_sz = LookupArrayLen(hop_arr, lc.array_sizes, &lc.req.array_values);
+  const size_t hop_sz = LookupKeyedArrayLen(lc, hop_arr);
   if (hop_sz == 0u || !hop.index) {
     return crave::NodePtr(new crave::Constant(0u, 32u, true));
   }
@@ -150,7 +166,7 @@ namespace {
                                                         const ir::CArrayIndexExpr& node) {
   const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
   const auto avit = lc.req.array_values.find(arr_key);
-  const size_t sz = LookupArrayLen(arr_key, lc.array_sizes, &lc.req.array_values);
+  const size_t sz = LookupKeyedArrayLen(lc, arr_key);
   if (sz == 0u || !node.index) {
     return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
   }
@@ -164,6 +180,10 @@ namespace {
       return vit->second.node;
     }
     if (lc.state_refs != nullptr) {
+      if (node.field_suffix.empty() && lc.array_sizes.contains(arr_key)) {
+        return lc.state_refs->GetOrCreateArrayElem(lc.vcon, lc.ctx, ename, arr_key, idx, ew,
+                                                   node.elem_signed);
+      }
       return lc.state_refs->GetOrCreate(lc.vcon, lc.ctx, ename, ew, node.elem_signed);
     }
     if (const auto sit = lc.req.state_values.find(ename); sit != lc.req.state_values.end()) {
@@ -208,7 +228,7 @@ namespace {
   const ir::CIndexedPathHop& hop = node.outer_hops[hop_idx];
   const std::string hop_arr =
       cur_prefix.empty() ? hop.array_name : (cur_prefix + "." + hop.array_name);
-  const size_t hop_sz = LookupArrayLen(hop_arr, lc.array_sizes, &lc.req.array_values);
+  const size_t hop_sz = LookupKeyedArrayLen(lc, hop_arr);
   if (hop_sz == 0u || !hop.index) {
     return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
   }
@@ -272,6 +292,18 @@ bool MatchOuterHopsFieldName(std::string_view fname, const std::vector<ir::CInde
   return pos == fname.size();
 }
 
+bool MatchSingleHopFieldName(std::string_view fname, std::string_view arr_name,
+                             std::string_view field_suffix) noexcept {
+  if (field_suffix.empty() || !fname.starts_with(arr_name)) {
+    return false;
+  }
+  size_t pos = arr_name.size();
+  if (!ConsumeElemIndexDigits(fname, pos) || pos >= fname.size() || fname[pos] != '.') {
+    return false;
+  }
+  return fname.substr(pos + 1u) == field_suffix;
+}
+
 std::optional<std::string> ResolveConcreteIndexedPath(
     const std::vector<ir::CIndexedPathHop>& hops,
     const std::unordered_map<std::string, Logic4>& state_values,
@@ -302,6 +334,38 @@ std::optional<std::string> ResolveConcreteIndexedPath(
   return cur;
 }
 
+std::optional<std::string> ResolveConcreteArrayKeyFromIndexExpr(
+    const ir::CArrayIndexExpr& node, const std::unordered_map<std::string, Logic4>& state_values,
+    const std::unordered_map<std::string, int64_t>& iter_env,
+    const std::unordered_map<std::string, size_t>& array_sizes,
+    const std::unordered_map<std::string, VarInfo>* active_vars,
+    const std::unordered_map<std::string, std::vector<Logic4>>* array_values) {
+  if (node.field_suffix.empty() || !node.index) {
+    return std::nullopt;
+  }
+  std::string arr_key = node.array_name;
+  if (!node.outer_hops.empty()) {
+    const auto p = ResolveConcreteIndexedPath(node.outer_hops, state_values, iter_env, array_sizes,
+                                              active_vars, array_values);
+    if (!p.has_value() || p->empty()) {
+      return p;
+    }
+    arr_key = *p;
+  }
+  const auto cidx = TryEvalConstI64(*node.index, state_values, iter_env, array_sizes, active_vars);
+  if (!cidx.has_value()) {
+    return std::nullopt;
+  }
+  const size_t sz = LookupArrayLen(arr_key, array_sizes, array_values);
+  if (*cidx < 0 || static_cast<size_t>(*cidx) >= sz) {
+    return std::string{};
+  }
+  std::string out = ArrayElemKey(arr_key, static_cast<size_t>(*cidx));
+  out.push_back('.');
+  out.append(node.field_suffix);
+  return out;
+}
+
 std::optional<size_t> TryEvalArraySizeConst(
     const ir::CArraySizeExpr& node, const std::unordered_map<std::string, Logic4>& state_values,
     const std::unordered_map<std::string, int64_t>& iter_env,
@@ -324,12 +388,18 @@ std::optional<size_t> TryEvalArraySizeConst(
   if (const auto it = array_sizes.find(*concrete); it != array_sizes.end()) {
     return it->second;
   }
-  return size_t{0};
+  return std::nullopt;
 }
 
 ForeachIterRange ResolveForeachItemRange(LowerContext& lc, const ir::ForeachConstraintItem& node) {
   if (node.outer_hops.empty()) {
     if (!node.array_name.starts_with("__fixed:") && !lc.array_sizes.contains(node.array_name)) {
+      if (lc.state_refs != nullptr) {
+        if (lc.req.array_values.contains(node.array_name)) {
+          lc.state_refs->unsupported = true;
+        }
+        return {};
+      }
       if (const auto avit = lc.req.array_values.find(node.array_name);
           avit != lc.req.array_values.end()) {
         return ForeachIterRange{.start = 0, .step = 1, .count = avit->second.size()};
@@ -338,8 +408,36 @@ ForeachIterRange ResolveForeachItemRange(LowerContext& lc, const ir::ForeachCons
     return ResolveForeachRange(node.array_name, lc.array_sizes);
   }
   if (lc.state_refs != nullptr) {
-    lc.state_refs->unsupported = true;
-    return {};
+    static const std::unordered_map<std::string, Logic4> kEmptyState;
+    std::string cur;
+    for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+      const std::string hop_arr = cur.empty() ? hop.array_name : (cur + "." + hop.array_name);
+      if (!lc.array_sizes.contains(hop_arr) && lc.req.array_values.contains(hop_arr)) {
+        lc.state_refs->unsupported = true;
+        return {};
+      }
+      if (!hop.index) {
+        lc.state_refs->unsupported = true;
+        return {};
+      }
+      const auto cidx =
+          TryEvalConstI64(*hop.index, kEmptyState, lc.iter_env, lc.array_sizes, &lc.vars);
+      if (!cidx.has_value()) {
+        lc.state_refs->unsupported = true;
+        return {};
+      }
+      const size_t hop_sz = LookupKeyedArrayLen(lc, hop_arr);
+      if (*cidx < 0 || static_cast<size_t>(*cidx) >= hop_sz) {
+        return {};
+      }
+      cur = ArrayElemKey(hop_arr, static_cast<size_t>(*cidx));
+      if (!hop.member_suffix.empty()) {
+        cur.push_back('.');
+        cur.append(hop.member_suffix);
+      }
+    }
+    const size_t sz = LookupKeyedArrayLen(lc, cur);
+    return ForeachIterRange{.start = 0, .step = 1, .count = sz};
   }
   const auto concrete = ResolveConcreteIndexedPath(node.outer_hops, lc.req.state_values,
                                                    lc.iter_env, lc.array_sizes, &lc.vars,
@@ -352,20 +450,11 @@ ForeachIterRange ResolveForeachItemRange(LowerContext& lc, const ir::ForeachCons
 }
 
 Result<crave::NodePtr> LowerIndexedPathArraySize(LowerContext& lc, const ir::CArraySizeExpr& node) {
-  if (lc.state_refs != nullptr) {
-    lc.state_refs->unsupported = true;
-    return crave::NodePtr(new crave::Constant(0u, 32u, true));
-  }
   return LowerIndexedSizeRec(lc, node, 0u, {});
 }
 
 Result<crave::NodePtr> LowerIndexedPathArrayIndex(LowerContext& lc,
                                                   const ir::CArrayIndexExpr& node) {
-  if (lc.state_refs != nullptr) {
-    lc.state_refs->unsupported = true;
-    const uint32_t ew = std::max<uint32_t>(1u, node.elem_width);
-    return crave::NodePtr(new crave::Constant(0u, ew, (ew > 1u) && node.elem_signed));
-  }
   return LowerIndexedElemRec(lc, node, 0u, {});
 }
 
@@ -376,13 +465,20 @@ const VarInfo* ResolveDistTargetVar(LowerContext& lc, const ir::ConstraintExpr& 
   }
   static const std::unordered_map<std::string, Logic4> kEmptyState;
   const auto& fold_state = (lc.state_refs != nullptr) ? kEmptyState : lc.req.state_values;
+  const auto* arr_vals = (lc.state_refs != nullptr) ? nullptr : &lc.req.array_values;
   if (const auto* szref = std::get_if<ir::CArraySizeExpr>(&target.node);
       szref != nullptr && lc.array_size_vars != nullptr) {
     std::string key = szref->array_name;
     if (!szref->outer_hops.empty()) {
       const auto p = ResolveConcreteIndexedPath(szref->outer_hops, fold_state, lc.iter_env,
-                                                lc.array_sizes, &lc.vars, &lc.req.array_values);
-      if (!p.has_value() || p->empty()) {
+                                                lc.array_sizes, &lc.vars, arr_vals);
+      if (!p.has_value()) {
+        if (lc.state_refs != nullptr) {
+          lc.state_refs->unsupported = true;
+        }
+        return nullptr;
+      }
+      if (p->empty()) {
         return nullptr;
       }
       key = *p;
@@ -398,18 +494,30 @@ const VarInfo* ResolveDistTargetVar(LowerContext& lc, const ir::ConstraintExpr& 
     std::string arr_key = idxref->array_name;
     if (!idxref->outer_hops.empty()) {
       const auto p = ResolveConcreteIndexedPath(idxref->outer_hops, fold_state, lc.iter_env,
-                                                lc.array_sizes, &lc.vars, &lc.req.array_values);
-      if (!p.has_value() || p->empty()) {
+                                                lc.array_sizes, &lc.vars, arr_vals);
+      if (!p.has_value()) {
+        if (lc.state_refs != nullptr) {
+          lc.state_refs->unsupported = true;
+        }
+        return nullptr;
+      }
+      if (p->empty()) {
         return nullptr;
       }
       arr_key = *p;
     }
     const auto cidx =
         TryEvalConstI64(*idxref->index, fold_state, lc.iter_env, lc.array_sizes, &lc.vars);
-    if (!cidx.has_value() || *cidx < 0) {
+    if (!cidx.has_value()) {
+      if (lc.state_refs != nullptr) {
+        lc.state_refs->unsupported = true;
+      }
       return nullptr;
     }
-    const size_t sz = LookupArrayLen(arr_key, lc.array_sizes, &lc.req.array_values);
+    if (*cidx < 0) {
+      return nullptr;
+    }
+    const size_t sz = LookupKeyedArrayLen(lc, arr_key);
     if (static_cast<size_t>(*cidx) >= sz) {
       return nullptr;
     }
@@ -510,10 +618,8 @@ void CollectExprNonSizeRefs(const ir::ConstraintExpr& expr, std::unordered_set<s
               sub(hop.index);
             }
           } else if (!node.field_suffix.empty() && candidate_names != nullptr) {
-            const std::string pfx = node.array_name + "__elem_";
-            const std::string sfx = "." + node.field_suffix;
             for (const std::string& cand : *candidate_names) {
-              if (cand.starts_with(pfx) && cand.ends_with(sfx)) {
+              if (MatchSingleHopFieldName(cand, node.array_name, node.field_suffix)) {
                 out.insert(cand);
               }
             }

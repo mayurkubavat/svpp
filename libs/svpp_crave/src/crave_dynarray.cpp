@@ -40,10 +40,57 @@ constexpr uint32_t kDefaultDynArraySizeCap = 256u;
 /// @brief Absolute upper bound preventing pathological solver blow-up on huge size constants.
 constexpr uint32_t kHardDynArraySizeCap = 4096u;
 
+[[nodiscard]] bool ExprRefsDynArraySize(const ir::ConstraintExpr* e,
+                                        const std::unordered_set<std::string>& dyn_arrays) {
+  if (e == nullptr) {
+    return false;
+  }
+  auto rec = [&](const ir::ConstraintExprPtr& p) { return ExprRefsDynArraySize(p.get(), dyn_arrays); };
+  return std::visit(
+      [&](const auto& sn) -> bool {
+        using ST = std::decay_t<decltype(sn)>;
+        if constexpr (std::is_same_v<ST, ir::CArraySizeExpr>) {
+          if (dyn_arrays.contains(sn.array_name)) {
+            return true;
+          }
+          for (const std::string& d : dyn_arrays) {
+            if (!sn.outer_hops.empty() && MatchOuterHopsFieldName(d, sn.outer_hops)) {
+              return true;
+            }
+          }
+          return false;
+        } else if constexpr (std::is_same_v<ST, ir::CUnaryExpr> ||
+                             std::is_same_v<ST, ir::CCastExpr>) {
+          return rec(sn.operand);
+        } else if constexpr (std::is_same_v<ST, ir::CBinaryExpr>) {
+          return rec(sn.lhs) || rec(sn.rhs);
+        } else if constexpr (std::is_same_v<ST, ir::CTernaryExpr>) {
+          return rec(sn.cond) || rec(sn.then_expr) || rec(sn.else_expr);
+        } else if constexpr (std::is_same_v<ST, ir::CSliceExpr>) {
+          return rec(sn.base);
+        } else if constexpr (std::is_same_v<ST, ir::CSysFuncExpr>) {
+          return rec(sn.arg);
+        } else if constexpr (std::is_same_v<ST, ir::CInsideExpr>) {
+          return rec(sn.value) || std::ranges::any_of(sn.ranges, [&](const ir::CInsideRange& r) {
+                   return rec(r.low) || rec(r.high);
+                 });
+        } else if constexpr (std::is_same_v<ST, ir::CLoopFoldExpr>) {
+          return rec(sn.init_expr) || rec(sn.limit_expr) || rec(sn.step_expr) || rec(sn.init_acc) ||
+                 rec(sn.body_expr);
+        } else {
+          return false;
+        }
+      },
+      e->node);
+}
+
 /// @brief Returns `true` if `expr` indexes or reduces elements of any dynamic array in
 /// `dyn_arrays`.
 [[nodiscard]] bool ExprRefsDynArrayElem(const ir::ConstraintExpr& expr,
                                         const std::unordered_set<std::string>& dyn_arrays) {
+  auto rec = [&](const ir::ConstraintExprPtr& p) {
+    return p && ExprRefsDynArrayElem(*p, dyn_arrays);
+  };
   return std::visit(
       [&](const auto& node) -> bool {
         using T = std::decay_t<decltype(node)>;
@@ -53,108 +100,51 @@ constexpr uint32_t kHardDynArraySizeCap = 4096u;
           }
           if (!node.outer_hops.empty()) {
             for (const std::string& d : dyn_arrays) {
-              if (MatchOuterHopsFieldName(d, node.outer_hops)) {
+              if (MatchOuterHopsFieldName(d, node.outer_hops, node.field_suffix)) {
                 return true;
               }
             }
             for (const ir::CIndexedPathHop& hop : node.outer_hops) {
-              if (hop.index && ExprRefsDynArrayElem(*hop.index, dyn_arrays)) {
+              if (rec(hop.index)) {
+                return true;
+              }
+            }
+          } else if (!node.field_suffix.empty()) {
+            for (const std::string& d : dyn_arrays) {
+              if (MatchSingleHopFieldName(d, node.array_name, node.field_suffix)) {
                 return true;
               }
             }
           }
-          return node.index && ExprRefsDynArrayElem(*node.index, dyn_arrays);
+          return rec(node.index);
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
-          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
-            if (hop.index && ExprRefsDynArrayElem(*hop.index, dyn_arrays)) {
-              return true;
-            }
-          }
-          return false;
+          return std::ranges::any_of(node.outer_hops,
+                                     [&](const ir::CIndexedPathHop& hop) { return rec(hop.index); });
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
-          if (dyn_arrays.contains(node.array_name)) {
-            return true;
-          }
-          return node.with_expr && ExprRefsDynArrayElem(*node.with_expr, dyn_arrays);
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
-          return node.operand && ExprRefsDynArrayElem(*node.operand, dyn_arrays);
+          return dyn_arrays.contains(node.array_name) || rec(node.with_expr);
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> ||
+                             std::is_same_v<T, ir::CCastExpr>) {
+          return rec(node.operand);
         } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          return (node.lhs && ExprRefsDynArrayElem(*node.lhs, dyn_arrays)) ||
-                 (node.rhs && ExprRefsDynArrayElem(*node.rhs, dyn_arrays));
+          return rec(node.lhs) || rec(node.rhs);
         } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          return (node.cond && ExprRefsDynArrayElem(*node.cond, dyn_arrays)) ||
-                 (node.then_expr && ExprRefsDynArrayElem(*node.then_expr, dyn_arrays)) ||
-                 (node.else_expr && ExprRefsDynArrayElem(*node.else_expr, dyn_arrays));
+          return rec(node.cond) || rec(node.then_expr) || rec(node.else_expr);
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
-          return node.base && ExprRefsDynArrayElem(*node.base, dyn_arrays);
-        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
-          return node.operand && ExprRefsDynArrayElem(*node.operand, dyn_arrays);
+          return rec(node.base);
         } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
-          return node.arg && ExprRefsDynArrayElem(*node.arg, dyn_arrays);
+          return rec(node.arg);
         } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
-          if (node.value && ExprRefsDynArrayElem(*node.value, dyn_arrays)) {
-            return true;
-          }
-          for (const ir::CInsideRange& r : node.ranges) {
-            if ((r.low && ExprRefsDynArrayElem(*r.low, dyn_arrays)) ||
-                (r.high && ExprRefsDynArrayElem(*r.high, dyn_arrays))) {
-              return true;
-            }
-          }
-          return false;
+          return rec(node.value) || std::ranges::any_of(node.ranges, [&](const ir::CInsideRange& r) {
+                   return rec(r.low) || rec(r.high);
+                 });
         } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
-          auto refs_dyn_size = [&](auto&& self, const ir::ConstraintExpr* e) -> bool {
-            if (e == nullptr) {
-              return false;
-            }
-            return std::visit(
-                [&](const auto& sn) -> bool {
-                  using ST = std::decay_t<decltype(sn)>;
-                  if constexpr (std::is_same_v<ST, ir::CArraySizeExpr>) {
-                    return dyn_arrays.contains(sn.array_name);
-                  } else if constexpr (std::is_same_v<ST, ir::CUnaryExpr>) {
-                    return self(self, sn.operand.get());
-                  } else if constexpr (std::is_same_v<ST, ir::CBinaryExpr>) {
-                    return self(self, sn.lhs.get()) || self(self, sn.rhs.get());
-                  } else if constexpr (std::is_same_v<ST, ir::CTernaryExpr>) {
-                    return self(self, sn.cond.get()) || self(self, sn.then_expr.get()) ||
-                           self(self, sn.else_expr.get());
-                  } else if constexpr (std::is_same_v<ST, ir::CSliceExpr>) {
-                    return self(self, sn.base.get());
-                  } else if constexpr (std::is_same_v<ST, ir::CCastExpr>) {
-                    return self(self, sn.operand.get());
-                  } else if constexpr (std::is_same_v<ST, ir::CSysFuncExpr>) {
-                    return self(self, sn.arg.get());
-                  } else if constexpr (std::is_same_v<ST, ir::CInsideExpr>) {
-                    if (self(self, sn.value.get())) {
-                      return true;
-                    }
-                    for (const ir::CInsideRange& r : sn.ranges) {
-                      if (self(self, r.low.get()) || self(self, r.high.get())) {
-                        return true;
-                      }
-                    }
-                    return false;
-                  } else if constexpr (std::is_same_v<ST, ir::CLoopFoldExpr>) {
-                    return self(self, sn.init_expr.get()) || self(self, sn.limit_expr.get()) ||
-                           self(self, sn.step_expr.get()) || self(self, sn.init_acc.get()) ||
-                           self(self, sn.body_expr.get());
-                  } else {
-                    return false;
-                  }
-                },
-                e->node);
-          };
-          if (refs_dyn_size(refs_dyn_size, node.init_expr.get()) ||
-              refs_dyn_size(refs_dyn_size, node.limit_expr.get()) ||
-              refs_dyn_size(refs_dyn_size, node.step_expr.get())) {
+          if (ExprRefsDynArraySize(node.init_expr.get(), dyn_arrays) ||
+              ExprRefsDynArraySize(node.limit_expr.get(), dyn_arrays) ||
+              ExprRefsDynArraySize(node.step_expr.get(), dyn_arrays)) {
             return true;
           }
-          return (node.init_expr && ExprRefsDynArrayElem(*node.init_expr, dyn_arrays)) ||
-                 (node.limit_expr && ExprRefsDynArrayElem(*node.limit_expr, dyn_arrays)) ||
-                 (node.step_expr && ExprRefsDynArrayElem(*node.step_expr, dyn_arrays)) ||
-                 (node.init_acc && ExprRefsDynArrayElem(*node.init_acc, dyn_arrays)) ||
-                 (node.body_expr && ExprRefsDynArrayElem(*node.body_expr, dyn_arrays));
+          return rec(node.init_expr) || rec(node.limit_expr) || rec(node.step_expr) ||
+                 rec(node.init_acc) || rec(node.body_expr);
         } else {
           return false;
         }
@@ -169,9 +159,73 @@ struct SizeScopeEntry {
   uint32_t max_const = 0u;
 };
 
+/// @brief Context for concrete outer-loop and `outer_hops` resolution during Phase-1 size discovery.
+struct SizeScopeContext {
+  const std::unordered_set<std::string>* candidate_dyn_arrays = nullptr;
+  std::unordered_map<std::string, Logic4> non_rand_state;
+  std::unordered_map<std::string, size_t> array_sizes;
+  const std::unordered_map<std::string, std::vector<Logic4>>* array_values = nullptr;
+  std::unordered_map<std::string, int64_t> iter_env;
+};
+
+/// @brief Builds `SizeScopeContext` excluding active `rand`/`randc` scalars from `non_rand_state`
+/// so constant folding never freezes active random variables.
+[[nodiscard]] SizeScopeContext BuildSizeScopeContext(
+    const std::vector<ir::RandFieldDecl>& fields, const sim::SolveRequest& req,
+    const std::unordered_set<std::string>& candidate_dyn_arrays) {
+  SizeScopeContext sctx;
+  sctx.candidate_dyn_arrays = &candidate_dyn_arrays;
+  sctx.array_values = &req.array_values;
+
+  std::unordered_set<std::string> active_rand_scalars;
+  std::unordered_map<std::string_view, size_t> last_idx;
+  last_idx.reserve(fields.size());
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    last_idx[fields[i].name] = i;
+  }
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    if (last_idx[fields[i].name] != i) {
+      continue;
+    }
+    const ir::RandFieldDecl& f = fields[i];
+    bool effective_rand = (f.qual != ir::RandQualifier::kNone);
+    if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
+      effective_rand = effective_rand && mit->second;
+    }
+    if (f.is_array) {
+      if (!candidate_dyn_arrays.contains(f.name)) {
+        size_t len = f.fixed_array_size;
+        if (const auto ait = req.array_values.find(f.name);
+            ait != req.array_values.end() && !ait->second.empty()) {
+          len = ait->second.size();
+        }
+        sctx.array_sizes.emplace(f.name, len);
+      }
+    } else if (effective_rand) {
+      active_rand_scalars.insert(f.name);
+    }
+  }
+  for (const auto& [k, v] : req.array_values) {
+    if (!candidate_dyn_arrays.contains(k) && !sctx.array_sizes.contains(k)) {
+      sctx.array_sizes.emplace(k, v.size());
+    }
+  }
+  for (const auto& [k, v] : req.state_values) {
+    if (!active_rand_scalars.contains(k)) {
+      sctx.non_rand_state.emplace(k, v);
+    }
+  }
+  return sctx;
+}
+
 /// @brief Walks `expr` collecting `.size()` refs, scalar variable refs, and bounded constants.
 void CollectSizeScopeExpr(const ir::ConstraintExpr& expr, SizeScopeEntry& out,
-                          const std::unordered_set<std::string>* candidate_dyn_arrays) {
+                          const SizeScopeContext& sctx) {
+  auto sub = [&](const ir::ConstraintExprPtr& p) {
+    if (p) {
+      CollectSizeScopeExpr(*p, out, sctx);
+    }
+  };
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
@@ -180,163 +234,222 @@ void CollectSizeScopeExpr(const ir::ConstraintExpr& expr, SizeScopeEntry& out,
             out.max_const = std::max<uint32_t>(out.max_const, static_cast<uint32_t>(*u));
           }
         } else if constexpr (std::is_same_v<T, ir::CVarRefExpr>) {
-          out.scalar_vars.insert(node.name);
+          if (const auto iit = sctx.iter_env.find(node.name); iit != sctx.iter_env.end()) {
+            if (iit->second >= 0 && static_cast<uint64_t>(iit->second) <= kHardDynArraySizeCap) {
+              out.max_const = std::max<uint32_t>(out.max_const, static_cast<uint32_t>(iit->second));
+            }
+          } else {
+            out.scalar_vars.insert(node.name);
+          }
         } else if constexpr (std::is_same_v<T, ir::CArraySizeExpr>) {
           if (node.outer_hops.empty()) {
             out.size_arrays.insert(node.array_name);
           } else {
-            if (candidate_dyn_arrays != nullptr) {
-              for (const std::string& cand : *candidate_dyn_arrays) {
+            const auto concrete = ResolveConcreteIndexedPath(node.outer_hops, sctx.non_rand_state,
+                                                             sctx.iter_env, sctx.array_sizes,
+                                                             nullptr, sctx.array_values);
+            if (concrete.has_value()) {
+              if (!concrete->empty()) {
+                out.size_arrays.insert(*concrete);
+              }
+            } else if (sctx.candidate_dyn_arrays != nullptr) {
+              for (const std::string& cand : *sctx.candidate_dyn_arrays) {
                 if (MatchOuterHopsFieldName(cand, node.outer_hops)) {
                   out.size_arrays.insert(cand);
                 }
               }
             }
             for (const ir::CIndexedPathHop& hop : node.outer_hops) {
-              if (hop.index) {
-                CollectSizeScopeExpr(*hop.index, out, candidate_dyn_arrays);
-              }
+              sub(hop.index);
             }
           }
         } else if constexpr (std::is_same_v<T, ir::CArrayReduceExpr>) {
           out.scalar_vars.insert(node.array_name);
-          if (node.with_expr) {
-            CollectSizeScopeExpr(*node.with_expr, out, candidate_dyn_arrays);
-          }
+          sub(node.with_expr);
         } else if constexpr (std::is_same_v<T, ir::CArrayIndexExpr>) {
           out.scalar_vars.insert(node.array_name);
-          if (node.index) {
-            CollectSizeScopeExpr(*node.index, out, candidate_dyn_arrays);
+          if (!node.field_suffix.empty()) {
+            if (const auto ck = ResolveConcreteArrayKeyFromIndexExpr(
+                    node, sctx.non_rand_state, sctx.iter_env, sctx.array_sizes, nullptr,
+                    sctx.array_values);
+                ck.has_value() && !ck->empty()) {
+              out.scalar_vars.insert(*ck);
+            }
           }
+          sub(node.index);
           for (const ir::CIndexedPathHop& hop : node.outer_hops) {
-            if (hop.index) {
-              CollectSizeScopeExpr(*hop.index, out, candidate_dyn_arrays);
-            }
+            sub(hop.index);
           }
-        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr>) {
-          if (node.operand) {
-            CollectSizeScopeExpr(*node.operand, out, candidate_dyn_arrays);
-          }
+        } else if constexpr (std::is_same_v<T, ir::CUnaryExpr> ||
+                             std::is_same_v<T, ir::CCastExpr>) {
+          sub(node.operand);
         } else if constexpr (std::is_same_v<T, ir::CBinaryExpr>) {
-          if (node.lhs) {
-            CollectSizeScopeExpr(*node.lhs, out, candidate_dyn_arrays);
-          }
-          if (node.rhs) {
-            CollectSizeScopeExpr(*node.rhs, out, candidate_dyn_arrays);
-          }
+          sub(node.lhs);
+          sub(node.rhs);
         } else if constexpr (std::is_same_v<T, ir::CTernaryExpr>) {
-          if (node.cond) {
-            CollectSizeScopeExpr(*node.cond, out, candidate_dyn_arrays);
-          }
-          if (node.then_expr) {
-            CollectSizeScopeExpr(*node.then_expr, out, candidate_dyn_arrays);
-          }
-          if (node.else_expr) {
-            CollectSizeScopeExpr(*node.else_expr, out, candidate_dyn_arrays);
-          }
+          sub(node.cond);
+          sub(node.then_expr);
+          sub(node.else_expr);
         } else if constexpr (std::is_same_v<T, ir::CSliceExpr>) {
-          if (node.base) {
-            CollectSizeScopeExpr(*node.base, out, candidate_dyn_arrays);
-          }
-        } else if constexpr (std::is_same_v<T, ir::CCastExpr>) {
-          if (node.operand) {
-            CollectSizeScopeExpr(*node.operand, out, candidate_dyn_arrays);
-          }
+          sub(node.base);
         } else if constexpr (std::is_same_v<T, ir::CSysFuncExpr>) {
-          if (node.arg) {
-            CollectSizeScopeExpr(*node.arg, out, candidate_dyn_arrays);
-          }
+          sub(node.arg);
         } else if constexpr (std::is_same_v<T, ir::CInsideExpr>) {
-          if (node.value) {
-            CollectSizeScopeExpr(*node.value, out, candidate_dyn_arrays);
-          }
+          sub(node.value);
           for (const ir::CInsideRange& r : node.ranges) {
-            if (r.low) {
-              CollectSizeScopeExpr(*r.low, out, candidate_dyn_arrays);
-            }
-            if (r.high) {
-              CollectSizeScopeExpr(*r.high, out, candidate_dyn_arrays);
-            }
+            sub(r.low);
+            sub(r.high);
           }
         } else if constexpr (std::is_same_v<T, ir::CLoopFoldExpr>) {
-          if (node.init_expr) {
-            CollectSizeScopeExpr(*node.init_expr, out, candidate_dyn_arrays);
-          }
-          if (node.limit_expr) {
-            CollectSizeScopeExpr(*node.limit_expr, out, candidate_dyn_arrays);
-          }
-          if (node.step_expr) {
-            CollectSizeScopeExpr(*node.step_expr, out, candidate_dyn_arrays);
-          }
-          if (node.init_acc) {
-            CollectSizeScopeExpr(*node.init_acc, out, candidate_dyn_arrays);
-          }
-          if (node.body_expr) {
-            CollectSizeScopeExpr(*node.body_expr, out, candidate_dyn_arrays);
-          }
+          sub(node.init_expr);
+          sub(node.limit_expr);
+          sub(node.step_expr);
+          sub(node.init_acc);
+          sub(node.body_expr);
         }
       },
       expr.node);
 }
 
-/// @brief Flattens a constraint item into atomic `SizeScopeEntry` records (preserving guard deps).
+/// @brief Flattens a constraint item into atomic `SizeScopeEntry` records (preserving guard deps
+/// and unrolling concrete outer `foreach` loops so `outer_hops` `.size()` targets resolve
+/// precisely).
 void CollectSizeScopeItem(const ir::ConstraintItem& item, const SizeScopeEntry& guard_ctx,
-                          std::vector<SizeScopeEntry>& out_entries,
-                          const std::unordered_set<std::string>* candidate_dyn_arrays) {
+                          std::vector<SizeScopeEntry>& out_entries, SizeScopeContext& sctx) {
   std::visit(
       [&](const auto& node) {
         using T = std::decay_t<decltype(node)>;
         if constexpr (std::is_same_v<T, ir::ConstraintExprItem>) {
           SizeScopeEntry e = guard_ctx;
           if (node.expr) {
-            CollectSizeScopeExpr(*node.expr, e, candidate_dyn_arrays);
+            CollectSizeScopeExpr(*node.expr, e, sctx);
           }
           out_entries.push_back(std::move(e));
         } else if constexpr (std::is_same_v<T, ir::DistConstraintItem>) {
           SizeScopeEntry e = guard_ctx;
           if (node.target) {
-            CollectSizeScopeExpr(*node.target, e, candidate_dyn_arrays);
+            CollectSizeScopeExpr(*node.target, e, sctx);
           }
           for (const ir::DistItemIR& di : node.items) {
             if (di.low) {
-              CollectSizeScopeExpr(*di.low, e, candidate_dyn_arrays);
+              CollectSizeScopeExpr(*di.low, e, sctx);
             }
             if (di.high) {
-              CollectSizeScopeExpr(*di.high, e, candidate_dyn_arrays);
+              CollectSizeScopeExpr(*di.high, e, sctx);
             }
             if (di.weight) {
-              CollectSizeScopeExpr(*di.weight, e, candidate_dyn_arrays);
+              CollectSizeScopeExpr(*di.weight, e, sctx);
             }
           }
           out_entries.push_back(std::move(e));
         } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem>) {
+          if (node.cond) {
+            if (const auto cv = TryEvalConstI64(*node.cond, sctx.non_rand_state, sctx.iter_env,
+                                                sctx.array_sizes);
+                cv.has_value()) {
+              if (*cv != 0) {
+                for (const ir::ConstraintItem& sub : node.body) {
+                  CollectSizeScopeItem(sub, guard_ctx, out_entries, sctx);
+                }
+              }
+              return;
+            }
+          }
           SizeScopeEntry next_g = guard_ctx;
           if (node.cond) {
-            CollectSizeScopeExpr(*node.cond, next_g, candidate_dyn_arrays);
+            CollectSizeScopeExpr(*node.cond, next_g, sctx);
           }
           for (const ir::ConstraintItem& sub : node.body) {
-            CollectSizeScopeItem(sub, next_g, out_entries, candidate_dyn_arrays);
+            CollectSizeScopeItem(sub, next_g, out_entries, sctx);
           }
         } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
+          if (node.cond) {
+            if (const auto cv = TryEvalConstI64(*node.cond, sctx.non_rand_state, sctx.iter_env,
+                                                sctx.array_sizes);
+                cv.has_value()) {
+              const auto& taken = (*cv != 0) ? node.then_body : node.else_body;
+              for (const ir::ConstraintItem& sub : taken) {
+                CollectSizeScopeItem(sub, guard_ctx, out_entries, sctx);
+              }
+              return;
+            }
+          }
           SizeScopeEntry next_g = guard_ctx;
           if (node.cond) {
-            CollectSizeScopeExpr(*node.cond, next_g, candidate_dyn_arrays);
+            CollectSizeScopeExpr(*node.cond, next_g, sctx);
           }
           for (const ir::ConstraintItem& sub : node.then_body) {
-            CollectSizeScopeItem(sub, next_g, out_entries, candidate_dyn_arrays);
+            CollectSizeScopeItem(sub, next_g, out_entries, sctx);
           }
           for (const ir::ConstraintItem& sub : node.else_body) {
-            CollectSizeScopeItem(sub, next_g, out_entries, candidate_dyn_arrays);
+            CollectSizeScopeItem(sub, next_g, out_entries, sctx);
           }
         } else if constexpr (std::is_same_v<T, ir::ForeachConstraintItem>) {
-          for (const ir::ConstraintItem& sub : node.body) {
-            CollectSizeScopeItem(sub, guard_ctx, out_entries, candidate_dyn_arrays);
+          SizeScopeEntry loop_guard = guard_ctx;
+          for (const ir::CIndexedPathHop& hop : node.outer_hops) {
+            if (hop.index) {
+              CollectSizeScopeExpr(*hop.index, loop_guard, sctx);
+            }
           }
+          std::optional<ForeachIterRange> concrete_rng;
+          if (node.outer_hops.empty()) {
+            if (node.array_name.starts_with("__fixed:")) {
+              concrete_rng = ResolveForeachRange(node.array_name, sctx.array_sizes);
+            } else if (sctx.candidate_dyn_arrays == nullptr ||
+                       !sctx.candidate_dyn_arrays->contains(node.array_name)) {
+              if (const auto it = sctx.array_sizes.find(node.array_name);
+                  it != sctx.array_sizes.end()) {
+                concrete_rng = ForeachIterRange{.start = 0, .step = 1, .count = it->second};
+              }
+            }
+          } else {
+            const auto p = ResolveConcreteIndexedPath(node.outer_hops, sctx.non_rand_state,
+                                                      sctx.iter_env, sctx.array_sizes, nullptr,
+                                                      sctx.array_values);
+            if (p.has_value()) {
+              if (p->empty()) {
+                return;
+              }
+              if (sctx.candidate_dyn_arrays == nullptr || !sctx.candidate_dyn_arrays->contains(*p)) {
+                const size_t sz = sctx.array_sizes.contains(*p) ? sctx.array_sizes.at(*p) : 0u;
+                concrete_rng = ForeachIterRange{.start = 0, .step = 1, .count = sz};
+              }
+            }
+          }
+          const auto saved_iter = sctx.iter_env;
+          if (concrete_rng.has_value() && concrete_rng->count <= kHardDynArraySizeCap) {
+            for (size_t i = 0u; i < concrete_rng->count; ++i) {
+              if (!node.iter_var.empty()) {
+                sctx.iter_env[node.iter_var] =
+                    concrete_rng->start + static_cast<int64_t>(i) * concrete_rng->step;
+              }
+              for (const ir::ConstraintItem& sub : node.body) {
+                CollectSizeScopeItem(sub, loop_guard, out_entries, sctx);
+              }
+            }
+          } else {
+            std::optional<Logic4> shadowed_state;
+            if (!node.iter_var.empty()) {
+              sctx.iter_env.erase(node.iter_var);
+              if (const auto sit = sctx.non_rand_state.find(node.iter_var);
+                  sit != sctx.non_rand_state.end()) {
+                shadowed_state = sit->second;
+                sctx.non_rand_state.erase(sit);
+              }
+            }
+            for (const ir::ConstraintItem& sub : node.body) {
+              CollectSizeScopeItem(sub, loop_guard, out_entries, sctx);
+            }
+            if (shadowed_state.has_value()) {
+              sctx.non_rand_state.insert_or_assign(node.iter_var, std::move(*shadowed_state));
+            }
+          }
+          sctx.iter_env = saved_iter;
         } else if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
           SizeScopeEntry e = guard_ctx;
           for (const ir::ConstraintExprPtr& t : node.targets) {
             if (t) {
-              CollectSizeScopeExpr(*t, e, candidate_dyn_arrays);
+              CollectSizeScopeExpr(*t, e, sctx);
             }
           }
           out_entries.push_back(std::move(e));
@@ -344,18 +457,29 @@ void CollectSizeScopeItem(const ir::ConstraintItem& item, const SizeScopeEntry& 
           SizeScopeEntry e = guard_ctx;
           for (const ir::ConstraintExprPtr& ex : node.before_exprs) {
             if (ex) {
-              CollectSizeScopeExpr(*ex, e, candidate_dyn_arrays);
+              CollectSizeScopeExpr(*ex, e, sctx);
             }
           }
           for (const ir::ConstraintExprPtr& ex : node.after_exprs) {
             if (ex) {
-              CollectSizeScopeExpr(*ex, e, candidate_dyn_arrays);
+              CollectSizeScopeExpr(*ex, e, sctx);
             }
           }
           out_entries.push_back(std::move(e));
         }
       },
       item.node);
+}
+
+[[nodiscard]] std::optional<bool> ConstCondTruthLocal(const crave::NodePtr& n) noexcept {
+  if (!n) {
+    return std::nullopt;
+  }
+  const auto* c = dynamic_cast<const crave::Constant*>(n.get());
+  if (c == nullptr || c->bitsize() > 64u) {
+    return std::nullopt;
+  }
+  return c->isBool() ? (c->value() != 0u) : ((c->value() & MaskForWidth(c->bitsize())) != 0u);
 }
 
 }  // namespace
@@ -379,6 +503,7 @@ std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
   if (candidate_dyn.empty()) {
     return {};
   }
+  SizeScopeContext sctx = BuildSizeScopeContext(fields, req, candidate_dyn);
   std::vector<SizeScopeEntry> entries;
   const SizeScopeEntry empty_guard;
   for (const ir::ConstraintBlockIR* blk : blocks) {
@@ -386,7 +511,7 @@ std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
       continue;
     }
     for (const ir::ConstraintItem& item : blk->items) {
-      CollectSizeScopeItem(item, empty_guard, entries, &candidate_dyn);
+      CollectSizeScopeItem(item, empty_guard, entries, sctx);
     }
   }
   std::unordered_set<std::string> result;
@@ -401,9 +526,10 @@ std::unordered_set<std::string> CollectSizeConstrainedDynArrays(
 }
 
 std::unordered_map<std::string, uint32_t> ComputeDynArraySizeCaps(
+    const std::vector<ir::RandFieldDecl>& fields,
     const std::vector<const ir::ConstraintBlockIR*>& blocks,
-    const std::unordered_set<std::string>& dyn_arrays,
-    const std::unordered_map<std::string, Logic4>& state_values) {
+    const std::unordered_set<std::string>& dyn_arrays, const sim::SolveRequest& req) {
+  SizeScopeContext sctx = BuildSizeScopeContext(fields, req, dyn_arrays);
   std::vector<SizeScopeEntry> entries;
   const SizeScopeEntry empty_guard;
   for (const ir::ConstraintBlockIR* blk : blocks) {
@@ -411,9 +537,11 @@ std::unordered_map<std::string, uint32_t> ComputeDynArraySizeCaps(
       continue;
     }
     for (const ir::ConstraintItem& item : blk->items) {
-      CollectSizeScopeItem(item, empty_guard, entries, &dyn_arrays);
+      CollectSizeScopeItem(item, empty_guard, entries, sctx);
     }
   }
+
+  const auto& state_values = req.state_values;
 
   std::unordered_map<std::string, uint32_t> caps;
   caps.reserve(dyn_arrays.size());
@@ -533,6 +661,16 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
             return OkStatus();
           }
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr cond, LowerConstraintExpr(lc, *node.cond));
+          if (const auto ct = ConstCondTruthLocal(cond); ct.has_value()) {
+            if (!*ct) {
+              return OkStatus();
+            }
+            for (const ir::ConstraintItem& sub : node.body) {
+              SVPP_RETURN_IF_ERROR(
+                  EmitPhase1ConstraintItem(lc, bname, sub, guard, block_soft, dyn_arrays));
+            }
+            return OkStatus();
+          }
           crave::NodePtr combined =
               guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, cond)) : cond;
           for (const ir::ConstraintItem& sub : node.body) {
@@ -545,6 +683,14 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
             return OkStatus();
           }
           SVPP_ASSIGN_OR_RETURN(crave::NodePtr cond, LowerConstraintExpr(lc, *node.cond));
+          if (const auto ct = ConstCondTruthLocal(cond); ct.has_value()) {
+            const auto& taken = *ct ? node.then_body : node.else_body;
+            for (const ir::ConstraintItem& sub : taken) {
+              SVPP_RETURN_IF_ERROR(
+                  EmitPhase1ConstraintItem(lc, bname, sub, guard, block_soft, dyn_arrays));
+            }
+            return OkStatus();
+          }
           crave::NodePtr then_g =
               guard ? crave::NodePtr(new crave::LogicalAndOpr(guard, cond)) : cond;
           for (const ir::ConstraintItem& sub : node.then_body) {
@@ -568,14 +714,25 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
             if (!t) {
               continue;
             }
-            if (ExprRefsDynArrayElem(*t, dyn_arrays)) {
-              touches_dyn = true;
-              continue;
-            }
             if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node);
                 vr != nullptr && dyn_arrays.contains(vr->name)) {
               touches_dyn = true;
               dyn_targets.push_back(vr->name);
+              continue;
+            }
+            if (const auto* idx = std::get_if<ir::CArrayIndexExpr>(&t->node);
+                idx != nullptr && !idx->field_suffix.empty()) {
+              const auto ck = ResolveConcreteArrayKeyFromIndexExpr(
+                  *idx, lc.req.state_values, lc.iter_env, lc.array_sizes, &lc.vars,
+                  &lc.req.array_values);
+              if (ck.has_value() && !ck->empty() && dyn_arrays.contains(*ck)) {
+                touches_dyn = true;
+                dyn_targets.push_back(*ck);
+                continue;
+              }
+            }
+            if (ExprRefsDynArrayElem(*t, dyn_arrays)) {
+              touches_dyn = true;
             }
           }
           if (!touches_dyn) {
@@ -635,135 +792,6 @@ Status EmitPhase1ConstraintItem(LowerContext& lc, const std::string& bname,
         }
       },
       item.node);
-}
-
-namespace {
-
-[[nodiscard]] const crave::Constant* AsIntConst64Local(const crave::NodePtr& n) noexcept {
-  if (!n) {
-    return nullptr;
-  }
-  const auto* c = dynamic_cast<const crave::Constant*>(n.get());
-  return (c != nullptr && !c->isBool() && c->bitsize() >= 1u && c->bitsize() <= 64u) ? c : nullptr;
-}
-
-[[nodiscard]] std::optional<bool> AsConstBoolTruthLocal(const crave::NodePtr& n) noexcept {
-  if (!n) {
-    return std::nullopt;
-  }
-  const auto* c = dynamic_cast<const crave::Constant*>(n.get());
-  if (c == nullptr || c->bitsize() > 64u) {
-    return std::nullopt;
-  }
-  return c->isBool() ? (c->value() != 0u) : ((c->value() & MaskForWidth(c->bitsize())) != 0u);
-}
-
-[[nodiscard]] WideInt128 ConstSignedVal128Local(const crave::Constant& c) {
-  const uint32_t w = c.bitsize();
-  const uint64_t m = MaskForWidth(w);
-  const uint64_t bits = c.value() & m;
-  if (c.sign() && (bits & (uint64_t{1} << (w - 1u))) != 0u) {
-    return static_cast<WideInt128>(static_cast<int64_t>(w >= 64u ? bits : (bits | ~m)));
-  }
-  return static_cast<WideInt128>(bits);
-}
-
-}  // namespace
-
-crave::NodePtr TryFoldUnaryConst(ir::CUnaryOp op, const crave::NodePtr& operand) {
-  if (op == ir::CUnaryOp::kLogNot) {
-    const auto b = AsConstBoolTruthLocal(operand);
-    return b.has_value() ? crave::NodePtr(new crave::Constant(!*b)) : crave::NodePtr();
-  }
-  const crave::Constant* c = AsIntConst64Local(operand);
-  if (c == nullptr) {
-    return {};
-  }
-  const uint32_t w = c->bitsize();
-  const uint64_t m = MaskForWidth(w);
-  const uint64_t raw = c->value() & m;
-  switch (op) {
-    case ir::CUnaryOp::kPlus:
-      return operand;
-    case ir::CUnaryOp::kMinus:
-      // IEEE 1800-2023 §11.8.2: only `-0` is invariant across wider unsigned/signed contexts.
-      return (raw == 0u) ? crave::NodePtr(new crave::Constant(0u, w, c->sign())) : crave::NodePtr();
-    case ir::CUnaryOp::kBitNot:
-      // Context-width-sensitive (`~0` fills extended bits with 1s); always keep unfolded for Z3.
-      return {};
-    case ir::CUnaryOp::kRedOr:
-      return {new crave::Constant(raw != 0u)};
-    case ir::CUnaryOp::kRedNor:
-      return {new crave::Constant(raw == 0u)};
-    case ir::CUnaryOp::kRedAnd:
-      return {new crave::Constant(raw == m)};
-    case ir::CUnaryOp::kRedNand:
-      return {new crave::Constant(raw != m)};
-    case ir::CUnaryOp::kRedXor:
-      return {new crave::Constant((std::popcount(raw) & 1) != 0)};
-    case ir::CUnaryOp::kRedXnor:
-      return {new crave::Constant((std::popcount(raw) & 1) == 0)};
-    case ir::CUnaryOp::kLogNot:
-      return {};
-  }
-  return {};
-}
-
-crave::NodePtr TryFoldTernaryConst(const crave::NodePtr& cond, const crave::NodePtr& then_n,
-                                   const crave::NodePtr& else_n) {
-  const auto cb = AsConstBoolTruthLocal(cond);
-  if (!cb.has_value()) {
-    return {};
-  }
-  const crave::Constant* tc = AsIntConst64Local(then_n);
-  const crave::Constant* ec = AsIntConst64Local(else_n);
-  if (tc != nullptr && ec != nullptr) {
-    const uint32_t rw = std::max(tc->bitsize(), ec->bitsize());
-    const bool rs = tc->sign() && ec->sign();
-    if (!(rw == 1u && rs)) {
-      const crave::Constant* pick = *cb ? tc : ec;
-      if (rs && pick->bitsize() != rw && ConstSignedVal128Local(*pick) < WideInt128{0}) {
-        return {};
-      }
-      const uint64_t val = rs ? (WideSignedToU64(ConstSignedVal128Local(*pick)) & MaskForWidth(rw))
-                              : (pick->value() & MaskForWidth(pick->bitsize()));
-      return {new crave::Constant(val, rw, rs)};
-    }
-  } else if ((crave::is_boolean_ir_node(*then_n) && crave::is_boolean_ir_node(*else_n)) ||
-             (crave::expr_width_ir_node(*then_n, true) ==
-                  crave::expr_width_ir_node(*else_n, true) &&
-              crave::expr_signed_ir_node(*then_n, true) ==
-                  crave::expr_signed_ir_node(*else_n, true))) {
-    return *cb ? then_n : else_n;
-  }
-  return {};
-}
-
-crave::NodePtr TryFoldSliceConst(const crave::NodePtr& base, uint32_t msb, uint32_t lsb) {
-  const crave::Constant* bc = AsIntConst64Local(base);
-  const uint32_t slice_w = msb - lsb + 1u;
-  if (bc == nullptr || slice_w > 64u) {
-    return {};
-  }
-  const uint64_t raw = bc->value() & MaskForWidth(bc->bitsize());
-  const uint64_t sv = (lsb >= 64u) ? 0u : ((raw >> lsb) & MaskForWidth(slice_w));
-  return {new crave::Constant(sv, slice_w, false)};
-}
-
-crave::NodePtr TryFoldCastConst(const crave::NodePtr& op, uint32_t target_width, bool want_signed,
-                                bool orig_1bit_signed) {
-  const crave::Constant* oc = AsIntConst64Local(op);
-  if (oc == nullptr || orig_1bit_signed) {
-    return {};
-  }
-  const uint32_t out_w = (target_width > 0u) ? target_width : oc->bitsize();
-  if (out_w > 64u || (out_w == 1u && want_signed)) {
-    return {};
-  }
-  const uint64_t raw = oc->sign()
-                           ? (WideSignedToU64(ConstSignedVal128Local(*oc)) & MaskForWidth(out_w))
-                           : ((oc->value() & MaskForWidth(oc->bitsize())) & MaskForWidth(out_w));
-  return {new crave::Constant(raw, out_w, want_signed)};
 }
 
 }  // namespace svpp::crave_adapter::detail

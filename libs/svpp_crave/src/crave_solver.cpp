@@ -507,7 +507,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& re
       return std::optional<sim::SolveOutcome>{};
     }
     const std::unordered_map<std::string, uint32_t> sub_caps =
-        ComputeDynArraySizeCaps(sub_blocks, sub_dyn, req.state_values);
+        ComputeDynArraySizeCaps(fields, sub_blocks, sub_dyn, req);
     std::vector<std::vector<std::pair<std::string, size_t>>> blocked_tuples;
     constexpr int kMaxSizeRetries = 16;
     for (int attempt = 0; attempt < kMaxSizeRetries; ++attempt) {
@@ -571,12 +571,11 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveFixedSizes(
     const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
     bool record_unsat, bool refine_unsat, bool consume_randc) {
   // Fast path: reuse a cached lowered/partitioned CRAVE template when eligible.
-  if (consume_randc && req.class_id.IsValid() && req.adhoc_fields.empty() &&
-      req.inline_constraints.empty() && size_overrides.empty()) {
+  if (consume_randc && req.class_id.IsValid()) {
     if (const auto cit = classes_.find(req.class_id.raw); cit != classes_.end()) {
-      SVPP_ASSIGN_OR_RETURN(auto cached,
-                            TrySolveWithTemplateCache(req, cit->second, fields, blocks, active_rng,
-                                                      record_unsat, refine_unsat));
+      SVPP_ASSIGN_OR_RETURN(
+          auto cached, TrySolveWithTemplateCache(req, cit->second, fields, blocks, size_overrides,
+                                                 active_rng, record_unsat, refine_unsat));
       if (cached.has_value()) {
         return std::move(*cached);
       }

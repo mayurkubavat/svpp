@@ -742,4 +742,711 @@ endmodule
   EXPECT_EQ(ReadSig(*design, kernel, "ok_size_hop"), 1u);
 }
 
+TEST(SvppCrvExtTest, SolverConstrainedDynamicInnerArraySizingWithOuterHops) {
+  const std::string sv = R"sv(
+class InnerBuf;
+  rand bit [15:0] dyn_arr[];
+  rand bit [15:0] q_arr[$];
+  rand bit [3:0] small_uniq[];
+  function new(int init_len = 0);
+    if (init_len > 0) begin
+      dyn_arr = new[init_len];
+      for (int k = 0; k < init_len; k++) begin
+        dyn_arr[k] = 16'hA000 + 16'(k);
+        q_arr.push_back(16'hB000 + 16'(k));
+      end
+    end
+  endfunction
+endclass
+
+class NodeItem;
+  rand bit [7:0] tag;
+  rand InnerBuf sub;
+  function new(int init_len = 0);
+    sub = new(init_len);
+  endfunction
+endclass
+
+class RowWrap;
+  rand NodeItem cols[];
+  function new(int n, int init_len = 0);
+    cols = new[n];
+    for (int j = 0; j < n; j++) begin
+      cols[j] = new(init_len);
+    end
+  endfunction
+endclass
+
+class SizingHarness;
+  rand NodeItem obj_arr[];
+  rand NodeItem grid[2][2];
+  rand RowWrap rows[];
+  rand bit [2:0] target_len[2][2];
+  rand bit [2:0] hop_len[3];
+
+  constraint c_lens {
+    foreach (target_len[r, c]) {
+      target_len[r][c] inside {[1:4]};
+    }
+    hop_len[0] == 3'd2;
+    hop_len[1] == 3'd0;
+    hop_len[2] == 3'd3;
+  }
+
+  // 1-D outer_hops: solver-constrained size == solver variable (including size 0 shrinking),
+  // queue resizing, unique inner dynamic array, soft, dist, and sibling field coupling.
+  constraint c_1d {
+    foreach (obj_arr[i]) {
+      obj_arr[i].tag == 8'(10 + i * 5);
+      obj_arr[i].sub.dyn_arr.size() == hop_len[i];
+      obj_arr[i].sub.q_arr.size() == hop_len[i];
+      obj_arr[i].sub.small_uniq.size() inside {[2:4]};
+      unique { obj_arr[i].sub.small_uniq };
+      foreach (obj_arr[i].sub.dyn_arr[k]) {
+        soft obj_arr[i].sub.dyn_arr[k] == 16'd999;
+        obj_arr[i].sub.dyn_arr[k] == 16'(obj_arr[i].tag + k);
+      }
+      foreach (obj_arr[i].sub.q_arr[k]) {
+        obj_arr[i].sub.q_arr[k] dist { 16'd50 := 1, 16'd60 := 3 };
+      }
+    }
+  }
+
+  // 2-D fixed outer_hops: size coupled to rand 2-D array + solve...before + element constraints.
+  constraint c_2d {
+    foreach (grid[r, c]) {
+      solve target_len[r][c] before grid[r][c].sub.dyn_arr.size();
+      grid[r][c].sub.dyn_arr.size() == target_len[r][c];
+      grid[r][c].tag == 8'(r * 10 + c + 1);
+      foreach (grid[r][c].sub.dyn_arr[k]) {
+        grid[r][c].sub.dyn_arr[k] == 16'(grid[r][c].tag * 100 + k);
+      }
+    }
+  }
+
+  // 2-hop nested object arrays: rows[i].cols[j].sub.dyn_arr.size() == i + j + 1.
+  constraint c_2hop {
+    foreach (rows[i]) {
+      foreach (rows[i].cols[j]) {
+        rows[i].cols[j].sub.dyn_arr.size() == (i + j + 1);
+        foreach (rows[i].cols[j].sub.dyn_arr[k]) {
+          rows[i].cols[j].sub.dyn_arr[k] == 16'(i * 100 + j * 10 + k + 7);
+        }
+      }
+    }
+  }
+
+  function new();
+    obj_arr = new[3];
+    // Pre-allocate non-zero lengths (including index 1 which must shrink to 0).
+    obj_arr[0] = new(5);
+    obj_arr[1] = new(4);
+    obj_arr[2] = new(1);
+    for (int r = 0; r < 2; r++) begin
+      for (int c = 0; c < 2; c++) begin
+        grid[r][c] = new(0);
+      end
+    end
+    rows = new[2];
+    rows[0] = new(2, 0);
+    rows[1] = new(2, 3);
+  endfunction
+endclass
+
+class SelectiveSizingHarness;
+  rand NodeItem items[3];
+  rand bit [15:0] big_len;
+  constraint c_only_mid {
+    items[1].sub.dyn_arr.size() == 2;
+    foreach (items[1].sub.dyn_arr[k]) {
+      items[1].sub.dyn_arr[k] == 16'(40 + k);
+    }
+    soft items[2].sub.q_arr.size() == 1;
+    items[2].sub.q_arr.size() dist { 1 := 1, 2 := 3 };
+  }
+  function new();
+    items[0] = new(5);
+    items[1] = new(4);
+    items[2] = new(3);
+  endfunction
+endclass
+
+module top;
+  logic [31:0] ok_1d = 0;
+  logic [31:0] ok_2d = 0;
+  logic [31:0] ok_2hop = 0;
+  logic [31:0] ok_selective = 0;
+
+  initial begin
+    automatic SizingHarness h = new();
+    if (h.randomize()) begin
+      automatic int p1 = 1;
+      automatic int p2 = 1;
+      automatic int p3 = 1;
+      for (int i = 0; i < 3; i++) begin
+        if (h.obj_arr[i].sub.dyn_arr.size() != h.hop_len[i]) p1 = 0;
+        if (h.obj_arr[i].sub.q_arr.size() != h.hop_len[i]) p1 = 0;
+        for (int k = 0; k < h.obj_arr[i].sub.dyn_arr.size(); k++) begin
+          if (h.obj_arr[i].sub.dyn_arr[k] != 16'(h.obj_arr[i].tag + k)) p1 = 0;
+        end
+        for (int k = 0; k < h.obj_arr[i].sub.q_arr.size(); k++) begin
+          if (h.obj_arr[i].sub.q_arr[k] != 16'd50 && h.obj_arr[i].sub.q_arr[k] != 16'd60) p1 = 0;
+        end
+        if (h.obj_arr[i].sub.small_uniq.size() < 2 || h.obj_arr[i].sub.small_uniq.size() > 4) p1 = 0;
+        for (int a = 0; a < h.obj_arr[i].sub.small_uniq.size(); a++) begin
+          for (int b = a + 1; b < h.obj_arr[i].sub.small_uniq.size(); b++) begin
+            if (h.obj_arr[i].sub.small_uniq[a] == h.obj_arr[i].sub.small_uniq[b]) p1 = 0;
+          end
+        end
+      end
+      for (int r = 0; r < 2; r++) begin
+        for (int c = 0; c < 2; c++) begin
+          if (h.grid[r][c].sub.dyn_arr.size() != h.target_len[r][c]) p2 = 0;
+          if (h.target_len[r][c] < 1 || h.target_len[r][c] > 4) p2 = 0;
+          for (int k = 0; k < h.grid[r][c].sub.dyn_arr.size(); k++) begin
+            if (h.grid[r][c].sub.dyn_arr[k] != 16'(h.grid[r][c].tag * 100 + k)) p2 = 0;
+          end
+        end
+      end
+      for (int i = 0; i < 2; i++) begin
+        for (int j = 0; j < 2; j++) begin
+          if (h.rows[i].cols[j].sub.dyn_arr.size() != (i + j + 1)) p3 = 0;
+          for (int k = 0; k < h.rows[i].cols[j].sub.dyn_arr.size(); k++) begin
+            if (h.rows[i].cols[j].sub.dyn_arr[k] != 16'(i * 100 + j * 10 + k + 7)) p3 = 0;
+          end
+        end
+      end
+      ok_1d = p1;
+      ok_2d = p2;
+      ok_2hop = p3;
+    end
+
+    automatic SelectiveSizingHarness sh = new();
+    if (sh.randomize()) begin
+      if (sh.items[0].sub.dyn_arr.size() == 5 &&
+          sh.items[1].sub.dyn_arr.size() == 2 &&
+          sh.items[2].sub.dyn_arr.size() == 3 &&
+          sh.items[1].sub.dyn_arr[0] == 16'd40 &&
+          sh.items[1].sub.dyn_arr[1] == 16'd41 &&
+          sh.items[2].sub.q_arr.size() == 1) begin
+        ok_selective = 1;
+      end
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_ext_outer_hops_sizing.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 31415});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_1d"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_2d"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_2hop"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_selective"), 1u);
+}
+
+TEST(SvppCrvExtTest, TemplateCacheReuseAndSoundInvalidationWithOuterHops) {
+  const std::string sv = R"sv(
+class LeafBuf;
+  rand bit [15:0] dyn_arr[];
+  bit [15:0] state_lut[];
+  bit [15:0] bias;
+  constraint c_leaf_min {
+    foreach (dyn_arr[k]) {
+      dyn_arr[k] >= 16'd10;
+    }
+  }
+  function new(int len, bit [15:0] b);
+    bias = b;
+    dyn_arr = new[len];
+    state_lut = new[len];
+    for (int k = 0; k < len; k++) begin
+      state_lut[k] = 16'(b + k * 2);
+    end
+  endfunction
+endclass
+
+class SlotObj;
+  rand LeafBuf sub;
+  function new(int len, bit [15:0] b);
+    sub = new(len, b);
+  endfunction
+endclass
+
+class CacheHarness;
+  rand SlotObj obj_arr[];
+  rand bit [15:0] picked_sz;
+  int sel_idx;
+
+  constraint c_outer_hops {
+    foreach (obj_arr[i]) {
+      foreach (obj_arr[i].sub.dyn_arr[k]) {
+        obj_arr[i].sub.dyn_arr[k] == 16'(obj_arr[i].sub.bias + obj_arr[i].sub.state_lut[k] + i + k);
+      }
+    }
+    picked_sz == 16'(obj_arr[sel_idx].sub.state_lut.size());
+  }
+
+  function new();
+    sel_idx = 0;
+    obj_arr = new[2];
+    obj_arr[0] = new(2, 16'd20);
+    obj_arr[1] = new(3, 16'd30);
+  endfunction
+endclass
+
+class DynamicCacheHarness;
+  rand SlotObj items[2];
+  constraint c_dyn_sz {
+    foreach (items[i]) {
+      items[i].sub.dyn_arr.size() inside {[1:2]};
+      foreach (items[i].sub.dyn_arr[k]) {
+        items[i].sub.dyn_arr[k] == 16'(items[i].sub.bias + i * 10 + k);
+      }
+    }
+  }
+  function new();
+    items[0] = new(1, 16'd15);
+    items[1] = new(1, 16'd25);
+  endfunction
+endclass
+
+module top;
+  logic [31:0] ok_state_iters = 0;
+  logic [31:0] ok_resize_iters = 0;
+  logic [31:0] ok_dyn_iters = 0;
+  logic [31:0] ok_mode_toggle = 0;
+
+  initial begin
+    automatic CacheHarness h = new();
+    automatic int pass_a = 1;
+    // Phase A: 30 iterations with constant sizes, mutating state scalar, state array, and index.
+    for (int iter = 0; iter < 30; iter++) begin
+      h.sel_idx = iter % 2;
+      h.obj_arr[0].sub.bias = 16'(20 + iter);
+      h.obj_arr[1].sub.bias = 16'(40 + iter * 2);
+      for (int k = 0; k < h.obj_arr[0].sub.state_lut.size(); k++) begin
+        h.obj_arr[0].sub.state_lut[k] = 16'(5 + iter + k);
+      end
+      for (int k = 0; k < h.obj_arr[1].sub.state_lut.size(); k++) begin
+        h.obj_arr[1].sub.state_lut[k] = 16'(10 + iter + k * 3);
+      end
+      if (!h.randomize()) begin
+        pass_a = 0;
+      end else begin
+        if (h.picked_sz != 16'(h.obj_arr[h.sel_idx].sub.dyn_arr.size())) pass_a = 0;
+        for (int i = 0; i < 2; i++) begin
+          for (int k = 0; k < h.obj_arr[i].sub.dyn_arr.size(); k++) begin
+            automatic bit [15:0] exp_v =
+                16'(h.obj_arr[i].sub.bias + h.obj_arr[i].sub.state_lut[k] + i + k);
+            if (h.obj_arr[i].sub.dyn_arr[k] != exp_v) pass_a = 0;
+          end
+        end
+      end
+    end
+    ok_state_iters = pass_a;
+
+    // Phase B: resize inner array, then grow outer array, verifying sound miss + subsequent hits.
+    automatic int pass_b = 1;
+    h.obj_arr[0].sub.dyn_arr = new[4];
+    h.obj_arr[0].sub.state_lut = new[4];
+    for (int iter = 0; iter < 15; iter++) begin
+      h.sel_idx = iter % 2;
+      h.obj_arr[0].sub.bias = 16'(100 + iter);
+      for (int k = 0; k < 4; k++) begin
+        h.obj_arr[0].sub.state_lut[k] = 16'(iter + k + 1);
+      end
+      if (!h.randomize()) begin
+        pass_b = 0;
+      end else begin
+        if (h.obj_arr[0].sub.dyn_arr.size() != 4) pass_b = 0;
+        if (h.picked_sz != 16'(h.obj_arr[h.sel_idx].sub.dyn_arr.size())) pass_b = 0;
+        for (int k = 0; k < 4; k++) begin
+          if (h.obj_arr[0].sub.dyn_arr[k] != 16'(h.obj_arr[0].sub.bias + h.obj_arr[0].sub.state_lut[k] + k)) begin
+            pass_b = 0;
+          end
+        end
+      end
+    end
+    h.obj_arr = new[3];
+    h.obj_arr[0] = new(2, 16'd50);
+    h.obj_arr[1] = new(1, 16'd60);
+    h.obj_arr[2] = new(3, 16'd70);
+    for (int iter = 0; iter < 10; iter++) begin
+      h.sel_idx = iter % 3;
+      h.obj_arr[2].sub.bias = 16'(70 + iter);
+      if (!h.randomize()) begin
+        pass_b = 0;
+      end else begin
+        if (h.picked_sz != 16'(h.obj_arr[h.sel_idx].sub.dyn_arr.size())) pass_b = 0;
+        for (int i = 0; i < 3; i++) begin
+          for (int k = 0; k < h.obj_arr[i].sub.dyn_arr.size(); k++) begin
+            automatic bit [15:0] exp_v =
+                16'(h.obj_arr[i].sub.bias + h.obj_arr[i].sub.state_lut[k] + i + k);
+            if (h.obj_arr[i].sub.dyn_arr[k] != exp_v) pass_b = 0;
+          end
+        end
+      end
+    end
+    ok_resize_iters = pass_b;
+
+    // Phase C: solver-constrained dynamic sizes repeated 20 times (Phase-2 template cache reuse).
+    automatic DynamicCacheHarness dh = new();
+    automatic int pass_c = 1;
+    for (int iter = 0; iter < 20; iter++) begin
+      dh.items[0].sub.bias = 16'(15 + iter);
+      dh.items[1].sub.bias = 16'(25 + iter);
+      if (!dh.randomize()) begin
+        pass_c = 0;
+      end else begin
+        for (int i = 0; i < 2; i++) begin
+          if (dh.items[i].sub.dyn_arr.size() < 1 || dh.items[i].sub.dyn_arr.size() > 2) pass_c = 0;
+          for (int k = 0; k < dh.items[i].sub.dyn_arr.size(); k++) begin
+            if (dh.items[i].sub.dyn_arr[k] != 16'(dh.items[i].sub.bias + i * 10 + k)) pass_c = 0;
+          end
+        end
+      end
+    end
+    ok_dyn_iters = pass_c;
+
+    // Phase D: sub-object constraint_mode(0) must invalidate cached inline signature.
+    automatic int r_unsat;
+    automatic int r_sat;
+    h.obj_arr[0].sub.bias = 16'd1;
+    h.obj_arr[0].sub.state_lut[0] = 16'd1;
+    h.obj_arr[0].sub.state_lut[1] = 16'd1;
+    // With c_leaf_min active (`dyn_arr[k] >= 10`), bias=1 + lut=1 = 2 is UNSAT.
+    r_unsat = h.randomize();
+    h.obj_arr[0].sub.c_leaf_min.constraint_mode(0);
+    // Disabling sub-object constraint must produce a cache miss and succeed with value 2.
+    r_sat = h.randomize();
+    if (r_unsat == 0 && r_sat == 1 && h.obj_arr[0].sub.dyn_arr[0] == 16'd2) begin
+      ok_mode_toggle = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_ext_outer_hops_cache.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const char* prev_env = std::getenv("SVPP_CRV_PROFILE");
+  std::optional<std::string> saved_env;
+  if (prev_env != nullptr) {
+    saved_env = std::string(prev_env);
+  }
+  ::setenv("SVPP_CRV_PROFILE", "1", 1);
+
+  std::string err_text;
+  {
+    testing::internal::CaptureStderr();
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 2026});
+    Kernel kernel(*design);
+    kernel.SetConstraintSolver(solver.get());
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(ReadSig(*design, kernel, "ok_state_iters"), 1u);
+    EXPECT_EQ(ReadSig(*design, kernel, "ok_resize_iters"), 1u);
+    EXPECT_EQ(ReadSig(*design, kernel, "ok_dyn_iters"), 1u);
+    EXPECT_EQ(ReadSig(*design, kernel, "ok_mode_toggle"), 1u);
+    solver.reset();
+    err_text = testing::internal::GetCapturedStderr();
+  }
+
+  if (saved_env.has_value()) {
+    ::setenv("SVPP_CRV_PROFILE", saved_env->c_str(), 1);
+  } else {
+    ::unsetenv("SVPP_CRV_PROFILE");
+  }
+
+  // Verify genuine template cache hits occurred across the 75+ outer_hops randomize() calls
+  // (29 hits in Phase A + 14 hits + 9 hits in Phase B + ~16 hits in Phase C + 1 hit in Phase D).
+  const size_t hit_pos = err_text.find("tmpl_hits=");
+  ASSERT_NE(hit_pos, std::string::npos) << err_text;
+  const uint64_t tmpl_hits = std::strtoull(err_text.c_str() + hit_pos + 10u, nullptr, 10);
+  EXPECT_GE(tmpl_hits, 65u) << err_text;
+  const size_t miss_pos = err_text.find("tmpl_misses=");
+  ASSERT_NE(miss_pos, std::string::npos) << err_text;
+  const uint64_t tmpl_misses = std::strtoull(err_text.c_str() + miss_pos + 12u, nullptr, 10);
+  EXPECT_LE(tmpl_misses, 10u) << err_text;
+}
+
+TEST(SvppCrvExtTest, UnsatOuterHopsSizeConstraintPreservesPreExistingArrays) {
+  const std::string sv = R"sv(
+class Buf;
+  rand bit [15:0] dyn_arr[];
+  rand bit [15:0] q_arr[$];
+  function new(int n, bit [15:0] base_v);
+    dyn_arr = new[n];
+    for (int k = 0; k < n; k++) begin
+      dyn_arr[k] = base_v + 16'(k);
+      q_arr.push_back(base_v + 16'd100 + 16'(k));
+    end
+  endfunction
+endclass
+
+class HolderItem;
+  rand Buf sub;
+  function new(int n, bit [15:0] base_v);
+    sub = new(n, base_v);
+  endfunction
+endclass
+
+class Phase1UnsatTop;
+  rand HolderItem obj_arr[];
+  constraint c_sz_lo {
+    foreach (obj_arr[i]) {
+      obj_arr[i].sub.dyn_arr.size() >= 4;
+      obj_arr[i].sub.q_arr.size() == 2;
+    }
+  }
+  constraint c_sz_hi {
+    foreach (obj_arr[i]) {
+      obj_arr[i].sub.dyn_arr.size() <= 2;
+    }
+  }
+  function new();
+    obj_arr = new[2];
+    obj_arr[0] = new(3, 16'h1100);
+    obj_arr[1] = new(2, 16'h2200);
+  endfunction
+endclass
+
+class Phase2UnsatTop;
+  rand HolderItem grid[2][2];
+  constraint c_sz {
+    foreach (grid[r, c]) {
+      grid[r][c].sub.dyn_arr.size() == 2;
+      foreach (grid[r][c].sub.dyn_arr[k]) {
+        grid[r][c].sub.dyn_arr[k] > 16'd500;
+        grid[r][c].sub.dyn_arr[k] < 16'd100;
+      }
+    }
+  }
+  function new();
+    for (int r = 0; r < 2; r++) begin
+      for (int c = 0; c < 2; c++) begin
+        grid[r][c] = new(3, 16'(r * 1000 + c * 100));
+      end
+    end
+  endfunction
+endclass
+
+module top;
+  logic [31:0] ok_p1_unsat = 0;
+  logic [31:0] ok_p2_unsat = 0;
+
+  initial begin
+    automatic Phase1UnsatTop p1 = new();
+    if (p1.randomize() == 0) begin
+      if (p1.obj_arr[0].sub.dyn_arr.size() == 3 &&
+          p1.obj_arr[0].sub.dyn_arr[0] == 16'h1100 &&
+          p1.obj_arr[0].sub.dyn_arr[2] == 16'h1102 &&
+          p1.obj_arr[0].sub.q_arr.size() == 3 &&
+          p1.obj_arr[0].sub.q_arr[0] == 16'h1100 + 16'd100 &&
+          p1.obj_arr[1].sub.dyn_arr.size() == 2 &&
+          p1.obj_arr[1].sub.dyn_arr[1] == 16'h2201) begin
+        ok_p1_unsat = 1;
+      end
+    end
+
+    automatic Phase2UnsatTop p2 = new();
+    if (p2.randomize() == 0) begin
+      automatic int intact = 1;
+      for (int r = 0; r < 2; r++) begin
+        for (int c = 0; c < 2; c++) begin
+          if (p2.grid[r][c].sub.dyn_arr.size() != 3) intact = 0;
+          for (int k = 0; k < 3; k++) begin
+            if (p2.grid[r][c].sub.dyn_arr[k] != 16'(r * 1000 + c * 100 + k)) intact = 0;
+          end
+        end
+      end
+      ok_p2_unsat = intact;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_ext_outer_hops_unsat.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 9001});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_p1_unsat"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_p2_unsat"), 1u);
+  EXPECT_FALSE(solver->RecentUnsatDiagnostics().empty());
+}
+
+TEST(SvppCrvExtTest, OuterHopsSizingAndTemplateCacheEdgeGuards) {
+  const std::string sv = R"sv(
+class DynSub;
+  rand bit [7:0] dyn_arr[];
+  rand bit [7:0] b[];
+endclass
+
+class OuterElem;
+  rand DynSub sub;
+  rand bit [7:0] b;
+  bit [7:0] allowed[2];
+  function new(bit [7:0] v0, bit [7:0] v1);
+    sub = new();
+    allowed[0] = v0;
+    allowed[1] = v1;
+  endfunction
+endclass
+
+// 1. Guarded Phase-1 size discovery when outer_hops inner dyn_arr size is itself constrained.
+class GuardedSizeDiscovery;
+  rand OuterElem obj_arr[1];
+  rand bit [7:0] other_dyn[];
+  constraint c_sz {
+    obj_arr[0].sub.dyn_arr.size() == 2;
+    if (obj_arr[0].sub.dyn_arr.size() > 0) {
+      other_dyn.size() == 5;
+    }
+  }
+  function new();
+    obj_arr[0] = new(8'd1, 8'd2);
+  endfunction
+endclass
+
+// 2. State-indexed `inside { items[sel].allowed }` across repeated randomize() calls.
+class StateIndexedInside;
+  rand OuterElem items[2];
+  rand bit [7:0] x;
+  int sel;
+  constraint c_in {
+    x inside { items[sel].allowed };
+  }
+  function new();
+    sel = 0;
+    items[0] = new(8'd11, 8'd12);
+    items[1] = new(8'd41, 8'd42);
+  endfunction
+endclass
+
+// 3. State-guarded `disable soft` alternating override_en = 0 / 1 / 0 across repeated calls.
+class GuardedDisableSoft;
+  rand bit [7:0] x;
+  bit override_en;
+  constraint c_soft {
+    soft x == 8'd10;
+    if (override_en) {
+      disable soft x;
+      soft x == 8'd20;
+    }
+  }
+endclass
+
+// 4. Same-named scalar leaf `a[0].b` vs nested sub-object dynamic array `a[0].sub.b`.
+class SameLeafNameSizing;
+  rand OuterElem a[1];
+  constraint c_same {
+    a[0].b == 8'd4;
+    a[0].sub.b.size() == a[0].b;
+  }
+  function new();
+    a[0] = new(8'd0, 8'd0);
+  endfunction
+endclass
+
+// 5. Unresolved foreach iterator `i` shadowed by same-named non-rand field `int i = 0`.
+class ShadowedForeachIterSizing;
+  int i;
+  rand bit [7:0] d1[];
+  rand bit [7:0] d2[];
+  rand bit [9:0] n;
+  constraint c_shadow {
+    d1.size() == 2;
+    d2.size() == n;
+    n >= 10'd299;
+    foreach (d1[i]) {
+      if (i > 0) {
+        n == 10'd300;
+      }
+    }
+  }
+  function new();
+    i = 0;
+  endfunction
+endclass
+
+module top;
+  logic [31:0] ok_guarded_sz = 0;
+  logic [31:0] ok_state_inside = 0;
+  logic [31:0] ok_disable_soft = 0;
+  logic [31:0] ok_same_leaf = 0;
+  logic [31:0] ok_shadow_iter = 0;
+
+  initial begin
+    automatic GuardedSizeDiscovery g1 = new();
+    automatic StateIndexedInside g2 = new();
+    automatic GuardedDisableSoft g3 = new();
+    automatic SameLeafNameSizing g4 = new();
+    automatic ShadowedForeachIterSizing g5 = new();
+    automatic int p2 = 1;
+    automatic int p3 = 1;
+
+    if (g1.randomize() && g1.obj_arr[0].sub.dyn_arr.size() == 2 && g1.other_dyn.size() == 5) begin
+      ok_guarded_sz = 1;
+    end
+
+    for (int iter = 0; iter < 6; iter++) begin
+      g2.sel = iter % 2;
+      if (!g2.randomize()) begin
+        p2 = 0;
+      end else if (g2.sel == 0) begin
+        if (g2.x != 8'd11 && g2.x != 8'd12) p2 = 0;
+      end else begin
+        if (g2.x != 8'd41 && g2.x != 8'd42) p2 = 0;
+      end
+    end
+    ok_state_inside = p2;
+
+    g3.override_en = 1'b0;
+    if (!g3.randomize() || g3.x != 8'd10) p3 = 0;
+    g3.override_en = 1'b1;
+    if (!g3.randomize() || g3.x != 8'd20) p3 = 0;
+    g3.override_en = 1'b0;
+    if (!g3.randomize() || g3.x != 8'd10) p3 = 0;
+    ok_disable_soft = p3;
+
+    if (g4.randomize() && g4.a[0].b == 8'd4 && g4.a[0].sub.b.size() == 4) begin
+      ok_same_leaf = 1;
+    end
+
+    if (g5.randomize() && g5.d1.size() == 2 && g5.d2.size() == 300 && g5.n == 10'd300) begin
+      ok_shadow_iter = 1;
+    end
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_ext_edge_guards.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 4242});
+  Kernel kernel(*design);
+  kernel.SetConstraintSolver(solver.get());
+  auto run = kernel.Run();
+  ASSERT_TRUE(run.has_value()) << run.error().Format();
+
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_guarded_sz"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_state_inside"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_disable_soft"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_same_leaf"), 1u);
+  EXPECT_EQ(ReadSig(*design, kernel, "ok_shadow_iter"), 1u);
+}
+
 }  // namespace

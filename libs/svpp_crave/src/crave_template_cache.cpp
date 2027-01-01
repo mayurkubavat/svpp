@@ -85,84 +85,18 @@ void SvppCraveSolver::ClearAllTemplates() {
 Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCache(
     const sim::SolveRequest& req, const ir::ConstraintClassIR& cls,
     const std::vector<ir::RandFieldDecl>& fields,
-    const std::vector<const ir::ConstraintBlockIR*>& blocks, std::mt19937& active_rng,
+    const std::vector<const ir::ConstraintBlockIR*>& blocks,
+    const std::map<std::string, size_t>& size_overrides, std::mt19937& active_rng,
     bool record_unsat, bool refine_unsat) {
-  // 1. Deduplicate fields (derived overrides base) and build structural cache key.
-  std::unordered_map<std::string_view, size_t> last_field_idx;
-  last_field_idx.reserve(fields.size());
-  for (size_t i = 0u; i < fields.size(); ++i) {
-    last_field_idx[fields[i].name] = i;
-  }
-  std::vector<const ir::RandFieldDecl*> dedup_fields;
-  dedup_fields.reserve(last_field_idx.size());
-  for (size_t i = 0u; i < fields.size(); ++i) {
-    if (last_field_idx[fields[i].name] == i) {
-      dedup_fields.push_back(&fields[i]);
-    }
-  }
-
-  const std::unordered_set<std::string> referenced_names =
-      CollectReferencedFieldNames(blocks, fields);
-
-  TemplateCacheKey key;
-  key.class_id_raw = cls.class_id.raw;
-  key.field_rand_mask.reserve(dedup_fields.size());
-  bool has_active_randc = false;
-  std::unordered_set<std::string_view> active_rand_array_names;
-  std::unordered_map<std::string, size_t> active_rand_array_sizes;
-
-  for (const ir::RandFieldDecl* fp : dedup_fields) {
-    const ir::RandFieldDecl& f = *fp;
-    bool effective_rand = (f.qual != ir::RandQualifier::kNone);
-    if (const auto mit = req.field_rand_mode.find(f.name); mit != req.field_rand_mode.end()) {
-      effective_rand = effective_rand && mit->second;
-    }
-    key.field_rand_mask.push_back(effective_rand);
-    if (f.is_array) {
-      if (!effective_rand) {
-        if (referenced_names.contains(f.name)) {
-          // Referenced non-rand arrays pin per-element state values -> fall back to uncached.
-          return std::optional<sim::SolveOutcome>{};
-        }
-        continue;
-      }
-      active_rand_array_names.insert(f.name);
-      size_t arr_len = f.fixed_array_size;
-      if (const auto ait = req.array_values.find(f.name);
-          ait != req.array_values.end() && !ait->second.empty()) {
-        arr_len = ait->second.size();
-      }
-      key.array_sizes.push_back(arr_len);
-      active_rand_array_sizes.emplace(f.name, arr_len);
-    } else if (effective_rand && f.qual == ir::RandQualifier::kRandc) {
-      if (std::max<uint32_t>(1u, f.width) > crave::randc_max_bitsize) {
-        // Wide `randc` (`> 16` bits) uses dynamic per-solve history exclusions -> bypass cache.
-        return std::optional<sim::SolveOutcome>{};
-      }
-      has_active_randc = true;
-    }
-  }
-  if (HasLargeUniqueArrayCandidate(blocks, active_rand_array_sizes)) {
-    // Large `unique` arrays (`>= kFastUniqueArrayThreshold`) use the $O(N)$ distinct sampler.
+  // 1. Build structural cache key (including `adhoc_fields`, `inline_constraints`, and concrete
+  //    lengths of all rand/non-rand/outer-hop arrays).
+  auto built_key = BuildTemplateCacheKey(req, cls, fields, blocks, size_overrides);
+  if (!built_key.has_value()) {
     return std::optional<sim::SolveOutcome>{};
   }
-  for (const auto& [arr_name, _] : req.array_values) {
-    if (!active_rand_array_names.contains(arr_name) && referenced_names.contains(arr_name)) {
-      // Referenced external / non-field array values can vary across calls -> bypass cache.
-      return std::optional<sim::SolveOutcome>{};
-    }
-  }
-  key.has_randc = has_active_randc;
-  key.object_id_raw = has_active_randc ? req.object_id.raw : 0u;
-
-  key.constraint_mode_mask.reserve(cls.constraints.size());
-  for (const ir::ConstraintBlockIR& blk : cls.constraints) {
-    bool enabled = blk.enabled_by_default;
-    if (const auto mit = req.constraint_mode.find(blk.name); mit != req.constraint_mode.end()) {
-      enabled = mit->second;
-    }
-    key.constraint_mode_mask.push_back(enabled);
-  }
+  TemplateCacheKey& key = built_key->key;
+  const std::vector<const ir::RandFieldDecl*>& dedup_fields = built_key->dedup_fields;
+  const std::unordered_set<std::string>& referenced_names = built_key->referenced_names;
 
   if (uncacheable_keys_.contains(key)) {
     return std::optional<sim::SolveOutcome>{};
@@ -235,10 +169,11 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
       const bool is_randc = effective_rand && (f.qual == ir::RandQualifier::kRandc);
       const bool is_referenced = referenced_names.contains(f.name);
       if (f.is_array) {
+        const size_t arr_len = key.array_sizes[arr_cursor++];
+        array_sizes[f.name] = arr_len;
         if (!effective_rand) {
           continue;
         }
-        const size_t arr_len = key.array_sizes[arr_cursor++];
         if (!is_referenced) {
           built->unconstrained_rand_arrays.push_back(UnconstrainedRandArray{
               .name = f.name,
@@ -248,7 +183,6 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
           });
           continue;
         }
-        array_sizes[f.name] = arr_len;
         std::vector<VarInfo> elem_vars;
         std::vector<std::string> elem_names;
         elem_vars.reserve(arr_len);
@@ -381,6 +315,10 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
                                     std::chrono::steady_clock::now() - build_t0)
                                     .count());
     }
+    constexpr size_t kMaxCachedTemplates = 256u;
+    if (template_cache_.size() >= kMaxCachedTemplates) {
+      template_cache_.clear();
+    }
     tmpl = built.get();
     template_cache_.emplace(std::move(key), std::move(built));
   }
@@ -406,9 +344,16 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
     return std::optional<sim::SolveOutcome>{std::move(outcome)};
   }
 
-  // 3. Rebind fresh non-rand state variable values before EVERY solve.
+  // 3. Rebind fresh non-rand state variable and state array element values before EVERY solve.
   for (StateVarBinding& sb : tmpl->state_bindings) {
-    if (const auto sit = req.state_values.find(sb.name); sit != req.state_values.end()) {
+    if (!sb.array_name.empty()) {
+      const auto ait = req.array_values.find(sb.array_name);
+      if (ait != req.array_values.end() && sb.array_elem_idx < ait->second.size()) {
+        sb.ref_expr->SetValue(ait->second[sb.array_elem_idx]);
+      } else {
+        sb.ref_expr->SetValue(Logic4::Zero(sb.width, sb.is_signed));
+      }
+    } else if (const auto sit = req.state_values.find(sb.name); sit != req.state_values.end()) {
       sb.ref_expr->SetValue(sit->second);
     } else {
       sb.ref_expr->SetValue(Logic4::Zero(sb.width, sb.is_signed));
@@ -431,8 +376,9 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
         }
         std::mt19937 probe_rng(seed_);
         crave::ScopedRngGuard probe_guard(&probe_rng);
-        auto r = SolveFixedSizes(req, fields, sub, {}, probe_rng, /*record_unsat=*/false,
-                                 /*refine_unsat=*/false, /*consume_randc=*/false);
+        auto r = SolveFixedSizes(req, fields, sub, size_overrides, probe_rng,
+                                 /*record_unsat=*/false, /*refine_unsat=*/false,
+                                 /*consume_randc=*/false);
         return r.has_value() && r->sat;
       };
       RefineUnsatOutcome(out, backend_name_, fields, blocks, req, check_fixed_sat);
@@ -524,274 +470,6 @@ Result<std::optional<sim::SolveOutcome>> SvppCraveSolver::TrySolveWithTemplateCa
   draw_unconstrained(outcome);
 
   return std::optional<sim::SolveOutcome>{std::move(outcome)};
-}
-
-namespace {
-
-[[nodiscard]] const crave::Constant* AsIntConst64(const crave::NodePtr& n) noexcept {
-  if (!n) {
-    return nullptr;
-  }
-  const auto* c = dynamic_cast<const crave::Constant*>(n.get());
-  return (c != nullptr && !c->isBool() && c->bitsize() >= 1u && c->bitsize() <= 64u) ? c : nullptr;
-}
-
-[[nodiscard]] std::optional<bool> AsConstBoolTruth(const crave::NodePtr& n) noexcept {
-  if (!n) {
-    return std::nullopt;
-  }
-  const auto* c = dynamic_cast<const crave::Constant*>(n.get());
-  if (c == nullptr || c->bitsize() > 64u) {
-    return std::nullopt;
-  }
-  return c->isBool() ? (c->value() != 0u) : ((c->value() & MaskForWidth(c->bitsize())) != 0u);
-}
-
-[[nodiscard]] WideInt128 ConstSignedVal128(const crave::Constant& c) {
-  const uint32_t w = c.bitsize();
-  const uint64_t m = MaskForWidth(w);
-  const uint64_t bits = c.value() & m;
-  if (c.sign() && (bits & (uint64_t{1} << (w - 1u))) != 0u) {
-    return static_cast<WideInt128>(static_cast<int64_t>(w >= 64u ? bits : (bits | ~m)));
-  }
-  return static_cast<WideInt128>(bits);
-}
-
-[[nodiscard]] bool FitsNonNegSigned(const WideInt128& v, uint32_t w) {
-  if (w < 2u || w > 64u) {
-    return false;
-  }
-  return v >= WideInt128{0} && v < (WideInt128{1} << (w - 1u));
-}
-
-[[nodiscard]] bool FitsUnsignedWidth(const WideUint128& v, uint32_t w) {
-  return (w == 64u) ? (v <= static_cast<WideUint128>(~uint64_t{0}))
-                    : (w >= 1u && w < 64u && v < (WideUint128{1} << w));
-}
-
-}  // namespace
-
-crave::NodePtr TryFoldBinaryConst(ir::CBinaryOp op, const crave::NodePtr& lhs,
-                                  const crave::NodePtr& rhs) {
-  if (op == ir::CBinaryOp::kLogAnd || op == ir::CBinaryOp::kLogOr ||
-      op == ir::CBinaryOp::kImplies || op == ir::CBinaryOp::kIff) {
-    const auto lb = AsConstBoolTruth(lhs);
-    const auto rb = AsConstBoolTruth(rhs);
-    if (lb.has_value() && rb.has_value()) {
-      const bool res = (op == ir::CBinaryOp::kLogAnd)    ? (*lb && *rb)
-                       : (op == ir::CBinaryOp::kLogOr)   ? (*lb || *rb)
-                       : (op == ir::CBinaryOp::kImplies) ? (!*lb || *rb)
-                                                         : (*lb == *rb);
-      return {new crave::Constant(res)};
-    }
-    if (op == ir::CBinaryOp::kLogAnd) {
-      if (lb.has_value()) {
-        return !*lb ? crave::NodePtr(new crave::Constant(false))
-                    : (crave::is_boolean_ir_node(*rhs) ? rhs : crave::NodePtr());
-      }
-      if (rb.has_value()) {
-        return !*rb ? crave::NodePtr(new crave::Constant(false))
-                    : (crave::is_boolean_ir_node(*lhs) ? lhs : crave::NodePtr());
-      }
-    } else if (op == ir::CBinaryOp::kLogOr) {
-      if (lb.has_value()) {
-        return *lb ? crave::NodePtr(new crave::Constant(true))
-                   : (crave::is_boolean_ir_node(*rhs) ? rhs : crave::NodePtr());
-      }
-      if (rb.has_value()) {
-        return *rb ? crave::NodePtr(new crave::Constant(true))
-                   : (crave::is_boolean_ir_node(*lhs) ? lhs : crave::NodePtr());
-      }
-    } else if (op == ir::CBinaryOp::kImplies) {
-      if (lb.has_value()) {
-        return !*lb ? crave::NodePtr(new crave::Constant(true))
-                    : (crave::is_boolean_ir_node(*rhs) ? rhs : crave::NodePtr());
-      }
-      if (rb.has_value() && *rb) {
-        return {new crave::Constant(true)};
-      }
-    }
-    return {};
-  }
-  const crave::Constant* lc_c = AsIntConst64(lhs);
-  const crave::Constant* rc_c = AsIntConst64(rhs);
-  if (lc_c == nullptr || rc_c == nullptr) {
-    if ((op == ir::CBinaryOp::kEq || op == ir::CBinaryOp::kNeq) &&
-        crave::is_boolean_ir_node(*lhs) && crave::is_boolean_ir_node(*rhs)) {
-      if (const auto lb = AsConstBoolTruth(lhs), rb = AsConstBoolTruth(rhs);
-          lb.has_value() && rb.has_value()) {
-        return {new crave::Constant(op == ir::CBinaryOp::kEq ? (*lb == *rb) : (*lb != *rb))};
-      }
-    }
-    return {};
-  }
-  const uint32_t lw = lc_c->bitsize();
-  const uint32_t rw = rc_c->bitsize();
-  const uint32_t w = std::max(lw, rw);
-  const uint64_t m = MaskForWidth(w);
-  const bool bs = lc_c->sign() && rc_c->sign();
-  const uint64_t lu = lc_c->value() & MaskForWidth(lw);
-  const uint64_t ru = rc_c->value() & MaskForWidth(rw);
-  const WideInt128 ls = ConstSignedVal128(*lc_c);
-  const WideInt128 rs = ConstSignedVal128(*rc_c);
-  switch (op) {
-    case ir::CBinaryOp::kEq:
-      return {new crave::Constant(bs ? (ls == rs) : (lu == ru))};
-    case ir::CBinaryOp::kNeq:
-      return {new crave::Constant(bs ? (ls != rs) : (lu != ru))};
-    case ir::CBinaryOp::kLt:
-      return {new crave::Constant(bs ? (ls < rs) : (lu < ru))};
-    case ir::CBinaryOp::kLe:
-      return {new crave::Constant(bs ? (ls <= rs) : (lu <= ru))};
-    case ir::CBinaryOp::kGt:
-      return {new crave::Constant(bs ? (ls > rs) : (lu > ru))};
-    case ir::CBinaryOp::kGe:
-      return {new crave::Constant(bs ? (ls >= rs) : (lu >= ru))};
-    case ir::CBinaryOp::kAdd:
-    case ir::CBinaryOp::kSub:
-    case ir::CBinaryOp::kMul:
-      if (bs) {
-        // IEEE 1800-2023 §11.8.2: only fold signed context-determined ops when all operands and
-        // results are non-negative (fitting in `w-1` bits) so zero- and sign-extension agree.
-        if (ls >= WideInt128{0} && rs >= WideInt128{0}) {
-          const WideInt128 r = (op == ir::CBinaryOp::kAdd)   ? (ls + rs)
-                               : (op == ir::CBinaryOp::kSub) ? (ls - rs)
-                                                             : (ls * rs);
-          if (FitsNonNegSigned(r, w)) {
-            return {new crave::Constant(WideSignedToU64(r) & m, w, true)};
-          }
-        }
-      } else if (op == ir::CBinaryOp::kSub) {
-        if (lu >= ru) {
-          return {new crave::Constant(lu - ru, w, false)};
-        }
-      } else {
-        const WideUint128 r = (op == ir::CBinaryOp::kAdd) ? (WideUint128{lu} + WideUint128{ru})
-                                                          : (WideUint128{lu} * WideUint128{ru});
-        if (FitsUnsignedWidth(r, w)) {
-          return {new crave::Constant(static_cast<uint64_t>(r), w, false)};
-        }
-      }
-      return {};
-    case ir::CBinaryOp::kDiv:
-    case ir::CBinaryOp::kMod:
-      if (bs) {
-        if (ls >= WideInt128{0} && rs > WideInt128{0}) {
-          const WideInt128 r = (op == ir::CBinaryOp::kDiv) ? (ls / rs) : (ls % rs);
-          if (FitsNonNegSigned(r, w)) {
-            return {new crave::Constant(WideSignedToU64(r) & m, w, true)};
-          }
-        }
-      } else if (ru != 0u) {
-        const uint64_t r = (op == ir::CBinaryOp::kDiv) ? (lu / ru) : (lu % ru);
-        return {new crave::Constant(r & m, w, false)};
-      }
-      return {};
-    case ir::CBinaryOp::kBitAnd:
-    case ir::CBinaryOp::kBitOr:
-    case ir::CBinaryOp::kBitXor:
-      if (bs) {
-        if (w >= 2u && ls >= WideInt128{0} && rs >= WideInt128{0}) {
-          const uint64_t r = (op == ir::CBinaryOp::kBitAnd)  ? (lu & ru)
-                             : (op == ir::CBinaryOp::kBitOr) ? (lu | ru)
-                                                             : (lu ^ ru);
-          return {new crave::Constant(r & m, w, true)};
-        }
-        return {};
-      }
-      {
-        const uint64_t r = (op == ir::CBinaryOp::kBitAnd)  ? (lu & ru)
-                           : (op == ir::CBinaryOp::kBitOr) ? (lu | ru)
-                                                           : (lu ^ ru);
-        return {new crave::Constant(r & m, w, false)};
-      }
-    case ir::CBinaryOp::kBitXnor:
-      // Context-width-sensitive (`~(0 ^ 0) == 1` in extended bits); always keep unfolded for Z3.
-      return {};
-    case ir::CBinaryOp::kShl:
-    case ir::CBinaryOp::kAShl:
-      if (ru == 0u) {
-        return lhs;
-      }
-      if (ru < lw) {
-        if (!lc_c->sign()) {
-          const WideUint128 r = WideUint128{lu} << static_cast<unsigned>(ru);
-          if (FitsUnsignedWidth(r, lw)) {
-            return {new crave::Constant(static_cast<uint64_t>(r), lw, false)};
-          }
-        } else if (lw >= 2u && ls >= WideInt128{0}) {
-          const WideInt128 r = ls * (WideInt128{1} << static_cast<unsigned>(ru));
-          if (FitsNonNegSigned(r, lw)) {
-            return {new crave::Constant(WideSignedToU64(r) & MaskForWidth(lw), lw, true)};
-          }
-        }
-      }
-      return {};
-    case ir::CBinaryOp::kShr:
-      return !lc_c->sign() ? crave::NodePtr(new crave::Constant(
-                                 ru >= 64u ? 0u : (lu >> static_cast<unsigned>(ru)), lw, false))
-                           : crave::NodePtr();
-    case ir::CBinaryOp::kAShr:
-      if (!lc_c->sign()) {
-        return {new crave::Constant(ru >= 64u ? 0u : (lu >> static_cast<unsigned>(ru)), lw, false)};
-      }
-      if (lw >= 2u && ls >= WideInt128{0}) {
-        const uint64_t r = (ru >= 64u) ? 0u : (lu >> static_cast<unsigned>(ru));
-        return {new crave::Constant(r & MaskForWidth(lw), lw, true)};
-      }
-      return {};
-    default:
-      return {};
-  }
-}
-
-namespace {
-
-[[nodiscard]] bool ItemHasLargeUnique(
-    const ir::ConstraintItem& item,
-    const std::unordered_map<std::string, size_t>& rand_array_sizes) {
-  auto any_sub = [&](const std::vector<ir::ConstraintItem>& subs) {
-    return std::ranges::any_of(
-        subs, [&](const ir::ConstraintItem& s) { return ItemHasLargeUnique(s, rand_array_sizes); });
-  };
-  return std::visit(
-      [&](const auto& node) -> bool {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::UniqueConstraintItem>) {
-          for (const ir::ConstraintExprPtr& t : node.targets) {
-            if (t != nullptr) {
-              if (const auto* vr = std::get_if<ir::CVarRefExpr>(&t->node); vr != nullptr) {
-                if (const auto it = rand_array_sizes.find(vr->name);
-                    it != rand_array_sizes.end() && it->second >= kFastUniqueArrayThreshold) {
-                  return true;
-                }
-              }
-            }
-          }
-          return false;
-        } else if constexpr (std::is_same_v<T, ir::ImplicationConstraintItem> ||
-                             std::is_same_v<T, ir::ForeachConstraintItem>) {
-          return any_sub(node.body);
-        } else if constexpr (std::is_same_v<T, ir::IfElseConstraintItem>) {
-          return any_sub(node.then_body) || any_sub(node.else_body);
-        }
-        return false;
-      },
-      item.node);
-}
-
-}  // namespace
-
-bool HasLargeUniqueArrayCandidate(const std::vector<const ir::ConstraintBlockIR*>& blocks,
-                                  const std::unordered_map<std::string, size_t>& rand_array_sizes) {
-  for (const ir::ConstraintBlockIR* blk : blocks) {
-    if (blk != nullptr && std::ranges::any_of(blk->items, [&](const ir::ConstraintItem& item) {
-          return ItemHasLargeUnique(item, rand_array_sizes);
-        })) {
-      return true;
-    }
-  }
-  return false;
 }
 
 }  // namespace svpp::crave_adapter::detail
