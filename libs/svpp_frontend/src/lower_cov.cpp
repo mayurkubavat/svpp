@@ -288,7 +288,7 @@ Status Lowerer::LowerAllCovergroupBodies() {
     const auto& formal_list = !decl.sample_args.empty() ? decl.sample_args : decl.args;
     for (const lang::SubprogramArg& arg : formal_list) {
       const lang::ResolvedType art = ResolveAstTypeQuick(arg.type, sidx);
-      (void)AddLocalSlot(fb, arg.name, art, DefaultInitForType(art));
+      (void)AddLocalSlot(fb, arg.name, art, DefaultInitForType(art), {}, sidx, &arg.type);
     }
 
     const size_t eval_sidx = sidx.value_or(scopes_.size());

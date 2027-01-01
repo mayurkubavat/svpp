@@ -652,7 +652,7 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
     ir::FuncCallIrExpr call =
         BuildEvaluatedMethodCall(design, state, *target_sub_id, target_this, node.args,
-                                 node.default_arg_mask, locals, now, rec_depth);
+                                 node.default_arg_mask, locals, now, rec_depth, &node.arg_lvals);
     if (ShouldHaltExecution()) {
       return;
     }
@@ -672,6 +672,8 @@ Kernel::Impl::MarshaledSubprogramCall Kernel::Impl::BuildMarshaledSubprogramCall
     return out;
   }
   const ir::SimSubprogram& sub = design.subprograms[sub_id];
+  const bool has_non_input = std::ranges::any_of(
+      sub.args, [](const ir::SubprogramArgMeta& m) { return m.dir != ir::ArgDir::kInput; });
   out.call.args.reserve(raw_args.size());
   out.arg_hvl_kinds.reserve(raw_args.size());
   for (size_t i = 0u; i < raw_args.size(); ++i) {
@@ -727,9 +729,10 @@ Kernel::Impl::MarshaledSubprogramCall Kernel::Impl::BuildMarshaledSubprogramCall
     } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
                (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
                 lm->hvl_kind == ir::HvlKind::kDynArray)) {
-      Logic4 converted =
-          CloneContainerIfNeeded(lm->hvl_kind, actual_hk, av.logic, lm->queue_capacity,
-                                 detail::FixedArrayBoundsOf(*lm), 0u, lm->hvl_elem_four_state);
+      const bool allow_elide =
+          !CanLaterArgsOrOutTargetsMutate(raw_args, nullptr, i, has_non_input);
+      Logic4 converted = CloneInputArgIfNeeded(sub_id, i, *lm, actual_hk, av.logic,
+                                               av.is_fresh_temp_container, allow_elide);
       out.call.args.push_back(std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
       out.arg_hvl_kinds.push_back(lm->hvl_kind);

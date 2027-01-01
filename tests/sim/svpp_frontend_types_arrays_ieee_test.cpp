@@ -1,6 +1,8 @@
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <string>
+#include <vector>
 
 #include "svpp/frontend/lower.hpp"
 #include "svpp/sim/kernel.hpp"
@@ -1648,6 +1650,336 @@ module top;
 endmodule
 )sv");
   EXPECT_FALSE(bad_write.has_value());
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, StructHandleOffsetsExclude64BitUnsignedIntegralsAndGcSafe) {
+  const std::string kSv = R"sv(
+module top;
+  typedef bit [63:0] u64_t;
+  typedef struct {
+    bit [63:0] raw_u64;
+    longint unsigned raw_lu64;
+    u64_t td_u64;
+    string tag;
+    int q[$];
+  } rec_t;
+
+  rec_t s1, s2;
+
+  initial begin
+    s1.raw_u64 = 64'h0000_0000_0000_0001;
+    s1.raw_lu64 = 64'hDEAD_BEEF_CAFE_0002;
+    s1.td_u64 = 64'h0000_0000_0000_0003;
+    s1.tag = "alpha";
+    s1.q.push_back(11);
+    s1.q.push_back(22);
+    for (int i = 0; i < 16; ++i) begin
+      automatic string tmp = $sformatf("tmp_%0d", i);
+      if (i == 15 && tmp.len() == 0) $display("unreachable");
+    end
+    s2 = s1;
+    s2.q.push_back(33);
+    s2.tag = "beta";
+    $display("s1=%016h,%016h,%016h,%s,%0d,%0d s2=%016h,%016h,%016h,%s,%0d,%0d",
+             s1.raw_u64, s1.raw_lu64, s1.td_u64, s1.tag, s1.q.size(), s1.q[1],
+             s2.raw_u64, s2.raw_lu64, s2.td_u64, s2.tag, s2.q.size(), s2.q[2]);
+  end
+endmodule
+)sv";
+
+  auto design = svpp::frontend::CompileString("struct_gc_u64_offsets.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const svpp::ir::SimSignal* s1_sig = nullptr;
+  for (const svpp::ir::SimSignal& sig : design->signals) {
+    if (sig.name == "s1") {
+      s1_sig = &sig;
+      break;
+    }
+  }
+  ASSERT_NE(s1_sig, nullptr);
+
+  uint32_t tag_off = 0u, q_off = 0u, u64_off = 0u, lu64_off = 0u, td_off = 0u;
+  int found_fields = 0;
+  for (const svpp::ir::StructFieldInfo& sf : s1_sig->StructFields()) {
+    if (sf.name == "tag") tag_off = sf.lsb_offset, ++found_fields;
+    else if (sf.name == "q") q_off = sf.lsb_offset, ++found_fields;
+    else if (sf.name == "raw_u64") u64_off = sf.lsb_offset, ++found_fields;
+    else if (sf.name == "raw_lu64") lu64_off = sf.lsb_offset, ++found_fields;
+    else if (sf.name == "td_u64") td_off = sf.lsb_offset, ++found_fields;
+  }
+  ASSERT_EQ(found_fields, 5);
+
+  const auto& offs = s1_sig->embedded_handle_offsets;
+  EXPECT_EQ(offs.size(), 2u);
+  EXPECT_NE(std::ranges::find(offs, tag_off), offs.end());
+  EXPECT_NE(std::ranges::find(offs, q_off), offs.end());
+  EXPECT_EQ(std::ranges::find(offs, u64_off), offs.end());
+  EXPECT_EQ(std::ranges::find(offs, lu64_off), offs.end());
+  EXPECT_EQ(std::ranges::find(offs, td_off), offs.end());
+  ASSERT_EQ(s1_sig->embedded_handle_kinds.size(), 2u);
+  for (size_t i = 0u; i < offs.size(); ++i) {
+    if (offs[i] == tag_off) EXPECT_EQ(s1_sig->embedded_handle_kinds[i], svpp::ir::HvlKind::kString);
+    if (offs[i] == q_off) EXPECT_EQ(s1_sig->embedded_handle_kinds[i], svpp::ir::HvlKind::kQueue);
+  }
+
+  svpp::sim::RunOptions ropts;
+  ropts.hvl_gc_threshold = 2u;
+  svpp::sim::Kernel kernel(*design, ropts);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  (void)kernel.CollectGarbage();
+  EXPECT_EQ(res->stdout_text,
+            "s1=0000000000000001,deadbeefcafe0002,0000000000000003,alpha,2,22 "
+            "s2=0000000000000001,deadbeefcafe0002,0000000000000003,beta,3,33\n");
+
+  // Also cover dynamic arrays of anonymous structs, block-local typedef structs, and nested
+  // struct dynamic-array fields containing `longint unsigned`, `enum longint unsigned`, and
+  // `chandle` via both `new[1]` and `'{ '{...} }` literals.
+  const std::string kDynSv = R"sv(
+module top;
+  typedef enum longint unsigned { E_ZERO = 64'd0, E_ONE = 64'd1 } e64_t;
+  typedef struct {
+    longint unsigned lu;
+    e64_t ev;
+    chandle ch;
+  } plain_u64_t;
+  typedef struct {
+    plain_u64_t inner_da[];
+  } outer_t;
+
+  struct {
+    longint unsigned lu;
+    e64_t ev;
+    chandle ch;
+  } anon_da[];
+
+  outer_t outer_s;
+
+  initial begin
+    typedef struct {
+      longint unsigned lu;
+      e64_t ev;
+      chandle ch;
+    } blk_u64_t;
+    automatic blk_u64_t blk_da[];
+
+    anon_da = new[1];
+    anon_da = '{'{64'h0000_0000_0000_0001, E_ONE, null}};
+
+    blk_da = new[1];
+    blk_da = '{'{64'h0000_0000_0000_0002, E_ONE, null}};
+
+    outer_s.inner_da = new[1];
+    outer_s.inner_da = '{'{64'h0000_0000_0000_0003, E_ZERO, null}};
+    begin
+      automatic plain_u64_t tmp_inner = outer_s.inner_da[0];
+      $display("da=%016h,%0d,%016h,%0d,%016h,%0d",
+               anon_da[0].lu, anon_da[0].ev,
+               blk_da[0].lu, blk_da[0].ev,
+               tmp_inner.lu, tmp_inner.ev);
+    end
+  end
+endmodule
+)sv";
+
+  auto dyn_design = svpp::frontend::CompileString("struct_dyn_array_non_handles.sv", kDynSv);
+  ASSERT_TRUE(dyn_design.has_value()) << dyn_design.error().Format();
+
+  bool saw_anon_sig = false;
+  for (const svpp::ir::SimSignal& sig : dyn_design->signals) {
+    if (sig.name == "anon_da") {
+      saw_anon_sig = true;
+      EXPECT_TRUE(sig.embedded_handle_offsets.empty());
+    }
+  }
+  EXPECT_TRUE(saw_anon_sig);
+
+  int new_count = 0;
+  int coll_count = 0;
+  auto check_expr = [&](auto&& self, const svpp::ir::IrExpr* ex) -> void {
+    if (ex == nullptr) return;
+    if (const auto* hn = svpp::ir::GetBoxedIf<svpp::ir::HvlNewIrExpr>(ex->node)) {
+      ++new_count;
+      EXPECT_TRUE(hn->elem_handle_offsets.empty());
+    } else if (const auto* cl = svpp::ir::GetBoxedIf<svpp::ir::CollectionLitIrExpr>(ex->node)) {
+      ++coll_count;
+      EXPECT_TRUE(cl->elem_handle_offsets.empty());
+      for (const auto& e : cl->elems) self(self, e.get());
+    }
+  };
+  auto check_stmt = [&](auto&& self, const svpp::ir::IrStmt* st) -> void {
+    if (st == nullptr) return;
+    if (const auto* blk = std::get_if<svpp::ir::BlockIrStmt>(&st->node)) {
+      for (const auto& s : blk->stmts) self(self, s.get());
+    } else if (const auto* as = std::get_if<svpp::ir::AssignIrStmt>(&st->node)) {
+      check_expr(check_expr, as->rhs.get());
+    }
+  };
+  for (const svpp::ir::SimProcess& p : dyn_design->processes) {
+    for (const svpp::ir::LocalSlotMeta& lm : dyn_design->ProcessLocals(p)) {
+      if (lm.name == "blk_da") {
+        EXPECT_TRUE(lm.embedded_handle_offsets.empty());
+      }
+    }
+    check_stmt(check_stmt, dyn_design->ProcessBody(p));
+  }
+  EXPECT_GE(new_count, 3);
+  EXPECT_GE(coll_count, 3);
+
+  svpp::sim::Kernel dyn_kernel(*dyn_design, ropts);
+  const auto dyn_res = dyn_kernel.Run();
+  ASSERT_TRUE(dyn_res.has_value()) << dyn_res.error().Format();
+  (void)dyn_kernel.CollectGarbage();
+  EXPECT_EQ(dyn_res->stdout_text,
+            "da=0000000000000001,1,0000000000000002,1,0000000000000003,0\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ClockingVifUnpackedArrayPackedSubSelectReadAndDrive) {
+  svpp::sim::RunOptions ropts;
+  ropts.max_time = 200;
+  const auto res = CompileAndRun(R"sv(
+interface packed_arr_if(input logic clk);
+  logic [1:0][7:0] arr[2];
+  logic [7:4] narrow_arr[2];
+  clocking cb @(posedge clk);
+    default input #1step output #0;
+    inout arr;
+    inout narrow_arr;
+  endclocking
+endinterface
+
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+
+  packed_arr_if u_if(clk);
+  virtual packed_arr_if vif;
+
+  initial begin
+    vif = u_if;
+    u_if.arr[0] = 16'h1234;
+    u_if.arr[1] = 16'hABCD;
+    u_if.narrow_arr[0] = 4'b1010;
+    u_if.narrow_arr[1] = 4'b0101;
+
+    @(vif.cb);
+    $display("R1=%02h,%02h,%0b,%0b,%03b H1=%02h,%0b,%03b W=%0d,%0d",
+             vif.cb.arr[1][1], vif.cb.arr[1][0],
+             vif.cb.narrow_arr[0][6], vif.cb.narrow_arr[1][6],
+             vif.cb.narrow_arr[0][7:5],
+             u_if.cb.arr[0][1], u_if.cb.narrow_arr[0][7],
+             u_if.cb.narrow_arr[0][7:5],
+             $bits(vif.cb.arr[1][1]), $bits(vif.cb.narrow_arr[0][6]));
+
+    vif.cb.arr[1][1] <= 8'h5E;
+    vif.cb.narrow_arr[0][6] <= 1'b1;
+    #1;
+    $display("D1=%04h,%04b", u_if.arr[1], u_if.narrow_arr[0]);
+
+    @(vif.cb);
+    $display("R2=%02h,%0b", vif.cb.arr[1][1], vif.cb.narrow_arr[0][6]);
+    vif.cb.arr[1][1][0] <= 1'b1;
+    u_if.cb.arr[0][1] <= 8'h96;
+    u_if.cb.narrow_arr[1][7] <= 1'b1;
+    #1;
+    $display("D2=%04h,%04h,%04b", u_if.arr[1], u_if.arr[0], u_if.narrow_arr[1]);
+    $finish;
+  end
+endmodule
+)sv", {}, ropts);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "R1=ab,cd,0,1,101 H1=12,1,101 W=8,1\n"
+            "D1=5ecd,1110\n"
+            "R2=5e,1\n"
+            "D2=5fcd,9634,1101\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, SubprogramTemplatePurityRejectsFixedUnpackedArrayArgs) {
+  const std::string kSv = R"sv(
+package tmpl_arr_pkg;
+  function automatic int add1(input int x);
+    return x + 1;
+  endfunction
+
+  function automatic int sum2(input int a[2]);
+    return a[0] + a[1];
+  endfunction
+
+  import "DPI-C" function int dpi_fixed_sum(input int a[2]);
+endpackage
+
+module leaf_scalar(input int x, output int y);
+  always_comb y = tmpl_arr_pkg::add1(x);
+endmodule
+
+module leaf_fixed_arr(input int x, output int y);
+  int arr_buf[2];
+  always_comb begin
+    arr_buf[0] = x;
+    arr_buf[1] = x + 2;
+    y = tmpl_arr_pkg::sum2(arr_buf);
+  end
+endmodule
+
+module leaf_dpi_fixed(input int x, output int y);
+  int arr_buf[2];
+  always_comb begin
+    arr_buf[0] = x;
+    arr_buf[1] = x + 3;
+    y = tmpl_arr_pkg::dpi_fixed_sum(arr_buf);
+  end
+endmodule
+
+module top;
+  int x0 = 5, x1 = 10;
+  int ys0, ys1, ya0, ya1, yd0, yd1;
+  leaf_scalar u_s0(x0, ys0);
+  leaf_scalar u_s1(x1, ys1);
+  leaf_fixed_arr u_a0(x0, ya0);
+  leaf_fixed_arr u_a1(x1, ya1);
+  leaf_dpi_fixed u_d0(x0, yd0);
+  leaf_dpi_fixed u_d1(x1, yd1);
+endmodule
+)sv";
+
+  auto design = svpp::frontend::CompileString("tmpl_pure_dpi_fixed.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  bool saw_sum2_dims = false;
+  bool saw_dpi_dims = false;
+  for (const svpp::ir::SimSubprogram& sub : design->subprograms) {
+    if (sub.full_path.ends_with("sum2") && !sub.args.empty()) {
+      saw_sum2_dims = !sub.args[0].dpi_fixed_dims.empty();
+    } else if (sub.full_path.ends_with("dpi_fixed_sum") && !sub.args.empty()) {
+      saw_dpi_dims = !sub.args[0].dpi_fixed_dims.empty();
+    }
+  }
+  EXPECT_TRUE(saw_sum2_dims);
+  EXPECT_TRUE(saw_dpi_dims);
+
+  std::vector<svpp::ir::TemplateId> scalar_tmpls;
+  int fixed_arr_procs = 0;
+  int dpi_fixed_procs = 0;
+  for (const svpp::ir::SimProcess& proc : design->processes) {
+    if (!proc.scope.IsValid() || proc.scope.Index() >= design->scopes.size()) continue;
+    const std::string& sp = design->scopes[proc.scope.Index()].full_path;
+    if (sp == "top.u_s0" || sp == "top.u_s1") {
+      scalar_tmpls.push_back(proc.template_id);
+    } else if (sp == "top.u_a0" || sp == "top.u_a1") {
+      ++fixed_arr_procs;
+      EXPECT_FALSE(proc.template_id.IsValid()) << sp;
+    } else if (sp == "top.u_d0" || sp == "top.u_d1") {
+      ++dpi_fixed_procs;
+      EXPECT_FALSE(proc.template_id.IsValid()) << sp;
+    }
+  }
+  ASSERT_EQ(scalar_tmpls.size(), 2u);
+  EXPECT_TRUE(scalar_tmpls[0].IsValid());
+  EXPECT_EQ(scalar_tmpls[0], scalar_tmpls[1]);
+  EXPECT_EQ(fixed_arr_procs, 2);
+  EXPECT_EQ(dpi_fixed_procs, 2);
 }
 
 }  // namespace

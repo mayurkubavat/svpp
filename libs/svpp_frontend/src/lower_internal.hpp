@@ -92,6 +92,16 @@ struct OuterPackedDim {
   bool four_state = true;      ///< True when the packed base is 4-state (false for 2-state).
 };
 
+/// Computes the outer packed dimension descriptor at @p packed_peeled from raw packed metadata.
+[[nodiscard]] OuterPackedDim OuterPackedDimFromDims(
+    uint32_t width, uint32_t packed_elem_width, int32_t msb, int32_t lsb,
+    const std::vector<std::pair<int32_t, int32_t>>& packed_dims,
+    uint64_t packed_elem_signed_mask = 0u, size_t packed_peeled = 0u, bool four_state = true);
+
+/// Computes the outer packed dimension descriptor at @p packed_peeled for a resolved type.
+[[nodiscard]] OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt,
+                                                    size_t packed_peeled = 0u);
+
 /// Sentinel negative bit LSB guaranteed out-of-bounds for any packed vector.
 inline constexpr int64_t kSafeOobBitLsb = -(int64_t{1} << 40);
 
@@ -189,12 +199,6 @@ struct StructLeafHandleInfo {
   std::optional<uint32_t> covergroup_id;
   std::string vif_type_name;
 };
-
-/// Recursively collects zero-based bit LSB offsets of all 64-bit embedded GC-traced HVL handle
-/// fields (strings, class/container/IPC handles, nested unpacked structs, and fixed unpacked
-/// array fields inside unpacked structs) relative to @p base_off.
-void CollectEmbeddedHandleOffsets(const lang::ResolvedType& rt, uint32_t base_off,
-                                  std::vector<uint32_t>& out);
 
 /// RAII guard pushing and restoring the thread-local active `LocalFrameBuilder`.
 class ScopedActiveLocalFrame {
@@ -759,7 +763,8 @@ class Lowerer {
                              std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
   uint32_t AddLocalSlot(LocalFrameBuilder& fb, std::string name, const lang::ResolvedType& rt,
                         Logic4 init, const std::vector<lang::RangeDim>& unpacked_dims = {},
-                        std::optional<size_t> sidx = std::nullopt);
+                        std::optional<size_t> sidx = std::nullopt,
+                        const lang::DataType* ast_dt = nullptr);
   struct ClassFieldUnpackedInfo {
     ir::HvlKind hk = ir::HvlKind::kNone;
     bool is_array = false;
@@ -1068,6 +1073,16 @@ class Lowerer {
                                                       std::optional<size_t>& eff_sidx,
                                                       const LocalFrameBuilder* fb,
                                                       ClassId* active_cls_io = nullptr) const;
+  [[nodiscard]] const lang::DataType* ChaseTypedefAstWithBlocks(
+      const lang::DataType* dt, std::string& cur_pkg, std::optional<size_t>& eff_sidx,
+      const LocalFrameBuilder* fb, ClassId* active_cls_io = nullptr) const;
+  [[nodiscard]] const lang::DataType* ResolveSignalAstType(SignalId sid) const;
+  [[nodiscard]] const lang::DataType* ResolveClassFieldAstType(ClassId owner,
+                                                               std::string_view fname) const;
+  void CollectStructFieldSubHandleOffsets(const lang::Expr& lhs_ast, const StructFieldChain& chain,
+                                          std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+                                          std::vector<uint32_t>& offs,
+                                          std::vector<ir::HvlKind>& kinds) const;
   [[nodiscard]] bool HasInnerNonPackageBinding(const lang::IdentExpr& id,
                                                std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;
@@ -1155,6 +1170,10 @@ class Lowerer {
                                    LocalFrameBuilder* fb, bool allow_const_ref = false);
   void ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
                             ir::IrExprPtr dyn_lsb) const;
+  Status ComposePackedIndexSelectsOntoLval(ir::IrLvalue& lv, const lang::ResolvedType* elem_rt,
+                                           std::span<const lang::Expr* const> packed_idxs,
+                                           std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                           const std::string& pkg_ctx, SourceLoc loc);
   Result<ir::IrExprPtr> LowerAssignmentExpr(const lang::AssignExpr& node,
                                             std::optional<size_t> sidx, LocalFrameBuilder* fb,
                                             const std::string& pkg_ctx, SourceLoc loc);
@@ -1232,7 +1251,8 @@ class Lowerer {
                                       const lang::ResolvedUnpackedDim* this_dim,
                                       const lang::ResolvedType* elem_hint,
                                       std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                      const std::string& pkg_ctx, SourceLoc loc);
+                                      const std::string& pkg_ctx, SourceLoc loc,
+                                      const lang::DataType* leaf_ast_dt = nullptr);
   Result<ir::IrExprPtr> LowerAssignPatternExpr(const lang::AssignPatternExpr& node,
                                                const lang::ResolvedType* struct_hint,
                                                std::optional<size_t> sidx, LocalFrameBuilder* fb,
@@ -1729,6 +1749,7 @@ class Lowerer {
   std::unordered_map<uint32_t, const lang::SubprogramDecl*> extern_method_proto_;
   std::vector<SynthesizedCtor> synthesized_ctors_;
   mutable std::unordered_map<std::string, lang::ResolvedType> block_typedefs_;
+  mutable std::unordered_map<std::string, const lang::DataType*> block_typedef_asts_;
   std::span<const lang::ModuleItem> unit_items_;
   std::optional<lang::ResolvedType> current_return_type_;
   std::unordered_set<uint32_t> var_init_proc_ids_;

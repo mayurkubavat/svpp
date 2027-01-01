@@ -34,57 +34,6 @@ size_t AggregateUnpackedRank(const lang::AggregateConstValue* agg) noexcept {
   return rank;
 }
 
-OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width, int32_t msb,
-                                      int32_t lsb,
-                                      const std::vector<std::pair<int32_t, int32_t>>& packed_dims,
-                                      uint64_t packed_elem_signed_mask = 0u,
-                                      size_t packed_peeled = 0u, bool four_state = true) {
-  const bool elem_signed =
-      (packed_peeled < 64u) && (((packed_elem_signed_mask >> packed_peeled) & 1ULL) != 0u);
-  if (!packed_dims.empty()) {
-    if (packed_peeled >= packed_dims.size()) {
-      return OuterPackedDim{.four_state = four_state};
-    }
-    uint64_t rem_w = std::max<uint32_t>(1u, width);
-    for (size_t i = 0u; i <= packed_peeled; ++i) {
-      const auto [hi, lo] = packed_dims[i];
-      const uint64_t diff =
-          (hi >= lo) ? static_cast<uint64_t>(static_cast<int64_t>(hi) - static_cast<int64_t>(lo))
-                     : static_cast<uint64_t>(static_cast<int64_t>(lo) - static_cast<int64_t>(hi));
-      const uint64_t span = diff + 1u;
-      if (i == packed_peeled) {
-        const uint32_t ew = static_cast<uint32_t>(std::max<uint64_t>(1u, rem_w / span));
-        return OuterPackedDim{.elem_width = ew,
-                              .dim_lsb = lo,
-                              .dim_descending = (hi >= lo),
-                              .elem_signed = elem_signed,
-                              .four_state = four_state};
-      }
-      rem_w = std::max<uint64_t>(1u, rem_w / span);
-    }
-  }
-  if (packed_peeled == 0u) {
-    if (packed_elem_width > 0u) {
-      return OuterPackedDim{.elem_width = packed_elem_width,
-                            .dim_lsb = 0,
-                            .dim_descending = true,
-                            .elem_signed = elem_signed,
-                            .four_state = four_state};
-    }
-    return OuterPackedDim{.elem_width = 1u,
-                          .dim_lsb = lsb,
-                          .dim_descending = (msb >= lsb),
-                          .elem_signed = elem_signed,
-                          .four_state = four_state};
-  }
-  return OuterPackedDim{.four_state = four_state};
-}
-
-OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt, size_t packed_peeled = 0u) {
-  return OuterPackedDimFromDims(rt.width, rt.packed_elem_width, rt.msb, rt.lsb, rt.packed_dims,
-                                rt.packed_elem_signed_mask, packed_peeled, rt.four_state);
-}
-
 OuterPackedDim OuterPackedDimFromField(const lang::ResolvedStructField& sf,
                                        size_t packed_peeled = 0u) {
   if (!sf.unpacked_dims.empty()) {

@@ -595,17 +595,31 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerClockingOrArrayExpr(
                                                .key_expr = std::move(*ke)},
                 .loc = expr.loc});
           }
+          const lang::ResolvedType* elem_rt = FindArrayElemType(*sample_arr);
+          if (idxs.size() > nd &&
+              (arr.elem_is_real || (elem_rt != nullptr && elem_rt->kind == lang::BaseTypeKind::kReal)))
+            return std::unexpected(
+                Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", expr.loc));
           for (size_t d = nd; d < idxs.size(); ++d) {
             auto be = LowerExpr(*idxs[d], sidx, fb, nullptr, pkg_ctx);
             if (!be.has_value()) return std::unexpected(std::move(be).error());
+            if (IsRealOperand(**be, fb))
+              return std::unexpected(Error::Make(
+                  ErrorCode::kElaboration, "real index is illegal in a packed select", idxs[d]->loc));
+            const OuterPackedDim pdim = (elem_rt != nullptr)
+                                            ? OuterPackedDimFromType(*elem_rt, d - nd)
+                                            : OuterPackedDim{.four_state = arr.elem_four_state};
+            const bool multi = pdim.elem_width > 1u;
             cur = std::make_unique<ir::IrExpr>(ir::IrExpr{
                 .node = ir::SliceIrExpr{.base = std::move(cur),
-                                        .lsb_expr = std::move(*be),
-                                        .width = 1u,
-                                        .result_signed = false,
-                                        .base_lsb = 0,
-                                        .base_descending = true,
-                                        .raw_zero_based = false,
+                                        .lsb_expr = multi ? BuildPackedBitLsbExpr(
+                                                                std::move(*be), pdim, 0, expr.loc)
+                                                          : std::move(*be),
+                                        .width = multi ? pdim.elem_width : 1u,
+                                        .result_signed = pdim.elem_signed,
+                                        .base_lsb = pdim.dim_lsb,
+                                        .base_descending = pdim.dim_descending,
+                                        .raw_zero_based = multi,
                                         .four_state = arr.elem_four_state},
                 .loc = expr.loc});
           }

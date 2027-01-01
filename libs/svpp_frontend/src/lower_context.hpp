@@ -130,7 +130,9 @@ inline void CollectEmbeddedStructHandles(const std::vector<lang::ResolvedStructF
         const uint32_t elem_lsb = lsb + static_cast<uint32_t>(ei * stride);
         if (!sf.sub_fields.empty()) {
           CollectEmbeddedStructHandles(sf.sub_fields, elem_lsb, offsets, kinds);
-        } else if (stride == 64u && !sf.is_real && !sf.is_void) {
+        } else if (stride == 64u && !sf.is_real && !sf.is_void &&
+                   (sf.is_string ||
+                    (!sf.is_packed && !sf.is_signed && !sf.four_state && sf.packed_dims.empty()))) {
           offsets.push_back(elem_lsb);
           kinds.push_back(sf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone);
         }
@@ -139,7 +141,9 @@ inline void CollectEmbeddedStructHandles(const std::vector<lang::ResolvedStructF
     }
     if (!sf.sub_fields.empty()) {
       CollectEmbeddedStructHandles(sf.sub_fields, lsb, offsets, kinds);
-    } else if (sf.width == 64u && !sf.is_real && !sf.is_void) {
+    } else if (sf.width == 64u && !sf.is_real && !sf.is_void &&
+               (sf.is_string ||
+                (!sf.is_packed && !sf.is_signed && !sf.four_state && sf.packed_dims.empty()))) {
       offsets.push_back(lsb);
       kinds.push_back(sf.is_string ? ir::HvlKind::kString : ir::HvlKind::kNone);
     }

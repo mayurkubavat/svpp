@@ -260,7 +260,7 @@ Result<ir::SvaSeqNodePtr> Lowerer::LowerSvaSeqDeclBody(
           init_v = sv->Resize(rt.width, rt.is_signed);
         }
       }
-      (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
+      (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims, sidx, &lv.type);
     }
     return LowerSvaSeqNode(*sdecl->body.root_seq, sidx, fb, named_decls, sub_map, inferred_clk,
                            depth + 1);

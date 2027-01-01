@@ -193,6 +193,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->active_work_dir = options_.work_dir;
   impl_->InitClockingRuntime(design_);
   impl_->InitNetFastPathsAndMemberTables(design_, state_);
+  impl_->ComputeSubprogramReadOnlyInputs(design_);
   impl_->static_fanout.resize(design_.signals.size());
   impl_->static_edge_fanout_.resize(design_.signals.size());
   impl_->array_fanout.resize(design_.arrays.size());

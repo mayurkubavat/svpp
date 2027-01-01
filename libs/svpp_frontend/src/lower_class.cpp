@@ -617,7 +617,7 @@ void Lowerer::RegisterAllClassDefinitions() {
 uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
                                const lang::ResolvedType& rt, Logic4 init,
                                const std::vector<lang::RangeDim>& unpacked_dims,
-                               std::optional<size_t> sidx) {
+                               std::optional<size_t> sidx, const lang::DataType* ast_dt) {
   const ir::HvlKind leaf_hk = ClassifyHvlKind(rt, {}, sidx);
   ir::HvlKind hk = leaf_hk;
   bool key_is_str = false, key_sg = true, fixed_arr_desc = false;
@@ -686,7 +686,7 @@ uint32_t Lowerer::AddLocalSlot(LocalFrameBuilder& fb, std::string name,
   if (unpacked_dims.size() >= 2u) {
     meta.unpacked_dims = BuildUnpackedDimsMeta(nullptr, unpacked_dims, rt, sidx, sidx.value_or(scopes_.size()), &fb);
   }
-  CollectStructHandleOffsets(nullptr, rt, sidx, meta.name, meta.embedded_handle_offsets);
+  CollectStructHandleOffsets(ast_dt, rt, sidx, meta.name, meta.embedded_handle_offsets);
   AlignStructHandleKinds(rt.struct_fields, meta.embedded_handle_offsets, meta.embedded_handle_kinds);
   return slot;
 }

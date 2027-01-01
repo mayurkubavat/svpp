@@ -172,7 +172,8 @@ Result<ir::SvaPropNodePtr> Lowerer::LowerSvaPropNode(
                   init_v = sv->Resize(rt.width, rt.is_signed);
                 }
               }
-              (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims);
+              (void)AddLocalSlot(*fb, lv.name, rt, std::move(init_v), lv.unpacked_dims, sidx,
+                                 &lv.type);
             }
             return LowerSvaPropNode(*pdecl->body.root_prop, sidx, fb, named_decls, sub_map,
                                     inferred_clk, inferred_disable, async_abort_signals, depth + 1);

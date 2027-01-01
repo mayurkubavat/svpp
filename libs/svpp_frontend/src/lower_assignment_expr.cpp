@@ -5,11 +5,16 @@
  */
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <vector>
 
 #include "lower_internal.hpp"
 
 namespace svpp::frontend::detail {
+
+void AlignStructHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
+                            std::vector<uint32_t>& offs, std::vector<ir::HvlKind>& kinds);
+
 namespace {
 
 // Compound operators read the target as well as writing it. A dynamic index
@@ -271,6 +276,312 @@ void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t 
     apply(h->slice);
   lv.width = new_width;
   lv.is_signed = false;
+}
+
+OuterPackedDim OuterPackedDimFromDims(uint32_t width, uint32_t packed_elem_width, int32_t msb,
+                                      int32_t lsb,
+                                      const std::vector<std::pair<int32_t, int32_t>>& packed_dims,
+                                      uint64_t packed_elem_signed_mask, size_t packed_peeled,
+                                      bool four_state) {
+  const bool elem_signed =
+      (packed_peeled < 64u) && (((packed_elem_signed_mask >> packed_peeled) & 1ULL) != 0u);
+  if (!packed_dims.empty()) {
+    if (packed_peeled >= packed_dims.size()) {
+      return OuterPackedDim{.four_state = four_state};
+    }
+    uint64_t rem_w = std::max<uint32_t>(1u, width);
+    for (size_t i = 0u; i <= packed_peeled; ++i) {
+      const auto [hi, lo] = packed_dims[i];
+      const uint64_t diff =
+          (hi >= lo) ? static_cast<uint64_t>(static_cast<int64_t>(hi) - static_cast<int64_t>(lo))
+                     : static_cast<uint64_t>(static_cast<int64_t>(lo) - static_cast<int64_t>(hi));
+      const uint64_t span = diff + 1u;
+      if (i == packed_peeled) {
+        const uint32_t ew = static_cast<uint32_t>(std::max<uint64_t>(1u, rem_w / span));
+        return OuterPackedDim{.elem_width = ew,
+                              .dim_lsb = lo,
+                              .dim_descending = (hi >= lo),
+                              .elem_signed = elem_signed,
+                              .four_state = four_state};
+      }
+      rem_w = std::max<uint64_t>(1u, rem_w / span);
+    }
+  }
+  if (packed_peeled == 0u) {
+    if (packed_elem_width > 0u) {
+      return OuterPackedDim{.elem_width = packed_elem_width,
+                            .dim_lsb = 0,
+                            .dim_descending = true,
+                            .elem_signed = elem_signed,
+                            .four_state = four_state};
+    }
+    return OuterPackedDim{.elem_width = 1u,
+                          .dim_lsb = lsb,
+                          .dim_descending = (msb >= lsb),
+                          .elem_signed = elem_signed,
+                          .four_state = four_state};
+  }
+  return OuterPackedDim{.four_state = four_state};
+}
+
+OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt, size_t packed_peeled) {
+  return OuterPackedDimFromDims(rt.width, rt.packed_elem_width, rt.msb, rt.lsb, rt.packed_dims,
+                                rt.packed_elem_signed_mask, packed_peeled, rt.four_state);
+}
+
+Status Lowerer::ComposePackedIndexSelectsOntoLval(
+    ir::IrLvalue& lv, const lang::ResolvedType* elem_rt,
+    std::span<const lang::Expr* const> packed_idxs, std::optional<size_t> sidx,
+    LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc) {
+  if (packed_idxs.empty()) {
+    return OkStatus();
+  }
+  if (lv.is_real) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kElaboration, "packed select on a real is illegal", loc));
+  }
+  const size_t eval_sidx = sidx.value_or(scopes_.size());
+  for (size_t k = 0u; k < packed_idxs.size(); ++k) {
+    const OuterPackedDim pdim = (elem_rt != nullptr)
+                                    ? OuterPackedDimFromType(*elem_rt, k)
+                                    : OuterPackedDim{.four_state = lv.four_state};
+    if (auto cidx = EvalStaticI64(*packed_idxs[k], eval_sidx, fb); cidx.has_value()) {
+      const int64_t phys_bit =
+          SafePackedConstBitLsb(*cidx, pdim.dim_lsb, pdim.dim_descending, pdim.elem_width);
+      if (phys_bit < 0 || phys_bit > static_cast<int64_t>(std::numeric_limits<uint32_t>::max())) {
+        ComposeSliceOntoLval(
+            lv, 0u, pdim.elem_width,
+            std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::ConstExpr{.value = Logic4::FromI64(64, phys_bit, true)}, .loc = loc}));
+      } else {
+        ComposeSliceOntoLval(lv, static_cast<uint32_t>(phys_bit), pdim.elem_width, nullptr);
+      }
+    } else {
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr be,
+                            LowerExpr(*packed_idxs[k], sidx, fb, nullptr, pkg_ctx));
+      if (IsRealOperand(*be, fb)) {
+        return std::unexpected(Error::Make(ErrorCode::kElaboration,
+                                           "real index is illegal in a packed select",
+                                           packed_idxs[k]->loc));
+      }
+      if (pdim.elem_width > 1u || pdim.dim_lsb != 0 || !pdim.dim_descending) {
+        be = BuildPackedBitLsbExpr(std::move(be), pdim, 0, loc);
+      }
+      ComposeSliceOntoLval(lv, 0u, pdim.elem_width, std::move(be));
+    }
+    lv.is_signed = pdim.elem_signed;
+  }
+  return OkStatus();
+}
+
+const lang::DataType* Lowerer::ChaseTypedefAstWithBlocks(const lang::DataType* dt,
+                                                         std::string& cur_pkg,
+                                                         std::optional<size_t>& eff_sidx,
+                                                         const LocalFrameBuilder* fb,
+                                                         ClassId* active_cls_io) const {
+  const lang::DataType* cur = dt;
+  for (uint32_t hops = 0u; hops < 16u && cur != nullptr; ++hops) {
+    if (cur->struct_fields.empty() && cur->kind == lang::BaseTypeKind::kNamed &&
+        cur->package_name.empty() && cur->scope_segments.empty() && cur_pkg.empty() &&
+        block_typedefs_.contains(cur->type_name)) {
+      if (const auto bit = block_typedef_asts_.find(cur->type_name);
+          bit != block_typedef_asts_.end() && bit->second != nullptr && bit->second != cur) {
+        cur = bit->second;
+        continue;
+      }
+    }
+    const lang::DataType* next = ChaseTypedefAst(cur, cur_pkg, eff_sidx, fb, active_cls_io);
+    if (next == cur) {
+      return cur;
+    }
+    cur = next;
+  }
+  return cur;
+}
+
+const lang::DataType* Lowerer::ResolveSignalAstType(SignalId sid) const {
+  if (!sid.IsValid() || sid.Index() >= design_.signals.size()) {
+    return nullptr;
+  }
+  if (const auto pit = pkg_var_ast_types_.find(sid.raw); pit != pkg_var_ast_types_.end()) {
+    return pit->second.first;
+  }
+  const ir::SimSignal& s = design_.signals[sid.Index()];
+  if (!s.scope.IsValid() || s.scope.Index() >= scopes_.size()) {
+    return nullptr;
+  }
+  const ScopeContext& sc = scopes_[s.scope.Index()];
+  if (sc.elab == nullptr || sc.elab->decl == nullptr) {
+    return nullptr;
+  }
+  for (const lang::ModuleItem& it : sc.elab->decl->items) {
+    if (const auto* vd = std::get_if<lang::VarDecl>(&it.node); vd != nullptr && vd->name == s.name) {
+      return &vd->type;
+    }
+  }
+  for (const lang::PortDecl& pd : sc.elab->decl->ports) {
+    if (pd.name == s.name) {
+      return &pd.type;
+    }
+  }
+  return nullptr;
+}
+
+const lang::DataType* Lowerer::ResolveClassFieldAstType(ClassId owner,
+                                                        std::string_view fname) const {
+  for (ClassId w = owner; w.IsValid() && w.Index() < design_.classes.size();
+       w = design_.classes[w.Index()].base_class) {
+    if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()] != nullptr) {
+      for (const lang::VarDecl& f : class_ast_by_id_[w.Index()]->fields) {
+        if (f.name == fname) {
+          return &f.type;
+        }
+      }
+    }
+  }
+  return nullptr;
+}
+
+void Lowerer::CollectStructFieldSubHandleOffsets(const lang::Expr& lhs_ast,
+                                                 const StructFieldChain& chain,
+                                                 std::optional<size_t> sidx,
+                                                 const LocalFrameBuilder* fb,
+                                                 std::vector<uint32_t>& offs,
+                                                 std::vector<ir::HvlKind>& kinds) const {
+  if (chain.leaf_field == nullptr || chain.leaf_field->sub_fields.empty()) {
+    return;
+  }
+  const lang::ResolvedStructField& lf = *chain.leaf_field;
+  std::vector<std::string_view> field_names;
+  for (const lang::Expr* cur = &lhs_ast; cur != nullptr && cur != chain.root_expr;) {
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&cur->node); mem != nullptr) {
+      field_names.push_back(mem->member);
+      cur = mem->base.get();
+    } else if (const auto* ix = std::get_if<lang::IndexExpr>(&cur->node); ix != nullptr) {
+      cur = ix->base.get();
+    } else {
+      break;
+    }
+  }
+  std::ranges::reverse(field_names);
+
+  const lang::Expr* base_e = chain.root_expr;
+  while (base_e != nullptr) {
+    const auto* ix = std::get_if<lang::IndexExpr>(&base_e->node);
+    if (ix == nullptr || !ix->base) break;
+    base_e = ix->base.get();
+  }
+
+  const lang::DataType* root_dt = nullptr;
+  lang::DataType root_probe;
+  std::string cur_pkg = current_pkg_ctx_;
+  std::optional<size_t> eff_sidx = sidx;
+  ClassId cur_cls = current_class_;
+  auto probe_from_rt = [&](const lang::ResolvedType& rt) -> const lang::DataType* {
+    if (rt.type_name.empty()) return nullptr;
+    std::string_view tn = rt.type_name;
+    root_probe.kind = lang::BaseTypeKind::kNamed;
+    if (const size_t sep = tn.find("::"); sep != std::string_view::npos) {
+      root_probe.package_name = std::string(tn.substr(0u, sep));
+      root_probe.type_name = std::string(tn.substr(sep + 2u));
+    } else {
+      root_probe.package_name.clear();
+      root_probe.type_name = std::string(tn);
+    }
+    return &root_probe;
+  };
+  if (base_e != nullptr) {
+    if (const auto* id = std::get_if<lang::IdentExpr>(&base_e->node); id != nullptr) {
+      const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
+      if (unqual && fb != nullptr) {
+        if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
+          if (const auto sit = fb->slot_ast_types.find(lit->second); sit != fb->slot_ast_types.end())
+            root_dt = sit->second;
+          if (root_dt == nullptr)
+            if (const auto tit = fb->type_by_name.find(id->name); tit != fb->type_by_name.end())
+              root_dt = probe_from_rt(tit->second);
+        } else if (const auto stit = fb->static_types.find(id->name);
+                   stit != fb->static_types.end()) {
+          root_dt = probe_from_rt(stit->second);
+        }
+      }
+      if (root_dt == nullptr && unqual && current_class_.IsValid())
+        root_dt = ResolveClassFieldAstType(current_class_, id->name);
+      if (root_dt == nullptr && unqual && sidx.has_value() && *sidx < scopes_.size()) {
+        if (const auto sid = scopes_[*sidx].FindDirectSignal(id->name); sid.has_value())
+          root_dt = ResolveSignalAstType(*sid);
+        if (root_dt == nullptr && scopes_[*sidx].elab != nullptr &&
+            scopes_[*sidx].elab->decl != nullptr) {
+          for (const lang::ModuleItem& it : scopes_[*sidx].elab->decl->items)
+            if (const auto* vd = std::get_if<lang::VarDecl>(&it.node);
+                vd != nullptr && vd->name == id->name) {
+              root_dt = &vd->type;
+              break;
+            }
+        }
+        if (root_dt != nullptr) cur_cls = ClassId::Invalid(), cur_pkg.clear();
+      }
+      if (root_dt == nullptr && !HasInnerNonPackageBinding(*id, sidx, fb)) {
+        if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base_e->loc);
+            psid.has_value()) {
+          if (const auto pit = pkg_var_ast_types_.find(psid->raw); pit != pkg_var_ast_types_.end())
+            root_dt = pit->second.first, cur_pkg = pit->second.second, eff_sidx = std::nullopt,
+            cur_cls = ClassId::Invalid();
+        } else if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value()) {
+          if (const auto pit = pkg_array_ast_types_.find(paid->raw);
+              pit != pkg_array_ast_types_.end())
+            root_dt = pit->second.first, cur_pkg = pit->second.second, eff_sidx = std::nullopt,
+            cur_cls = ClassId::Invalid();
+        }
+      }
+    } else if (const auto* mem = std::get_if<lang::MemberExpr>(&base_e->node);
+               mem != nullptr && mem->base != nullptr) {
+      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+        root_dt = ResolveClassFieldAstType(cdef->id, mem->member), cur_cls = cdef->id;
+        if (root_dt != nullptr && cdef->id.Index() < class_pkg_by_id_.size() &&
+            !class_pkg_by_id_[cdef->id.Index()].empty())
+          cur_pkg = class_pkg_by_id_[cdef->id.Index()], eff_sidx = std::nullopt;
+      }
+      if (root_dt == nullptr) {
+        const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
+        if (b.signal.has_value()) root_dt = ResolveSignalAstType(*b.signal);
+        if (root_dt == nullptr && b.type != nullptr) root_dt = probe_from_rt(*b.type);
+        if (root_dt != nullptr) cur_cls = ClassId::Invalid(), cur_pkg.clear();
+      }
+    }
+  }
+
+  const lang::DataType* cur_dt = root_dt;
+  const LocalFrameBuilder* hop_fb = fb;
+  for (std::string_view fname : field_names) {
+    cur_dt = ChaseTypedefAstWithBlocks(cur_dt, cur_pkg, eff_sidx, hop_fb, &cur_cls);
+    hop_fb = nullptr;
+    if (cur_dt == nullptr || cur_dt->struct_fields.empty()) {
+      cur_dt = nullptr;
+      break;
+    }
+    const lang::DataType* next_dt = nullptr;
+    for (const lang::StructFieldDecl& af : cur_dt->struct_fields) {
+      if (af.name == fname && af.type != nullptr) {
+        next_dt = af.type.get();
+        break;
+      }
+    }
+    cur_dt = next_dt;
+  }
+  if (cur_dt != nullptr) {
+    cur_dt = ChaseTypedefAstWithBlocks(cur_dt, cur_pkg, eff_sidx, hop_fb, &cur_cls);
+    if (cur_dt == &root_probe) cur_dt = nullptr;
+  }
+
+  lang::ResolvedType sub_rt;
+  sub_rt.width = (lf.packed_elem_width > 0u) ? lf.packed_elem_width : lf.width;
+  sub_rt.is_signed = lf.is_signed, sub_rt.four_state = lf.four_state;
+  sub_rt.is_packed = lf.is_packed, sub_rt.struct_fields = lf.sub_fields;
+  const ScopedPkgCtx pkg_guard(current_pkg_ctx_, cur_pkg);
+  const ScopedClassCtx cls_guard(current_class_, cur_cls);
+  CollectStructHandleOffsets(cur_dt, sub_rt, eff_sidx, {}, offs);
+  AlignStructHandleKinds(sub_rt.struct_fields, offs, kinds);
 }
 
 }  // namespace svpp::frontend::detail

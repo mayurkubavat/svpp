@@ -1672,4 +1672,462 @@ endmodule
   EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_vif"))->ToU64().value_or(0u), 1u);
 }
 
+// =============================================================================
+// 18. Static Read-Only `input` Container Clone Elision & Skip-Init Callee Locals
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, ReadOnlyInputContainerCloneElisionAndZeroThrowawayAllocs) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  class MiniPacker;
+    bit m_bits[$];
+    int total_bytes = 0;
+
+    function void pack_bytes(input bit [7:0] data[]);
+      for (int i = 0; i < data.size(); i++) begin
+        total_bytes = total_bytes + data[i];
+      end
+      m_bits.push_back(data[0][0]);
+    endfunction
+  endclass
+
+  bit [7:0] big_buf[];
+  int q_in[$];
+  int aa_in[int];
+
+  int sum_da = 0;
+  int sum_wrap = 0;
+  int sum_q = 0;
+  int sum_aa = 0;
+  int packer_sum = 0;
+  int packer_bits = 0;
+
+  function automatic int checksum_da(input bit [7:0] data_buf[]);
+    int acc = 0;
+    for (int i = 0; i < data_buf.size(); i++) begin
+      acc = acc + data_buf[i];
+    end
+    return acc;
+  endfunction
+
+  function automatic int checksum_wrapper(input bit [7:0] data_buf[]);
+    return checksum_da(data_buf);
+  endfunction
+
+  function automatic int checksum_q(input int q[$]);
+    int acc = 0;
+    for (int i = 0; i < q.size(); i++) begin
+      acc = acc + q[i];
+    end
+    return acc;
+  endfunction
+
+  function automatic int checksum_aa(input int aa[int]);
+    int acc = 0;
+    int k;
+    if (aa.first(k)) begin
+      do begin
+        acc = acc + aa[k];
+      end while (aa.next(k));
+    end
+    return acc;
+  endfunction
+
+  initial begin
+    automatic MiniPacker p = new();
+    big_buf = new[4096];
+    for (int i = 0; i < 4096; i++) begin
+      big_buf[i] = i[7:0];
+    end
+    q_in = '{3, 7, 11, 19};
+    aa_in[1] = 100;
+    aa_in[2] = 250;
+    aa_in[3] = 50;
+
+    for (int n = 0; n < 500; n++) begin
+      sum_da = checksum_da(big_buf);
+      sum_wrap = checksum_wrapper(big_buf);
+      sum_q = checksum_q(q_in);
+      sum_aa = checksum_aa(aa_in);
+      p.pack_bytes(big_buf);
+    end
+    packer_sum = p.total_bytes;
+    packer_bits = p.m_bits.size();
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("ro_input_clone_elision.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  RunOptions opts;
+  opts.enable_hvl_gc = false;                        // No GC: every leaked alloc stays visible.
+  opts.max_mem_bytes_override = 256u * 1024u;        // 256 KiB cap (500x3x4KiB = 6 MiB if cloned!).
+
+  Kernel k(*design, opts);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  // Sum of i[7:0] over i in 0..4095 = 16 * (255 * 256 / 2) = 522240.
+  constexpr uint64_t kExpectedDa = 522240u;
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.sum_da"))->ToU64().value_or(0u),
+            kExpectedDa);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.sum_wrap"))->ToU64().value_or(0u),
+            kExpectedDa);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.sum_q"))->ToU64().value_or(0u), 40u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.sum_aa"))->ToU64().value_or(0u), 400u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.packer_sum"))->ToU64().value_or(0u),
+            kExpectedDa * 500u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.packer_bits"))->ToU64().value_or(0u),
+            500u);
+
+  // Without GC, total live containers and estimated heap bytes must remain O(1), NOT O(500 calls)!
+  const ProfileReport rep = k.CaptureProfileReport();
+  EXPECT_LE(rep.dyn_array_count, 8u);
+  EXPECT_LE(rep.queue_count, 8u);
+  EXPECT_LE(rep.assoc_array_count, 8u);
+  EXPECT_LT(k.Heap().EstimatedBytes(), 64u * 1024u);
+  EXPECT_LT(k.Heap().AllocsSinceGc(), 64u);
+}
+
+// =============================================================================
+// 19. Mutating, Aliasing, and Coercing `input` Containers Still Deep-Clone
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, MutatingAliasingAndCoercingInputContainersStillDeepClone) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  bit [7:0] g_buf[];
+  bit [7:0] caller_da[];
+  int caller_q[$];
+  int caller_aa[string];
+  logic [7:0] arr_4s[];
+  int g_q[$];
+  int q_escape_arr[2][$];
+  int out_sink[4];
+
+  typedef struct {
+    int q[$];
+  } box_t;
+
+  class InnerMut;
+    function new();
+      g_q[0] = 777;
+    endfunction
+  endclass
+
+  class OuterAutoInit;
+    InnerMut inner = new();
+  endclass
+
+  class BufHolder;
+    int mbuf[$];
+  endclass
+
+  class BufMutator;
+    function int size();
+      g_q[0] = 666;
+      return 42;
+    endfunction
+  endclass
+
+  class StaticCollision;
+    static BufMutator mbuf;
+  endclass
+
+  int ok_da_elem = 0;
+  int ok_da_new = 0;
+  int ok_q = 0;
+  int ok_aa = 0;
+  int ok_global_alias = 0;
+  int ok_ref_alias = 0;
+  int ok_4s_to_2s = 0;
+  int ok_arr_escape = 0;
+  int ok_struct_elem_escape = 0;
+  int ok_later_arg_mut = 0;
+  int ok_out_lval_mut = 0;
+  int ok_member_init_new = 0;
+  int ok_field_collision = 0;
+
+  function automatic int mutate_da_elem(input bit [7:0] data_buf[]);
+    data_buf[0] = 8'hFF;
+    return data_buf[0];
+  endfunction
+
+  function automatic int mutate_da_new(input bit [7:0] data_buf[]);
+    data_buf = new[1];
+    data_buf[0] = 8'hAA;
+    return data_buf.size();
+  endfunction
+
+  function automatic int mutate_q(input int q[$]);
+    q.push_back(999);
+    void'(q.pop_front());
+    return q.size();
+  endfunction
+
+  function automatic int mutate_aa(input int aa[string]);
+    aa["k"] = 999;
+    aa.delete("a");
+    return aa.num();
+  endfunction
+
+  function automatic int read_while_mutating_global(input bit [7:0] data_buf[]);
+    int before_v = data_buf[0];
+    g_buf[0] = 8'hEE;
+    return (before_v == 8'h11 && data_buf[0] == 8'h11) ? 1 : 0;
+  endfunction
+
+  function automatic int read_while_mutating_ref(input bit [7:0] a[], ref bit [7:0] b[]);
+    int before_v = a[0];
+    b[0] = 8'hDD;
+    return (before_v == 8'h22 && a[0] == 8'h22) ? 1 : 0;
+  endfunction
+
+  function automatic int read_2s_from_4s(input bit [7:0] b2[]);
+    return (b2[0] === 8'h00 && b2[1] === 8'h5A) ? 1 : 0;
+  endfunction
+
+  function automatic void store_into_fixed_arr(input int q[$]);
+    q_escape_arr[0] = q;
+  endfunction
+
+  function automatic box_t get_box0(input box_t arr[]);
+    return arr[0];
+  endfunction
+
+  function automatic int mut_g_q();
+    g_q[0] = 555;
+    return 1;
+  endfunction
+
+  function automatic int ro_read_first(input int q[$], input int tag);
+    return q[0] + tag;
+  endfunction
+
+  function automatic void ro_copy_first(input int q[$], output int dst);
+    dst = q[0];
+  endfunction
+
+  function automatic int ro_with_outer_new(input int q[$]);
+    int before_v = q[0];
+    OuterAutoInit o = new();
+    return (before_v == 88 && q[0] == 88 && o != null) ? 1 : 0;
+  endfunction
+
+  function automatic int ro_with_colliding_size(input int q[$], input StaticCollision sc);
+    int before_v = q[0];
+    int sz = sc.mbuf.size();
+    return (before_v == 55 && q[0] == 55 && sz == 42) ? 1 : 0;
+  endfunction
+
+  initial begin
+    automatic box_t boxes[];
+    automatic box_t got;
+    automatic StaticCollision sc = new();
+    automatic BufHolder bh = new();
+    bh.mbuf.push_back(1);
+    StaticCollision::mbuf = new();
+
+    caller_da = '{8'h12, 8'h34};
+    ok_da_elem = (mutate_da_elem(caller_da) == 8'hFF && caller_da[0] == 8'h12 &&
+                  caller_da[1] == 8'h34);
+    ok_da_new = (mutate_da_new(caller_da) == 1 && caller_da.size() == 2 && caller_da[0] == 8'h12);
+
+    caller_q = '{10, 20, 30};
+    ok_q = (mutate_q(caller_q) == 3 && caller_q.size() == 3 && caller_q[0] == 10 &&
+            caller_q[2] == 30);
+
+    caller_aa["a"] = 1;
+    caller_aa["b"] = 2;
+    ok_aa = (mutate_aa(caller_aa) == 2 && caller_aa.exists("a") && caller_aa["a"] == 1 &&
+             !caller_aa.exists("k"));
+
+    g_buf = '{8'h11, 8'h22};
+    ok_global_alias = (read_while_mutating_global(g_buf) == 1 && g_buf[0] == 8'hEE);
+
+    caller_da = '{8'h22, 8'h33};
+    ok_ref_alias = (read_while_mutating_ref(caller_da, caller_da) == 1 && caller_da[0] == 8'hDD);
+
+    arr_4s = new[2];
+    arr_4s[0] = 8'hxx;
+    arr_4s[1] = 8'h5A;
+    ok_4s_to_2s = read_2s_from_4s(arr_4s);
+
+    // 1a. Fixed-array (`ArrayLval`) escape must deep-clone input container.
+    caller_q = '{10, 20};
+    store_into_fixed_arr(caller_q);
+    q_escape_arr[0].push_back(99);
+    ok_arr_escape = (caller_q.size() == 2 && q_escape_arr[0].size() == 3);
+
+    // 1b. Struct-array with embedded container (`box_t`) must deep-clone input container.
+    boxes = new[1];
+    boxes[0].q = '{7, 8};
+    got = get_box0(boxes);
+    got.q.push_back(99);
+    ok_struct_elem_escape = (boxes[0].q.size() == 2 && got.q.size() == 3);
+
+    // 2. Later arg / output-lval index mutating caller global must deep-clone earlier input arg.
+    g_q = '{100, 200};
+    ok_later_arg_mut = (ro_read_first(g_q, mut_g_q()) == 101 && g_q[0] == 555);
+    g_q = '{300, 400};
+    ro_copy_first(g_q, out_sink[mut_g_q()]);
+    ok_out_lval_mut = (out_sink[1] == 300 && g_q[0] == 555);
+
+    // 3. `Outer::new()` without explicit constructor still tracks `Inner inner = new()`.
+    g_q = '{88, 89};
+    ok_member_init_new = (ro_with_outer_new(g_q) == 1 && g_q[0] == 777);
+
+    // 4. Static class field colliding with container field name (`mbuf`) must not misclassify.
+    g_q = '{55, 56};
+    ok_field_collision = (ro_with_colliding_size(g_q, sc) == 1 && g_q[0] == 666);
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("mutating_aliasing_input_clone.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  auto check_ok = [&](std::string_view name) {
+    const auto sid = design->FindSignal(name);
+    ASSERT_TRUE(sid.has_value()) << name;
+    EXPECT_EQ(k.State().ReadEffective(*sid)->ToU64().value_or(0u), 1u) << name;
+  };
+  check_ok("top.ok_da_elem");
+  check_ok("top.ok_da_new");
+  check_ok("top.ok_q");
+  check_ok("top.ok_aa");
+  check_ok("top.ok_global_alias");
+  check_ok("top.ok_ref_alias");
+  check_ok("top.ok_4s_to_2s");
+  check_ok("top.ok_arr_escape");
+  check_ok("top.ok_struct_elem_escape");
+  check_ok("top.ok_later_arg_mut");
+  check_ok("top.ok_out_lval_mut");
+  check_ok("top.ok_member_init_new");
+  check_ok("top.ok_field_collision");
+}
+
+// =============================================================================
+// 20. Suspending & Forking Tasks Do NOT Elide Input Container Clones
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, SuspendingAndForkingTasksPreserveInputContainerSnapshot) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  int q_direct[$];
+  int q_nested[$];
+  int q_fork[$];
+  int out_direct = 0;
+  int out_nested = 0;
+  int out_fork = 0;
+
+  task automatic read_after_delay(input int q[$], output int res_v);
+    #5;
+    res_v = q[0];
+  endtask
+
+  task automatic delay_helper();
+    #5;
+  endtask
+
+  task automatic read_via_helper(input int q[$], output int res_v);
+    delay_helper();
+    res_v = q[0];
+  endtask
+
+  task automatic spawn_reader(input int q[$]);
+    fork
+      begin
+        #2;
+        out_fork = q[0];
+      end
+    join_none
+  endtask
+
+  initial begin
+    q_direct = '{42, 43};
+    q_nested = '{77, 78};
+    q_fork = '{123, 124};
+
+    fork
+      read_after_delay(q_direct, out_direct);
+      read_via_helper(q_nested, out_nested);
+      begin
+        spawn_reader(q_fork);
+        #1;
+        q_direct[0] = 999;
+        q_nested[0] = 888;
+        q_fork[0] = 777;
+      end
+    join
+    #5;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("suspending_forking_input_clone.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.out_direct"))->ToU64().value_or(0u),
+            42u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.out_nested"))->ToU64().value_or(0u),
+            77u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.out_fork"))->ToU64().value_or(0u),
+            123u);
+}
+
+// =============================================================================
+// 21. Defaulted / Omitted & `output` Container Parameter Slots Initialized Cleanly
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, DefaultedAndOutputContainerParamSlotsInitializedCleanly) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  int out_q[$];
+  int ok_default = 0;
+  int ok_output = 0;
+
+  function automatic int sum_with_default(input int q[$] = '{10, 20, 30});
+    int s = 0;
+    for (int i = 0; i < q.size(); i++) s = s + q[i];
+    return s;
+  endfunction
+
+  function automatic void fill_output_q(input int base, output int dst[$]);
+    dst.push_back(base);
+    dst.push_back(base + 1);
+  endfunction
+
+  initial begin
+    automatic int custom_q[$] = '{5, 6};
+    ok_default = (sum_with_default() == 60 && sum_with_default(custom_q) == 11);
+    out_q = '{99, 98, 97};
+    fill_output_q(40, out_q);
+    ok_output = (out_q.size() == 2 && out_q[0] == 40 && out_q[1] == 41);
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("default_output_container_params.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_default"))->ToU64().value_or(0u),
+            1u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_output"))->ToU64().value_or(0u),
+            1u);
+}
+
 }  // namespace

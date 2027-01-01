@@ -624,7 +624,8 @@ bool Lowerer::IsSubprogramTemplatePure(uint32_t sub_id) {
             !sub.return_is_real && !sub.return_is_shortreal;
   if (ok) {
     for (const ir::SubprogramArgMeta& arg : sub.args) {
-      if (arg.dir != ir::ArgDir::kInput || arg.is_real || arg.is_shortreal || arg.is_open_array) {
+      if (arg.dir != ir::ArgDir::kInput || arg.is_real || arg.is_shortreal || arg.is_open_array ||
+          !arg.dpi_fixed_dims.empty()) {
         ok = false;
         break;
       }

@@ -120,7 +120,8 @@ Status Lowerer::PopulateCollectionLitPattern(ir::CollectionLitIrExpr& clit,
                                              const lang::ResolvedUnpackedDim* this_dim,
                                              const lang::ResolvedType* elem_hint,
                                              std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                             const std::string& pkg_ctx, SourceLoc loc) {
+                                             const std::string& pkg_ctx, SourceLoc loc,
+                                             const lang::DataType* leaf_ast_dt) {
   const size_t eval_sidx = sidx.value_or(scopes_.size());
   const bool elem_has_udims = (elem_hint != nullptr && !elem_hint->unpacked_dims.empty());
 
@@ -177,7 +178,7 @@ Status Lowerer::PopulateCollectionLitPattern(ir::CollectionLitIrExpr& clit,
       const ir::HvlKind leaf_hk = ClassifyHvlKind(hint, {}, sidx);
       sub.elem_is_handle = IsGcTracedHvlKind(leaf_hk) && leaf_hk != ir::HvlKind::kString;
       if (!hint.struct_fields.empty()) {
-        CollectStructHandleOffsets(nullptr, hint, sidx, {}, sub.elem_handle_offsets);
+        CollectStructHandleOffsets(leaf_ast_dt, hint, sidx, {}, sub.elem_handle_offsets);
         AlignStructHandleKinds(hint.struct_fields, sub.elem_handle_offsets, sub.elem_handle_kinds);
       }
     }
@@ -394,12 +395,12 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignPatternExpr(const lang::AssignPatternE
   const auto has_packed_agg = [](const lang::ResolvedType& rt) noexcept {
     return !rt.struct_fields.empty() || (rt.is_packed && !rt.packed_dims.empty());
   };
+  lang::DataType pdt;
+  bool has_pdt = false;
   if ((target_rt == nullptr || (!has_packed_agg(*target_rt) && target_rt->unpacked_dims.empty())) &&
       !node.target_type.empty()) {
-    lang::DataType pdt;
     pdt.kind = lang::BaseTypeKind::kNamed;
-    pdt.type_name = node.target_type;
-    pdt.package_name = node.package_scope;
+    pdt.type_name = node.target_type, pdt.package_name = node.package_scope, has_pdt = true;
     resolved_pat_rt = ResolveDataTypeFull(pdt, sidx);
     if (resolved_pat_rt.unpacked_dims.empty()) {
       if (const auto* td_udims = LookupTypedefUnpackedDims(pdt, sidx); td_udims != nullptr) {
@@ -443,7 +444,8 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignPatternExpr(const lang::AssignPatternE
       const ir::HvlKind leaf_hk = ClassifyHvlKind(*target_rt, {}, sidx);
       clit.elem_is_handle = IsGcTracedHvlKind(leaf_hk) && leaf_hk != ir::HvlKind::kString;
       if (!target_rt->struct_fields.empty()) {
-        CollectStructHandleOffsets(nullptr, *target_rt, sidx, {}, clit.elem_handle_offsets);
+        CollectStructHandleOffsets(has_pdt ? &pdt : nullptr, *target_rt, sidx, {},
+                                   clit.elem_handle_offsets);
         AlignStructHandleKinds(target_rt->struct_fields, clit.elem_handle_offsets,
                                clit.elem_handle_kinds);
       }
@@ -454,14 +456,13 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignPatternExpr(const lang::AssignPatternE
   const lang::ResolvedType* item_hint = nullptr;
   if (target_rt != nullptr && (has_packed_agg(*target_rt) || has_inner_udims)) {
     elem_hint_storage = *target_rt;
-    if (!elem_hint_storage.unpacked_dims.empty()) {
+    if (!elem_hint_storage.unpacked_dims.empty())
       elem_hint_storage.unpacked_dims.erase(elem_hint_storage.unpacked_dims.begin());
-    }
     item_hint = &elem_hint_storage;
   }
 
-  SVPP_RETURN_IF_ERROR(
-      PopulateCollectionLitPattern(clit, node, this_dim, item_hint, sidx, fb, pkg_ctx, loc));
+  SVPP_RETURN_IF_ERROR(PopulateCollectionLitPattern(
+      clit, node, this_dim, item_hint, sidx, fb, pkg_ctx, loc, has_pdt ? &pdt : nullptr));
   return std::make_unique<ir::IrExpr>(
       ir::IrExpr{.node = std::make_unique<ir::CollectionLitIrExpr>(std::move(clit)), .loc = loc});
 }
@@ -542,14 +543,15 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
       full_dims.push_back(HvlKindToResolvedDim(dk));
     }
   };
-  bool has_lhs_handle_offsets = false;
+  bool has_lhs_handle_offsets = resolved_struct_field;
+  const lang::DataType* leaf_ast_dt = nullptr;
   auto populate_from_signal = [&](const ir::SimSignal& s, bool from_index) {
     copy_coll(s.hvl_elem_width, s.hvl_elem_signed, s.hvl_elem_four_state, s.hvl_elem_is_string,
               s.class_id.IsValid() || (!from_index && IsGcTracedHvlKind(s.hvl_elem_kind)),
               !from_index && s.hvl_key_is_string, from_index ? 0u : s.hvl_key_width,
               from_index || s.hvl_key_signed, from_index ? ir::HvlKind::kNone : s.hvl_elem_kind,
               s.embedded_handle_offsets, s.embedded_handle_kinds);
-    has_lhs_handle_offsets = true;
+    has_lhs_handle_offsets = true, leaf_ast_dt = ResolveSignalAstType(s.id);
     raw_elem_type = lookup_sig_type(s);
     const std::optional<size_t> sig_sidx = (s.scope.IsValid() && s.scope.Index() < scopes_.size())
                                                ? std::optional<size_t>{s.scope.Index()}
@@ -592,6 +594,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
               from_index || lm.hvl_key_signed, from_index ? ir::HvlKind::kNone : lm.hvl_elem_kind,
               lm.embedded_handle_offsets, lm.embedded_handle_kinds);
     has_lhs_handle_offsets = true;
+    if (const auto ait = fb->slot_ast_types.find(slot); ait != fb->slot_ast_types.end())
+      leaf_ast_dt = ait->second;
     if (const auto it = fb->type_by_name.find(lm.name); it != fb->type_by_name.end())
       raw_elem_type = &it->second;
     if (fb->subprogram != nullptr) {
@@ -637,7 +641,7 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
       clit.key_width = meta.unpacked_dims[peel_count].key_width;
       clit.key_signed = meta.unpacked_dims[peel_count].key_signed;
     }
-    has_lhs_handle_offsets = true;
+    has_lhs_handle_offsets = true, leaf_ast_dt = ResolveClassFieldAstType(owner, fname);
     if (owner.Index() < class_field_types_.size())
       if (const auto ft = class_field_types_[owner.Index()].find(fname);
           ft != class_field_types_[owner.Index()].end())
@@ -761,7 +765,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
       if (!has_lhs_handle_offsets ||
           clit.elem_handle_kinds.size() != clit.elem_handle_offsets.size()) {
         clit.elem_handle_offsets.clear(), clit.elem_handle_kinds.clear();
-        CollectStructHandleOffsets(nullptr, elem_hint_storage, sidx, {}, clit.elem_handle_offsets);
+        CollectStructHandleOffsets(leaf_ast_dt, elem_hint_storage, sidx, {},
+                                   clit.elem_handle_offsets);
         AlignStructHandleKinds(elem_hint_storage.struct_fields, clit.elem_handle_offsets,
                                clit.elem_handle_kinds);
       }
@@ -769,8 +774,8 @@ Result<ir::IrExprPtr> Lowerer::LowerCollectionLiteral(
   }
 
   if (const auto* pat = std::get_if<lang::AssignPatternExpr>(&expr.node)) {
-    SVPP_RETURN_IF_ERROR(
-        PopulateCollectionLitPattern(clit, *pat, this_dim, elem_hint, sidx, fb, pkg_ctx, loc));
+    SVPP_RETURN_IF_ERROR(PopulateCollectionLitPattern(clit, *pat, this_dim, elem_hint, sidx, fb,
+                                                      pkg_ctx, loc, leaf_ast_dt));
   } else {
     clit.is_concat = true;
     const bool elem_has_udims = (elem_hint != nullptr && !elem_hint->unpacked_dims.empty());

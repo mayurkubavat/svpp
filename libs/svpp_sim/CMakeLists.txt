@@ -60,6 +60,7 @@ add_library(
   src/kernel_crv_static_paths.cpp
   src/kernel_systasks.cpp
   src/kernel_sync_call.cpp
+  src/kernel_subprog_readonly.cpp
   src/kernel_file_io.cpp
   src/kernel_readmem.cpp
   src/kernel_timescale_fmt.cpp

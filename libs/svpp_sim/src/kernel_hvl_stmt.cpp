@@ -456,10 +456,7 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
           runtime_error.value_or(Error::Make(ErrorCode::kResourceLimit, "recursion limit")));
     }
     std::vector<Logic4> callee_locals;
-    callee_locals.reserve(sub.locals.size());
-    for (const ir::LocalSlotMeta& m : sub.locals) {
-      callee_locals.push_back(AllocInitialLocalValue(m));
-    }
+    InitCalleeLocals(sub, callee_locals, node.args);
     for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
       if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
         const bool is_def = (i < 64u) && ((node.default_arg_mask & (uint64_t{1} << i)) != 0u);
@@ -497,10 +494,10 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
                    (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                     sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                     sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-          callee_locals[slot] = CloneContainerIfNeeded(sub.locals[slot].hvl_kind, arg_hk, av.logic,
-                                                       sub.locals[slot].queue_capacity,
-                                                       detail::FixedArrayBoundsOf(sub.locals[slot]),
-                                                       0u, sub.locals[slot].hvl_elem_four_state);
+          const bool allow_elide = !CanLaterArgsOrOutTargetsMutate(node.args, &node.arg_lvals, i);
+          callee_locals[slot] = CloneInputArgIfNeeded(*target_sub_id, i, sub.locals[slot], arg_hk,
+                                                      av.logic, av.is_fresh_temp_container,
+                                                      allow_elide);
         } else if (sub.args[i].is_real) {
           const double rv = EvalValAsDouble(av);
           callee_locals[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false);
@@ -628,6 +625,138 @@ uint32_t Kernel::Impl::EnsureStructQueueHandle(const ir::SimDesign& design, Stat
   if (qh == 0u)
     return ReportHeapLimitIfExceeded(), 0u;
   return TryWriteBackSliceHandle(design, state, *node.receiver, qh, locals, now, driver) ? qh : 0u;
+}
+
+namespace {
+
+[[nodiscard]] bool ExprCanMutateExternalContainers(const ir::IrExpr* ex) noexcept {
+  if (ex == nullptr) return false;
+  auto any_e = [](const std::vector<ir::IrExprPtr>& es) noexcept {
+    return std::ranges::any_of(
+        es, [](const auto& e) noexcept { return ExprCanMutateExternalContainers(e.get()); });
+  };
+  return std::visit(
+      [&](const auto& nd) -> bool {
+        using T = std::decay_t<decltype(nd)>;
+        if constexpr (std::is_same_v<T, ir::ConstExpr> || std::is_same_v<T, ir::StringConstExpr> ||
+                      std::is_same_v<T, ir::SignalReadExpr> ||
+                      std::is_same_v<T, ir::LocalReadExpr> || std::is_same_v<T, ir::ThisIrExpr> ||
+                      std::is_same_v<T, ir::NullIrExpr> || std::is_same_v<T, ir::DollarIrExpr> ||
+                      std::is_same_v<T, ir::ScopeHandleIrExpr> ||
+                      std::is_same_v<T, ir::CovTypeQueryIrExpr>)
+          return false;
+        else if constexpr (std::is_same_v<T, ir::FuncCallIrExpr> ||
+                           std::is_same_v<T, std::unique_ptr<ir::HvlMethodCallIrExpr>> ||
+                           std::is_same_v<T, std::unique_ptr<ir::HvlNewIrExpr>> ||
+                           std::is_same_v<T, ir::AssignmentIrExpr> ||
+                           std::is_same_v<T, std::unique_ptr<ir::RandomizeIrExpr>> ||
+                           std::is_same_v<T, ir::ArrayMethodIrExpr> ||
+                           std::is_same_v<T, ir::SysFuncIrExpr>)
+          return true;
+        else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>)
+          return nd.incdec_lval != nullptr || ExprCanMutateExternalContainers(nd.operand.get());
+        else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>)
+          return ExprCanMutateExternalContainers(nd.lhs.get()) ||
+                 ExprCanMutateExternalContainers(nd.rhs.get());
+        else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>)
+          return ExprCanMutateExternalContainers(nd.cond.get()) ||
+                 ExprCanMutateExternalContainers(nd.then_expr.get()) ||
+                 ExprCanMutateExternalContainers(nd.else_expr.get());
+        else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>)
+          return any_e(nd.indices);
+        else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>)
+          return any_e(nd.parts);
+        else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>)
+          return ExprCanMutateExternalContainers(nd.dyn_count.get()) || any_e(nd.parts);
+        else if constexpr (std::is_same_v<T, ir::SliceIrExpr>)
+          return ExprCanMutateExternalContainers(nd.base.get()) ||
+                 ExprCanMutateExternalContainers(nd.lsb_expr.get());
+        else if constexpr (std::is_same_v<T, ir::CastIrExpr>)
+          return ExprCanMutateExternalContainers(nd.operand.get());
+        else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>)
+          return ExprCanMutateExternalContainers(nd.handle_expr.get()) ||
+                 ExprCanMutateExternalContainers(nd.key_expr.get());
+        else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr> ||
+                           std::is_same_v<T, ir::CrvModeIrExpr>)
+          return ExprCanMutateExternalContainers(nd.obj_expr.get());
+        else if constexpr (std::is_same_v<T, ir::ScopeArrayIndexIrExpr>)
+          return ExprCanMutateExternalContainers(nd.index_expr.get());
+        else if constexpr (std::is_same_v<T, ir::StreamIrExpr>)
+          return ExprCanMutateExternalContainers(nd.slice_size_expr.get()) ||
+                 std::ranges::any_of(nd.items, [](const auto& it) noexcept {
+                   return ExprCanMutateExternalContainers(it.expr.get());
+                 });
+        else if constexpr (std::is_same_v<T, std::unique_ptr<ir::CollectionLitIrExpr>>)
+          return nd != nullptr && any_e(nd->elems);
+        else if constexpr (std::is_same_v<T, ir::InsideIrExpr>)
+          return ExprCanMutateExternalContainers(nd.value.get()) ||
+                 std::ranges::any_of(nd.ranges, [](const auto& r) noexcept {
+                   return ExprCanMutateExternalContainers(r.low.get()) ||
+                          ExprCanMutateExternalContainers(r.high.get());
+                 });
+        else
+          static_assert(!std::is_same_v<T, T>, "Unhandled IrExpr");
+      },
+      ex->node);
+}
+
+[[nodiscard]] bool SliceChainCanMutate(const ir::BitSliceTarget* leaf) noexcept {
+  for (const auto* cur = leaf; cur != nullptr; cur = cur->parent.get())
+    if (ExprCanMutateExternalContainers(cur->lsb_expr.get())) return true;
+  return false;
+}
+
+[[nodiscard]] bool LvalExprsCanMutate(const ir::IrLvalue& lv) noexcept {
+  return std::visit(
+      [](const auto& nd) -> bool {
+        using T = std::decay_t<decltype(nd)>;
+        if constexpr (std::is_same_v<T, ir::SignalLval> || std::is_same_v<T, ir::LocalLval>)
+          return SliceChainCanMutate(nd.slice.get());
+        else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ArrayLval>>)
+          return nd != nullptr &&
+                 (SliceChainCanMutate(nd->slice.get()) ||
+                  std::ranges::any_of(nd->indices, [](const auto& e) noexcept {
+                    return ExprCanMutateExternalContainers(e.get());
+                  }));
+        else if constexpr (std::is_same_v<T, ir::ConcatLval>)
+          return std::ranges::any_of(
+              nd.parts, [](const auto& p) noexcept { return LvalExprsCanMutate(p); });
+        else if constexpr (std::is_same_v<T, std::unique_ptr<ir::HvlIndexLval>>)
+          return nd != nullptr &&
+                 (ExprCanMutateExternalContainers(nd->handle_expr.get()) ||
+                  ExprCanMutateExternalContainers(nd->key_expr.get()) ||
+                  SliceChainCanMutate(nd->slice.get()));
+        else if constexpr (std::is_same_v<T, std::unique_ptr<ir::ObjFieldLval>>)
+          return nd != nullptr && (ExprCanMutateExternalContainers(nd->obj_expr.get()) ||
+                                   SliceChainCanMutate(nd->slice.get()));
+        else if constexpr (std::is_same_v<T, ir::ArrayRefLval>)
+          return false;
+        else if constexpr (std::is_same_v<T, std::unique_ptr<ir::StreamLval>>)
+          return nd != nullptr &&
+                 (ExprCanMutateExternalContainers(nd->slice_size_expr.get()) ||
+                  std::ranges::any_of(nd->items, [](const auto& it) noexcept {
+                    return it.lval != nullptr && LvalExprsCanMutate(*it.lval);
+                  }));
+        else
+          static_assert(!std::is_same_v<T, T>, "Unhandled IrLvalue");
+      },
+      lv.target);
+}
+
+}  // namespace
+
+bool Kernel::Impl::CanLaterArgsOrOutTargetsMutate(
+    std::span<const ir::IrExprPtr> args, const std::vector<std::optional<ir::IrLvalue>>* arg_lvals,
+    size_t arg_idx, bool has_non_input_param) noexcept {
+  for (size_t j = arg_idx + 1u; j < args.size(); ++j)
+    if (ExprCanMutateExternalContainers(args[j].get())) return true;
+  if (arg_lvals != nullptr) {
+    for (const auto& opt_lv : *arg_lvals)
+      if (opt_lv.has_value() && LvalExprsCanMutate(*opt_lv)) return true;
+  } else if (has_non_input_param) {
+    return true;
+  }
+  return false;
 }
 
 }  // namespace svpp::sim

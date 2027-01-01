@@ -146,6 +146,7 @@ Status Lowerer::BindBlockLocalTypedefs(std::span<const std::unique_ptr<lang::Typ
     }
     BindLocalEnumLiterals(type, fb);
     block_typedefs_.insert_or_assign(td->name, std::move(type));
+    block_typedef_asts_.insert_or_assign(td->name, &td->type);
   }
   return OkStatus();
 }

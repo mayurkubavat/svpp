@@ -301,8 +301,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
         if (hn.elem_is_handle)
           hn.elem_width = 64u, hn.elem_signed = false;
       } else if (!lf.sub_fields.empty()) {
-        CollectEmbeddedStructHandles(lf.sub_fields, 0u, hn.elem_handle_offsets,
-                                     hn.elem_handle_kinds);
+        CollectStructFieldSubHandleOffsets(lhs_ast, *schain, sidx, fb, hn.elem_handle_offsets,
+                                           hn.elem_handle_kinds);
         lang::ResolvedType elem_rt;
         elem_rt.width = hn.elem_width, elem_rt.is_signed = hn.elem_signed;
         elem_rt.four_state = lf.four_state, elem_rt.struct_fields = lf.sub_fields;
@@ -345,12 +345,8 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
     if (srt == nullptr && fb != nullptr)
       if (const auto sit = fb->static_types.find(s.name); sit != fb->static_types.end())
         srt = &sit->second;
-    if (srt != nullptr && !srt->struct_fields.empty())
-      CollectStructHandleOffsets(nullptr, *srt, sidx, s.name, hn.elem_handle_offsets),
-          AlignStructHandleKinds(srt->struct_fields, hn.elem_handle_offsets, hn.elem_handle_kinds);
-    else
-      hn.elem_handle_offsets = s.embedded_handle_offsets,
-      hn.elem_handle_kinds = s.embedded_handle_kinds;
+    hn.elem_handle_offsets = s.embedded_handle_offsets,
+    hn.elem_handle_kinds = s.embedded_handle_kinds;
     set_elem_default(srt, s.name, s.hvl_elem_four_state);
   } else if (const auto* ll = std::get_if<ir::LocalLval>(&lhs.target);
              ll != nullptr && !ll->slice.has_value() && fb != nullptr &&

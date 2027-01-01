@@ -77,6 +77,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           blk.label = node.label;
           ScopedBlockFrameGuard block_guard(fb, node.local_imports, active_local_imports_,
                                             &block_typedefs_);
+          const ScopedValue td_ast_guard(block_typedef_asts_);
           SVPP_RETURN_IF_ERROR(BindBlockLocalTypedefs(node.local_typedefs, sidx, fb, true));
           if (fb != nullptr) {
             for (const lang::VarDecl& lv : node.local_vars) {
@@ -286,8 +287,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   .four_state = arr.elem_four_state, .is_real = arr.elem_is_real,
                   .hvl_kind = arr.hvl_elem_kind};
               if (idxs.size() > nd) {
-                SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr be, LowerExpr(*idxs[nd], sidx, fb, nullptr, pkg_ctx));
-                ComposeSliceOntoLval(lv, 0u, 1u, std::move(be));
+                SVPP_RETURN_IF_ERROR(ComposePackedIndexSelectsOntoLval(
+                    lv, FindArrayElemType(aid), std::span(idxs).subspan(nd), sidx, fb, pkg_ctx,
+                    lx.loc));
               }
               return lv;
             };

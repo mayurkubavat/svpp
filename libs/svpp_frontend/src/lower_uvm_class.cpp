@@ -791,8 +791,8 @@ bool Lowerer::PopulateStructFieldCollectionLit(const lang::Expr& lhs_ast,
     clit.elem_is_handle = (clit.elem_kind != ir::HvlKind::kNone);
   else if (!lf.sub_fields.empty())
     elem_rt_out.struct_fields = lf.sub_fields,
-    CollectEmbeddedStructHandles(lf.sub_fields, 0u, clit.elem_handle_offsets,
-                                 clit.elem_handle_kinds);
+    CollectStructFieldSubHandleOffsets(lhs_ast, *schain, sidx, fb, clit.elem_handle_offsets,
+                                       clit.elem_handle_kinds);
   return true;
 }
 

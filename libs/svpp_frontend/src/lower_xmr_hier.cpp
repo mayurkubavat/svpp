@@ -367,6 +367,19 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
   };
 
   const std::string member_key(member_name);
+  auto probe_cb = [&](const ir::SimClockingBlock& cb) -> std::optional<ScopeBinding> {
+    if (const auto msit = cb.signals.find(member_key); msit != cb.signals.end())
+      return ScopeBinding{.signal = msit->second, .type = FindSignalType(msit->second)};
+    if (const auto mait = cb.arrays.find(member_key); mait != cb.arrays.end())
+      return ScopeBinding{.array = mait->second, .type = FindArrayElemType(mait->second)};
+    if ((cb.input_skews.contains(member_key) || cb.output_skews.contains(member_key)) &&
+        cb.owner_scope.IsValid() && cb.owner_scope.Index() < scopes_.size()) {
+      const ScopeContext& octx = scopes_[cb.owner_scope.Index()];
+      if (const auto aid = octx.FindDirectArray(member_key); aid.has_value())
+        return ScopeBinding{.array = *aid, .type = octx.FindDirectArrayElemType(member_key)};
+    }
+    return std::nullopt;
+  };
   auto probe_clocking_in_scope = [&](ScopeId owner_scope,
                                      std::string_view cb_name) -> std::optional<ScopeBinding> {
     if (!owner_scope.IsValid()) return std::nullopt;
@@ -374,10 +387,7 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
     if (sit == clocking_by_scope_name_.end()) return std::nullopt;
     const auto nit = sit->second.find(std::string(cb_name));
     if (nit == sit->second.end() || nit->second >= design_.clockings.size()) return std::nullopt;
-    const ir::SimClockingBlock& cb = design_.clockings[nit->second];
-    if (const auto msit = cb.signals.find(member_key); msit != cb.signals.end())
-      return ScopeBinding{.signal = msit->second, .type = FindSignalType(msit->second)};
-    return std::nullopt;
+    return probe_cb(design_.clockings[nit->second]);
   };
 
   if (const auto* id = std::get_if<lang::IdentExpr>(&base_expr.node);
@@ -424,10 +434,8 @@ ScopeBinding Lowerer::ResolveHierOrIfaceMemberBinding(const lang::Expr& base_exp
       if (const auto vif_cb = LookupVifClocking(*mem->base, mem->member, member_name,
                                                 ClockingLookupDir::kWrite, sidx, fb);
           vif_cb.has_value() && vif_cb->ir_cb != nullptr) {
-        const auto& cb = *vif_cb->ir_cb;
-        if (const auto sit = cb.signals.find(member_key); sit != cb.signals.end()) {
-          return store_and_return(
-              ScopeBinding{.signal = sit->second, .type = FindSignalType(sit->second)}, false);
+        if (const auto b = probe_cb(*vif_cb->ir_cb); b.has_value()) {
+          return store_and_return(*b, false);
         }
       }
     }

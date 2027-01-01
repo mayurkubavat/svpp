@@ -730,4 +730,42 @@ Logic4 Kernel::Impl::AllocInitialLocalValue(const ir::LocalSlotMeta& m) {
   return m.init_val;
 }
 
+void Kernel::Impl::InitCalleeLocalsMask(const ir::SimSubprogram& sub,
+                                        std::vector<Logic4>& callee_locals, uint64_t skip_mask,
+                                        std::span<const uint8_t> skip_wide) {
+  const size_t n_locals = sub.locals.size();
+  callee_locals.clear();
+  callee_locals.reserve(n_locals);
+  for (size_t s = 0u; s < n_locals; ++s) {
+    const bool skip = (s < 64u) ? ((skip_mask & (uint64_t{1} << s)) != 0u)
+                                : (s < skip_wide.size() && skip_wide[s] != 0u);
+    if (skip) {
+      callee_locals.emplace_back();
+    } else {
+      callee_locals.push_back(AllocInitialLocalValue(sub.locals[s]));
+    }
+  }
+}
+
+void Kernel::Impl::InitCalleeLocals(const ir::SimSubprogram& sub,
+                                    std::vector<Logic4>& callee_locals,
+                                    std::span<const ir::IrExprPtr> supplied_args) {
+  const size_t n_locals = sub.locals.size();
+  const size_t n_args = std::min(sub.args.size(), supplied_args.size());
+  uint64_t skip_mask = 0u;
+  std::vector<uint8_t> skip_wide;
+  if (n_locals > 64u) skip_wide.assign(n_locals, 0u);
+  for (size_t i = 0u; i < n_args; ++i) {
+    if (supplied_args[i] != nullptr && NeedsArgumentValue(sub.args[i].dir, *supplied_args[i])) {
+      const uint32_t slot = sub.args[i].local_slot;
+      if (slot < 64u && slot < n_locals) {
+        skip_mask |= (uint64_t{1} << slot);
+      } else if (slot < skip_wide.size()) {
+        skip_wide[slot] = 1u;
+      }
+    }
+  }
+  InitCalleeLocalsMask(sub, callee_locals, skip_mask, skip_wide);
+}
+
 }  // namespace svpp::sim

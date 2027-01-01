@@ -80,12 +80,6 @@ Result<Logic4> Kernel::InvokeSubprogramFull(uint32_t subprogram_id, std::vector<
     return std::unexpected(Error::Make(ErrorCode::kRuntime, "recursion depth exceeded"));
   }
 
-  std::vector<Logic4> flocs;
-  flocs.reserve(sub.locals.size());
-  for (const ir::LocalSlotMeta& m : sub.locals) {
-    flocs.push_back(impl_->AllocInitialLocalValue(m));
-  }
-
   // Ensure `args` vector has at least `sub.args.size()` entries for output writeback.
   if (args.size() < sub.args.size()) {
     const size_t old_n = args.size();
@@ -94,6 +88,26 @@ Result<Logic4> Kernel::InvokeSubprogramFull(uint32_t subprogram_id, std::vector<
       args[i] = sub.args[i].four_state ? Logic4::AllX(sub.args[i].width, sub.args[i].is_signed)
                                        : Logic4::Zero(sub.args[i].width, sub.args[i].is_signed);
     }
+  }
+
+  std::vector<Logic4> flocs;
+  {
+    const size_t n_locals = sub.locals.size();
+    uint64_t skip_mask = 0u;
+    std::vector<uint8_t> skip_wide;
+    if (n_locals > 64u) {
+      skip_wide.assign(n_locals, 0u);
+    }
+    for (const ir::SubprogramArgMeta& am : sub.args) {
+      if (am.dir != ir::ArgDir::kOutput && am.local_slot < n_locals) {
+        if (am.local_slot < 64u) {
+          skip_mask |= (uint64_t{1} << am.local_slot);
+        } else {
+          skip_wide[am.local_slot] = 1u;
+        }
+      }
+    }
+    impl_->InitCalleeLocalsMask(sub, flocs, skip_mask, skip_wide);
   }
 
   // Bind `input` / `inout` / `ref` arguments with full 4-state fidelity.
@@ -201,14 +215,36 @@ Result<DpiArgVal> Kernel::InvokeSubprogramDpi(uint32_t subprogram_id,
     return std::unexpected(Error::Make(ErrorCode::kRuntime, "recursion depth exceeded"));
   }
 
-  std::vector<Logic4> flocs;
-  flocs.reserve(sub.locals.size());
-  for (const ir::LocalSlotMeta& m : sub.locals) {
-    flocs.push_back(impl_->AllocInitialLocalValue(m));
-  }
-
   if (args.size() < sub.args.size()) {
     args.resize(sub.args.size());
+  }
+
+  std::vector<Logic4> flocs;
+  {
+    const size_t n_locals = sub.locals.size();
+    uint64_t skip_mask = 0u;
+    std::vector<uint8_t> skip_wide;
+    if (n_locals > 64u) {
+      skip_wide.assign(n_locals, 0u);
+    }
+    for (size_t i = 0u; i < sub.args.size(); ++i) {
+      const uint32_t slot = sub.args[i].local_slot;
+      if (slot >= n_locals) {
+        continue;
+      }
+      const bool arg_is_arr = sub.args[i].is_open_array || !sub.args[i].dpi_fixed_dims.empty();
+      const bool overwritten = (sub.args[i].dir != ir::ArgDir::kOutput) ||
+                               (arg_is_arr && args[i].is_open_array &&
+                                sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray);
+      if (overwritten) {
+        if (slot < 64u) {
+          skip_mask |= (uint64_t{1} << slot);
+        } else {
+          skip_wide[slot] = 1u;
+        }
+      }
+    }
+    impl_->InitCalleeLocalsMask(sub, flocs, skip_mask, skip_wide);
   }
   for (size_t i = 0; i < sub.args.size(); ++i) {
     const uint32_t slot = sub.args[i].local_slot;
@@ -547,9 +583,25 @@ void PushExportTaskFrame(ImplT& impl, const ir::SimDesign& design, ProcessId pid
                          uint32_t export_sub_id, const std::vector<DpiArgVal>& export_args) {
   const ir::SimSubprogram& esub = design.subprograms[export_sub_id];
   std::vector<Logic4> callee_locals;
-  callee_locals.reserve(esub.locals.size());
-  for (const ir::LocalSlotMeta& m : esub.locals) {
-    callee_locals.push_back(impl.AllocInitialLocalValue(m));
+  {
+    const size_t n_locals = esub.locals.size();
+    const size_t n_bound = std::min(esub.args.size(), export_args.size());
+    uint64_t skip_mask = 0u;
+    std::vector<uint8_t> skip_wide;
+    if (n_locals > 64u) {
+      skip_wide.assign(n_locals, 0u);
+    }
+    for (size_t i = 0u; i < n_bound; ++i) {
+      const uint32_t slot = esub.args[i].local_slot;
+      if (esub.args[i].dir != ir::ArgDir::kOutput && slot < n_locals) {
+        if (slot < 64u) {
+          skip_mask |= (uint64_t{1} << slot);
+        } else {
+          skip_wide[slot] = 1u;
+        }
+      }
+    }
+    impl.InitCalleeLocalsMask(esub, callee_locals, skip_mask, skip_wide);
   }
   for (size_t i = 0; i < esub.args.size() && i < export_args.size(); ++i) {
     if (esub.args[i].dir == ir::ArgDir::kOutput) {

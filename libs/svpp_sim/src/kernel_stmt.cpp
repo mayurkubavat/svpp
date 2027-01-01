@@ -634,13 +634,16 @@ void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, State
 ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
     const ir::SimDesign& design, const StateBuffer& state, uint32_t target_sub_id,
     ObjectId target_this, const std::vector<ir::IrExprPtr>& args, uint64_t default_arg_mask,
-    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth) {
+    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
+    const std::vector<std::optional<ir::IrLvalue>>* arg_lvals) {
   ir::FuncCallIrExpr call;
   call.subprogram_id = target_sub_id;
   if (target_sub_id >= design.subprograms.size()) {
     return call;
   }
   const ir::SimSubprogram& sub = design.subprograms[target_sub_id];
+  const bool has_non_input = std::ranges::any_of(
+      sub.args, [](const ir::SubprogramArgMeta& m) { return m.dir != ir::ArgDir::kInput; });
   call.args.reserve(args.size());
   for (size_t i = 0u; i < args.size(); ++i) {
     const ir::IrExprPtr& a = args[i];
@@ -699,9 +702,9 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
     } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
                (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
                 lm->hvl_kind == ir::HvlKind::kDynArray)) {
-      Logic4 converted =
-          CloneContainerIfNeeded(lm->hvl_kind, arg_hk, av.logic, lm->queue_capacity,
-                                 detail::FixedArrayBoundsOf(*lm), 0u, lm->hvl_elem_four_state);
+      const bool allow_elide = !CanLaterArgsOrOutTargetsMutate(args, arg_lvals, i, has_non_input);
+      Logic4 converted = CloneInputArgIfNeeded(target_sub_id, i, *lm, arg_hk, av.logic,
+                                               av.is_fresh_temp_container, allow_elide);
       call.args.push_back(std::make_unique<ir::IrExpr>(
           ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
       if (ShouldHaltExecution()) {

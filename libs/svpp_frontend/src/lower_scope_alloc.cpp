@@ -20,87 +20,37 @@ namespace {
 
 constexpr uint64_t kMaxEmbeddedStructBits = 1'048'576u;
 
-void CollectEmbeddedHandleOffsetsFields(const std::vector<lang::ResolvedStructField>& fields,
-                                        uint32_t base_off, std::vector<uint32_t>& out,
-                                        uint32_t depth) {
-  if (depth > 32u) {
-    return;
+/// Returns true for AST base kinds that NEVER store an `HvlHeap` scalar handle:
+/// - integral vectors/scalars (`bit`, `logic`, `int`, `longint`, `byte`, `shortint`, `integer`,
+///   `time`, `enum`) — including 64-bit unsigned 2-state fields like `bit [63:0]` / `longint unsigned`
+/// - floating-point (`real`, `realtime`, `shortreal`) and `void`
+/// - `virtual interface` (`ScopeId`, not `HvlHeap` handle) and `chandle` (raw C `void*`)
+/// - packed/unpacked struct/union aggregates (recursed via `sf.sub_fields`, never scalar handles)
+[[nodiscard]] constexpr bool IsNonHandleBaseTypeKind(lang::BaseTypeKind kind) noexcept {
+  switch (kind) {
+    case lang::BaseTypeKind::kLogic:
+    case lang::BaseTypeKind::kBit:
+    case lang::BaseTypeKind::kInt:
+    case lang::BaseTypeKind::kInteger:
+    case lang::BaseTypeKind::kShortint:
+    case lang::BaseTypeKind::kLongint:
+    case lang::BaseTypeKind::kByte:
+    case lang::BaseTypeKind::kTime:
+    case lang::BaseTypeKind::kReal:
+    case lang::BaseTypeKind::kEnum:
+    case lang::BaseTypeKind::kVoid:
+    case lang::BaseTypeKind::kChandle:
+    case lang::BaseTypeKind::kVirtualInterface:
+    case lang::BaseTypeKind::kStructPacked:
+    case lang::BaseTypeKind::kUnionPacked:
+    case lang::BaseTypeKind::kUnionTagged:
+      return true;
+    case lang::BaseTypeKind::kString:
+    case lang::BaseTypeKind::kEvent:
+    case lang::BaseTypeKind::kNamed:
+      return false;
   }
-  constexpr uint64_t kMaxSafeOff = std::numeric_limits<uint32_t>::max() - 64u;
-  for (const lang::ResolvedStructField& sf : fields) {
-    if (sf.is_void || sf.is_real) {
-      continue;
-    }
-    const uint64_t fbase64 = static_cast<uint64_t>(base_off) + static_cast<uint64_t>(sf.lsb_offset);
-    if (fbase64 > kMaxSafeOff) {
-      continue;
-    }
-    const auto is_handle_leaf_w = [&](uint32_t w) noexcept -> bool {
-      if (sf.is_string) {
-        return true;
-      }
-      // Match 64-bit unsigned 2-state non-vector leaf fields (`class`, `event`, `semaphore`,
-      // `mailbox`, `process`, `covergroup`), including inside `struct packed` where `svlang`
-      // leaves `is_packed == true`, while excluding `real`, `void`, `longint`, `time`,
-      // `logic [63:0]`, and `bit [63:0]` (`!packed_dims.empty()`).
-      return !sf.is_signed && !sf.four_state && sf.packed_dims.empty() && w == 64u;
-    };
-    if (!sf.unpacked_dims.empty()) {
-      bool all_fixed = true;
-      uint64_t total_elems = 1u;
-      for (const lang::ResolvedUnpackedDim& d : sf.unpacked_dims) {
-        if ((d.kind != lang::RangeDim::Kind::kRange && d.kind != lang::RangeDim::Kind::kSize) ||
-            d.count == 0u) {
-          all_fixed = false;
-          break;
-        }
-        if (total_elems > kMaxEmbeddedStructBits / d.count) {
-          all_fixed = false;
-          break;
-        }
-        total_elems *= d.count;
-      }
-      if (all_fixed) {
-        uint32_t elem_w = sf.packed_elem_width;
-        if (elem_w == 0u) {
-          if (total_elems > 0u && sf.width >= total_elems && (sf.width % total_elems) == 0u) {
-            elem_w = sf.width / static_cast<uint32_t>(total_elems);
-          } else {
-            elem_w = sf.width;
-          }
-        }
-        if (elem_w > 0u) {
-          const bool is_handle_leaf = is_handle_leaf_w(elem_w);
-          for (uint64_t k = 0u; k < total_elems; ++k) {
-            const uint64_t eoff64 = fbase64 + k * static_cast<uint64_t>(elem_w);
-            if (eoff64 > kMaxSafeOff) {
-              break;
-            }
-            const auto eoff = static_cast<uint32_t>(eoff64);
-            if (!sf.sub_fields.empty()) {
-              CollectEmbeddedHandleOffsetsFields(sf.sub_fields, eoff, out, depth + 1u);
-            } else if (is_handle_leaf) {
-              out.push_back(eoff);
-            }
-          }
-        }
-        continue;
-      }
-      const ir::HvlKind ck = StructFieldContainerHvlKind(sf);
-      if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray ||
-          ck == ir::HvlKind::kAssocArray || (sf.width == 64u && !sf.is_signed)) {
-        out.push_back(static_cast<uint32_t>(fbase64));
-      }
-      continue;
-    }
-
-    const auto fbase = static_cast<uint32_t>(fbase64);
-    if (!sf.sub_fields.empty()) {
-      CollectEmbeddedHandleOffsetsFields(sf.sub_fields, fbase, out, depth + 1u);
-    } else if (is_handle_leaf_w(sf.width)) {
-      out.push_back(fbase);
-    }
-  }
+  return false;
 }
 
 void AlignEmbeddedHandleKinds(const std::vector<lang::ResolvedStructField>& fields,
@@ -126,20 +76,6 @@ void AlignEmbeddedHandleKinds(const std::vector<lang::ResolvedStructField>& fiel
 
 }  // namespace
 
-void CollectEmbeddedHandleOffsets(const lang::ResolvedType& rt, uint32_t base_off,
-                                  std::vector<uint32_t>& out) {
-  if (rt.struct_fields.empty()) {
-    return;
-  }
-  const size_t start_sz = out.size();
-  CollectEmbeddedHandleOffsetsFields(rt.struct_fields, base_off, out, 0u);
-  if (out.size() - start_sz > 1u) {
-    const auto begin_it = out.begin() + static_cast<std::ptrdiff_t>(start_sz);
-    std::sort(begin_it, out.end());
-    out.erase(std::unique(begin_it, out.end()), out.end());
-  }
-}
-
 void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lang::ResolvedType& rt,
                                          std::optional<size_t> sidx, std::string_view var_name,
                                          std::vector<uint32_t>& out) const {
@@ -149,6 +85,7 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
   const size_t start_sz = out.size();
   std::string root_pkg = current_pkg_ctx_;
   std::optional<size_t> root_sidx = sidx;
+  ClassId root_cls = current_class_;
   const lang::DataType* root_sdt = ast_dt;
   if (root_sdt == nullptr && !var_name.empty() && sidx.has_value() && *sidx < scopes_.size() &&
       scopes_[*sidx].elab != nullptr && scopes_[*sidx].elab->decl != nullptr) {
@@ -157,6 +94,14 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
           vd != nullptr && vd->name == var_name) {
         root_sdt = &vd->type;
         break;
+      }
+    }
+    if (root_sdt == nullptr) {
+      for (const lang::PortDecl& pd : scopes_[*sidx].elab->decl->ports) {
+        if (pd.name == var_name) {
+          root_sdt = &pd.type;
+          break;
+        }
       }
     }
   }
@@ -173,15 +118,51 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
     root_sdt = &root_probe;
   }
   if (root_sdt != nullptr) {
-    root_sdt = ChaseTypedefAst(root_sdt, root_pkg, root_sidx, nullptr);
+    root_sdt = ChaseTypedefAstWithBlocks(root_sdt, root_pkg, root_sidx, nullptr, &root_cls);
     if (root_sdt == &root_probe || (root_sdt != nullptr && root_sdt->struct_fields.empty())) {
       root_sdt = nullptr;
     }
   }
 
+  auto is_non_handle_leaf_ast = [&](const lang::DataType* raw_ast, const lang::DataType* chased_ast,
+                                    ClassId fcls) -> bool {
+    if (raw_ast != nullptr && !raw_ast->packed_dims.empty()) {
+      return true;
+    }
+    if (chased_ast == nullptr) {
+      return false;
+    }
+    if (IsNonHandleBaseTypeKind(chased_ast->kind)) {
+      return true;
+    }
+    if (chased_ast->kind == lang::BaseTypeKind::kNamed) {
+      if (!chased_ast->packed_dims.empty()) {
+        return true;
+      }
+      if (chased_ast->package_name.empty() && chased_ast->scope_segments.empty()) {
+        if (const auto bit = block_typedefs_.find(chased_ast->type_name);
+            bit != block_typedefs_.end()) {
+          return IsNonHandleBaseTypeKind(bit->second.kind);
+        }
+        if (fcls.IsValid() && fcls.Index() < class_param_envs_.size()) {
+          const ClassParamEnv& env = class_param_envs_[fcls.Index()];
+          if (const auto tit = env.type_params.find(chased_ast->type_name);
+              tit != env.type_params.end()) {
+            return IsNonHandleBaseTypeKind(tit->second.kind);
+          }
+          if (const auto tdit = env.typedefs.find(chased_ast->type_name);
+              tdit != env.typedefs.end()) {
+            return IsNonHandleBaseTypeKind(tdit->second.kind);
+          }
+        }
+      }
+    }
+    return false;
+  };
+
   auto walk = [&](auto&& self, const std::vector<lang::ResolvedStructField>& fields,
                   const lang::DataType* cur_ast, uint32_t base_off, const std::string& pkg,
-                  std::optional<size_t> cur_sidx, uint32_t depth) -> void {
+                  std::optional<size_t> cur_sidx, ClassId cur_cls, uint32_t depth) -> void {
     if (depth > 32u) {
       return;
     }
@@ -192,20 +173,24 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
       }
       std::string fpkg = pkg;
       std::optional<size_t> fsidx = cur_sidx;
+      ClassId fcls = cur_cls;
+      const lang::DataType* raw_ast = nullptr;
       const lang::DataType* f_ast = nullptr;
       if (cur_ast != nullptr) {
         for (const lang::StructFieldDecl& af : cur_ast->struct_fields) {
           if (af.name == sf.name && af.type != nullptr) {
-            f_ast = ChaseTypedefAst(af.type.get(), fpkg, fsidx, nullptr);
+            raw_ast = af.type.get();
+            f_ast = ChaseTypedefAstWithBlocks(raw_ast, fpkg, fsidx, nullptr, &fcls);
             break;
           }
         }
       }
-      // `virtual interface` scalars and fixed arrays store `ScopeId`s (NOT `HvlHeap` handles);
-      // dynamic/queue/associative containers of `virtual interface` still store a GC-managed
-      // container handle at `fbase64` and MUST remain traced.
-      const bool is_vif_leaf =
-          (f_ast != nullptr && f_ast->kind == lang::BaseTypeKind::kVirtualInterface);
+      // Guard against non-handle integral / `virtual interface` / `chandle` leaves (including
+      // `bit [63:0]`, `longint unsigned`, `typedef bit [63:0]`, `enum`, etc.): scalar and fixed
+      // array leaves of these types do NOT store `HvlHeap` handles and must never be GC-traced,
+      // while dynamic/queue/associative containers of them still hold a GC-managed container
+      // handle at `fbase64` and MUST remain traced.
+      const bool is_non_handle_leaf = is_non_handle_leaf_ast(raw_ast, f_ast, fcls);
       const uint64_t fbase64 =
           static_cast<uint64_t>(base_off) + static_cast<uint64_t>(sf.lsb_offset);
       if (fbase64 > kMaxSafeOff) {
@@ -215,12 +200,22 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
         if (sf.is_string) {
           return true;
         }
+        if (is_non_handle_leaf || (f_ast == nullptr && sf.is_packed)) {
+          return false;
+        }
         return !sf.is_signed && !sf.four_state && sf.packed_dims.empty() && w == 64u;
       };
       if (!sf.unpacked_dims.empty()) {
         bool all_fixed = true;
+        bool has_hvl_dim = false;
         uint64_t total_elems = 1u;
         for (const lang::ResolvedUnpackedDim& d : sf.unpacked_dims) {
+          if (d.kind == lang::RangeDim::Kind::kQueue || d.kind == lang::RangeDim::Kind::kDynamic ||
+              d.kind == lang::RangeDim::Kind::kAssociative) {
+            has_hvl_dim = true;
+            all_fixed = false;
+            break;
+          }
           if ((d.kind != lang::RangeDim::Kind::kRange && d.kind != lang::RangeDim::Kind::kSize) ||
               d.count == 0u || total_elems > kMaxEmbeddedStructBits / d.count) {
             all_fixed = false;
@@ -229,9 +224,6 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
           total_elems *= d.count;
         }
         if (all_fixed) {
-          if (is_vif_leaf) {
-            continue;
-          }
           uint32_t elem_w = sf.packed_elem_width;
           if (elem_w == 0u) {
             elem_w = (total_elems > 0u && sf.width >= total_elems && (sf.width % total_elems) == 0u)
@@ -247,7 +239,7 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
               }
               const auto eoff = static_cast<uint32_t>(eoff64);
               if (!sf.sub_fields.empty()) {
-                self(self, sf.sub_fields, f_ast, eoff, fpkg, fsidx, depth + 1u);
+                self(self, sf.sub_fields, f_ast, eoff, fpkg, fsidx, fcls, depth + 1u);
               } else if (is_leaf) {
                 out.push_back(eoff);
               }
@@ -257,24 +249,21 @@ void Lowerer::CollectStructHandleOffsets(const lang::DataType* ast_dt, const lan
         }
         const ir::HvlKind ck = StructFieldContainerHvlKind(sf);
         if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray ||
-            ck == ir::HvlKind::kAssocArray || (sf.width == 64u && !sf.is_signed)) {
+            ck == ir::HvlKind::kAssocArray || (has_hvl_dim && sf.width == 64u && !sf.is_signed)) {
           out.push_back(static_cast<uint32_t>(fbase64));
         }
         continue;
       }
-      if (is_vif_leaf) {
-        continue;
-      }
       const auto fbase = static_cast<uint32_t>(fbase64);
       if (!sf.sub_fields.empty()) {
-        self(self, sf.sub_fields, f_ast, fbase, fpkg, fsidx, depth + 1u);
+        self(self, sf.sub_fields, f_ast, fbase, fpkg, fsidx, fcls, depth + 1u);
       } else if (is_handle_leaf_w(sf.width)) {
         out.push_back(fbase);
       }
     }
   };
 
-  walk(walk, rt.struct_fields, root_sdt, 0u, root_pkg, root_sidx, 0u);
+  walk(walk, rt.struct_fields, root_sdt, 0u, root_pkg, root_sidx, root_cls, 0u);
   if (out.size() - start_sz > 1u) {
     const auto begin_it = out.begin() + static_cast<std::ptrdiff_t>(start_sz);
     std::sort(begin_it, out.end());
@@ -669,7 +658,7 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
                                     uint32_t total_udims, std::optional<size_t> sidx) {
   uint32_t slot = 0u;
   if (!var_udims.empty() || !lrt.unpacked_dims.empty()) {
-    slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), var_udims, sidx);
+    slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), var_udims, sidx, &dt);
   } else {
     const auto td = LookupTypedefUnpackedDimsWithPkg(dt, sidx);
     if (td.dims != nullptr && !td.dims->empty() && !td.defining_pkg.empty()) {
@@ -678,12 +667,13 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
                                                                         nullptr);
       const ScopedClassCtx cls_guard(current_class_, ClassId::Invalid());
       const ScopedPkgCtx pkg_guard(current_pkg_ctx_, td.defining_pkg);
-      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), *td.dims, scopes_.size());
+      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), *td.dims, scopes_.size(),
+                          &dt);
     } else if (td.dims != nullptr && !td.dims->empty()) {
       slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), *td.dims,
-                          sidx.value_or(scopes_.size()));
+                          sidx.value_or(scopes_.size()), &dt);
     } else {
-      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), var_udims, sidx);
+      slot = AddLocalSlot(fb, std::move(name), lrt, std::move(init_val), var_udims, sidx, &dt);
     }
   }
   ir::LocalSlotMeta& meta = (*fb.slots)[slot];

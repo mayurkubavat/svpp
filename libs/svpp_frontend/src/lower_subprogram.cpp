@@ -633,6 +633,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
     const ScopedValue sub_imp_guard(active_local_imports_,
                                     static_cast<const std::vector<lang::ImportDecl>*>(&fb.local_imports));
     const ScopedValue sub_td_guard(block_typedefs_);
+    const ScopedValue sub_td_ast_guard(block_typedef_asts_);
     const ScopedValue sub_ret_guard(current_return_type_, std::optional<lang::ResolvedType>{});
     const ScopedActiveLocalFrame sub_fb_guard(&fb);
     const size_t eval_sidx = ps.scope_idx.value_or(scopes_.size());
@@ -666,6 +667,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
               auto td_rt = resolve_local_td(td);
               BindLocalEnumLiterals(td_rt, &fb);
               block_typedefs_.insert_or_assign(td.name, std::move(td_rt));
+              block_typedef_asts_.insert_or_assign(td.name, &td.type);
             }
           }
           continue;

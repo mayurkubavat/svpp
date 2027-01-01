@@ -382,10 +382,7 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                   Error::Make(ErrorCode::kResourceLimit, "recursion limit")));
             } else {
               std::vector<Logic4> callee_locals;
-              callee_locals.reserve(sub.locals.size());
-              for (const ir::LocalSlotMeta& m : sub.locals) {
-                callee_locals.push_back(AllocInitialLocalValue(m));
-              }
+              InitCalleeLocals(sub, callee_locals, node.args);
               for (size_t i = 0; i < sub.args.size() && i < node.args.size(); ++i) {
                 if (NeedsArgumentValue(sub.args[i].dir, *node.args[i])) {
                   const uint32_t slot = sub.args[i].local_slot;
@@ -417,12 +414,12 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                              (sub.locals[slot].hvl_kind == ir::HvlKind::kAssocArray ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kQueue ||
                               sub.locals[slot].hvl_kind == ir::HvlKind::kDynArray)) {
-                    callee_locals[slot] = CloneContainerIfNeeded(
-                        sub.locals[slot].hvl_kind,
+                    const bool allow_elide =
+                        !CanLaterArgsOrOutTargetsMutate(node.args, &node.arg_lvals, i);
+                    callee_locals[slot] = CloneInputArgIfNeeded(
+                        node.subprogram_id, i, sub.locals[slot],
                         ResolveReceiverHvlKind(design, av, *node.args[i]), av.logic,
-                        sub.locals[slot].queue_capacity,
-                        detail::FixedArrayBoundsOf(sub.locals[slot]), 0u,
-                        sub.locals[slot].hvl_elem_four_state);
+                        av.is_fresh_temp_container, allow_elide);
                   } else {
                     callee_locals[slot] = av.logic.Resize(sub.args[i].width, sub.args[i].is_signed);
                   }

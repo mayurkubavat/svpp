@@ -51,10 +51,7 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
                        bool* out_return_slot_escaped = nullptr) {
   const ir::SimSubprogram& sub = design.subprograms[sub_id];
   ScopedDepth depth_guard{self.sync_call_depth};
-  flocs.reserve(sub.locals.size());
-  for (const ir::LocalSlotMeta& m : sub.locals) {
-    flocs.push_back(self.AllocInitialLocalValue(m));
-  }
+  self.InitCalleeLocals(sub, flocs, args);
   for (size_t i = 0u; i < sub.args.size() && i < args.size(); ++i) {
     const ir::SubprogramArgMeta& am = sub.args[i];
     if (!Impl::NeedsArgumentValue(am.dir, *args[i]))
@@ -92,11 +89,11 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
           (i < override_arg_hvl_kinds.size() && override_arg_hvl_kinds[i] != ir::HvlKind::kNone)
               ? override_arg_hvl_kinds[i]
               : self.ResolveReceiverHvlKind(design, av, *args[i]);
-      flocs[slot] = args_pre_marshaled ? av.logic
-                                       : self.CloneContainerIfNeeded(
-                                             shk, src_hk, av.logic, sub.locals[slot].queue_capacity,
-                                             detail::FixedArrayBoundsOf(sub.locals[slot]), 0u,
-                                             sub.locals[slot].hvl_elem_four_state);
+      const bool allow_elide = !Impl::CanLaterArgsOrOutTargetsMutate(args, &arg_lvals, i);
+      flocs[slot] = args_pre_marshaled
+                        ? av.logic
+                        : self.CloneInputArgIfNeeded(sub_id, i, sub.locals[slot], src_hk, av.logic,
+                                                     av.is_fresh_temp_container, allow_elide);
     } else if (am.is_real) {
       flocs[slot] = Logic4::FromU64(64, std::bit_cast<uint64_t>(Impl::EvalValAsDouble(av)), false);
     } else {
@@ -741,6 +738,60 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
         }
       },
       stmt.node);
+}
+
+Logic4 Kernel::Impl::CloneInputArgIfNeeded(uint32_t sub_id, size_t arg_idx,
+                                           const ir::LocalSlotMeta& slot_meta, ir::HvlKind src_hk,
+                                           const Logic4& rhs, bool src_is_fresh_temp,
+                                           bool allow_elide) {
+  const auto is_cont = [](ir::HvlKind k) noexcept {
+    return k == ir::HvlKind::kDynArray || k == ir::HvlKind::kQueue ||
+           k == ir::HvlKind::kAssocArray;
+  };
+  const ir::HvlKind dst_hk = slot_meta.hvl_kind;
+  const bool meta_ok = allow_elide && IsReadOnlyInputArg(sub_id, arg_idx) && is_cont(dst_hk) &&
+                       slot_meta.unpacked_dims.size() <= 1u &&
+                       slot_meta.embedded_handle_kinds.empty() &&
+                       slot_meta.embedded_handle_offsets.empty();
+  if (meta_ok) {
+    const auto src_h = static_cast<uint32_t>(rhs.ToU64().value_or(0u));
+    if (src_h == 0u) return rhs;
+    const ir::HvlKind eff_src = is_cont(src_hk) ? src_hk : dst_hk;
+    const auto elem_compat = [&](const auto& c) noexcept {
+      return !is_cont(c.elem_kind) && c.elem_handle_kinds.empty() &&
+             c.elem_handle_offsets.empty() &&
+             (c.elem_is_handle || c.elem_string ||
+              c.elem_four_state == slot_meta.hvl_elem_four_state);
+    };
+    if (eff_src == dst_hk) {
+      if (dst_hk == ir::HvlKind::kDynArray) {
+        const auto* src = hvl_heap.GetDynArray(src_h);
+        if (src == nullptr) return rhs;
+        const auto bounds = detail::FixedArrayBoundsOf(slot_meta);
+        if ((!bounds ||
+             (src->index_lo == bounds->first && src->index_descending == bounds->second)) &&
+            elem_compat(*src)) {
+          return rhs;
+        }
+      } else if (dst_hk == ir::HvlKind::kQueue) {
+        const auto* src = hvl_heap.GetQueue(src_h);
+        if (src == nullptr) return rhs;
+        uint32_t eff_cap = slot_meta.queue_capacity;
+        if (eff_cap == 0u && !slot_meta.unpacked_dims.empty() &&
+            slot_meta.unpacked_dims[0].kind == ir::HvlKind::kQueue) {
+          eff_cap = slot_meta.unpacked_dims[0].queue_capacity;
+        }
+        if ((eff_cap == 0u || src->Size() <= eff_cap) && elem_compat(*src)) return rhs;
+      } else if (dst_hk == ir::HvlKind::kAssocArray) {
+        const auto* src = hvl_heap.GetAssocArray(src_h);
+        if (src == nullptr || (src->elem_fixed_size == 0u && elem_compat(*src))) return rhs;
+      }
+    }
+  }
+  return CloneContainerIfNeeded(dst_hk, src_hk, rhs, slot_meta.queue_capacity,
+                                detail::FixedArrayBoundsOf(slot_meta), 0u,
+                                slot_meta.hvl_elem_four_state, slot_meta.unpacked_dims,
+                                src_is_fresh_temp);
 }
 
 }  // namespace svpp::sim

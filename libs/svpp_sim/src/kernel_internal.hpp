@@ -262,6 +262,24 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   std::unordered_map<std::string_view, ir::HvlKind> scope_non_none_member_kind_;
   std::unordered_map<std::string_view, ir::HvlKind> class_non_none_field_kind_;
 
+  // Precomputed conservative static read-only non-`ref` `input` container parameter bitmasks.
+  struct SubprogReadOnlyInfo {
+    uint64_t readonly_input_mask = 0u;
+    std::vector<uint8_t> readonly_wide;
+  };
+  std::vector<SubprogReadOnlyInfo> subprog_readonly_inputs_;
+
+  [[nodiscard]] bool IsReadOnlyInputArg(uint32_t sub_id, size_t arg_idx) const noexcept {
+    if (sub_id >= subprog_readonly_inputs_.size()) {
+      return false;
+    }
+    const SubprogReadOnlyInfo& info = subprog_readonly_inputs_[sub_id];
+    if (arg_idx < 64u) {
+      return (info.readonly_input_mask & (uint64_t{1} << arg_idx)) != 0u;
+    }
+    return arg_idx < info.readonly_wide.size() && info.readonly_wide[arg_idx] != 0u;
+  }
+
   // Signal / unpacked array -> sensitive processes waiting on it (static continuous/gate/comb).
   std::vector<std::vector<ProcessId>> static_fanout;
   std::vector<std::vector<ProcessId>> array_fanout;
@@ -2210,13 +2228,25 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalHvlMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
                             const ir::HvlMethodCallIrExpr& mc, const std::vector<Logic4>& locals,
                             uint64_t now, uint32_t rec_depth);
-  ir::FuncCallIrExpr BuildEvaluatedMethodCall(const ir::SimDesign& design, const StateBuffer& state,
-                                              uint32_t target_sub_id, ObjectId target_this,
-                                              const std::vector<ir::IrExprPtr>& args,
-                                              uint64_t default_arg_mask,
-                                              const std::vector<Logic4>& locals, uint64_t now,
-                                              uint32_t rec_depth);
+  ir::FuncCallIrExpr BuildEvaluatedMethodCall(
+      const ir::SimDesign& design, const StateBuffer& state, uint32_t target_sub_id,
+      ObjectId target_this, const std::vector<ir::IrExprPtr>& args, uint64_t default_arg_mask,
+      const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
+      const std::vector<std::optional<ir::IrLvalue>>* arg_lvals = nullptr);
   Logic4 AllocInitialLocalValue(const ir::LocalSlotMeta& m);
+  void ComputeSubprogramReadOnlyInputs(const ir::SimDesign& design);
+  void InitCalleeLocals(const ir::SimSubprogram& sub, std::vector<Logic4>& callee_locals,
+                        std::span<const ir::IrExprPtr> supplied_args);
+  void InitCalleeLocalsMask(const ir::SimSubprogram& sub, std::vector<Logic4>& callee_locals,
+                            uint64_t skip_mask, std::span<const uint8_t> skip_wide = {});
+  [[nodiscard]] static bool CanLaterArgsOrOutTargetsMutate(
+      std::span<const ir::IrExprPtr> args,
+      const std::vector<std::optional<ir::IrLvalue>>* arg_lvals, size_t arg_idx,
+      bool has_non_input_param = false) noexcept;
+  [[nodiscard]] Logic4 CloneInputArgIfNeeded(uint32_t sub_id, size_t arg_idx,
+                                             const ir::LocalSlotMeta& slot_meta, ir::HvlKind src_hk,
+                                             const Logic4& rhs, bool src_is_fresh_temp = false,
+                                             bool allow_elide = true);
   bool InitObjectFields(const ir::SimDesign& design, const StateBuffer& state, ObjectId oid,
                         const ir::SimClassDef& cdef, const std::vector<Logic4>& locals,
                         uint64_t now, uint32_t rec_depth);
