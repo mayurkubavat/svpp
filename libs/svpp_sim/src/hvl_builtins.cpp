@@ -217,8 +217,11 @@ std::optional<Kernel::Impl::EvalVal> Kernel::Impl::EvalQueueBuiltinMethod(
   const auto elem_hk =
       (q != nullptr && q->elem_string)
           ? std::optional<ir::HvlKind>(ir::HvlKind::kString)
-          : ((q != nullptr && !q->elem_is_handle) ? std::optional<ir::HvlKind>(ir::HvlKind::kNone)
-                                                  : std::nullopt);
+          : ((q != nullptr && q->elem_kind != ir::HvlKind::kNone)
+                 ? std::optional<ir::HvlKind>(q->elem_kind)
+                 : ((q != nullptr && !q->elem_is_handle)
+                        ? std::optional<ir::HvlKind>(ir::HvlKind::kNone)
+                        : std::nullopt));
   if (q == nullptr) {
     return EvalVal{.logic = Logic4::Zero(32, true), .runtime_hvl_kind = ir::HvlKind::kNone};
   }

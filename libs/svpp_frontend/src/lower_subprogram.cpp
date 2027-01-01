@@ -193,17 +193,24 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
   SynthesizeDefaultConstructors();
   SVPP_RETURN_IF_ERROR(ValidateClassHierarchy());
 
-  // 1. Package subprograms (skipping out-of-block `Class::method` already bound above).
+  // 1. Package subprograms and package DPI-C imports (skipping out-of-block `Class::method`
+  // already bound above) in each package's `ScopedPkgCtx` before `$unit` and module wildcard
+  // `import pkg::*;` propagation.
   for (const auto& [pname, pdecl] : elab_.packages) {
     const ScopedPkgCtx pkg_guard(current_pkg_ctx_, pname);
-    for (const lang::ModuleItem& item : pdecl->items)
+    for (const lang::ModuleItem& item : pdecl->items) {
       if (const auto* sub = std::get_if<lang::SubprogramDecl>(&item.node);
           sub != nullptr && sub->name.find("::") == std::string::npos) {
         const uint32_t id = RegisterSubprogramStub(pname + "::" + sub->name, std::nullopt, *sub);
         pkg_subprograms_[pname].emplace(sub->name, id);
         pending_subprograms_.push_back(
             PendingSubprogram{.id = id, .scope_idx = std::nullopt, .pkg_name = pname, .decl = sub});
+      } else if (const auto* dpi = std::get_if<lang::DpiImportDecl>(&item.node);
+                 dpi != nullptr && !dpi->is_export) {
+        pkg_subprograms_[pname].insert_or_assign(
+            dpi->sv_name, RegisterDpiImportStub(pname + "::" + dpi->sv_name, std::nullopt, *dpi));
       }
+    }
   }
   for (const lang::ImportDecl& imp : elab_.unit_imports)
     if (const auto pit = pkg_subprograms_.find(imp.package_name); pit != pkg_subprograms_.end()) {
@@ -255,13 +262,7 @@ Status Lowerer::RegisterAllSubprogramSignatures() {
             dpi->sv_name, RegisterDpiImportStub(ctx.elab->full_path + "." + dpi->sv_name, sidx, *dpi));
   }
 
-  // 3. `$unit` & package DPI-C imports.
-  for (const auto& [pname, pdecl] : elab_.packages)
-    for (const lang::ModuleItem& item : pdecl->items)
-      if (const auto* dpi = std::get_if<lang::DpiImportDecl>(&item.node);
-          dpi != nullptr && !dpi->is_export)
-        pkg_subprograms_[pname].insert_or_assign(
-            dpi->sv_name, RegisterDpiImportStub(pname + "::" + dpi->sv_name, std::nullopt, *dpi));
+  // 3. `$unit` DPI-C imports.
   for (const auto& [sv_name, dpi] : elab_.unit_dpi_decls)
     if (dpi != nullptr && !dpi->is_export)
       unit_subprograms_.insert_or_assign(sv_name, RegisterDpiImportStub(sv_name, std::nullopt, *dpi));

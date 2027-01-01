@@ -732,6 +732,7 @@ std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
         return std::nullopt;
       }
       lang::ResolvedType elem_rt = *base_rt;
+      elem_rt.unpacked_dims.clear();
       const size_t peel = depth - urank;
       for (size_t i = 0u; i < peel; ++i) {
         const auto [hi, lo] = elem_rt.packed_dims.front();

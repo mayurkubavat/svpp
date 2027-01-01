@@ -79,6 +79,7 @@ add_library(
   src/lower_types_arrays_helpers.cpp
   src/lower_nd_const_array.cpp
   src/lower_nd_hvl_helpers.cpp
+  src/lower_hvl_index_helpers.cpp
   src/lower_rnm.cpp
   src/lower_types_ext.cpp
   src/lower_pattern.cpp

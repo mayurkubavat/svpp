@@ -254,8 +254,11 @@ OuterPackedDim Lowerer::ResolveOuterPackedDimUncached(const lang::Expr& base,
       return OuterPackedDimFromField(*chain->leaf_field);
     }
     if (mem->base != nullptr) {
-      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
-          cdef != nullptr) {
+      const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+      if (cdef == nullptr) {
+        cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
+      }
+      if (cdef != nullptr) {
         for (ClassId w = cdef->id; w.IsValid() && w.Index() < class_field_types_.size();
              w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
                                                       : ClassId::Invalid()) {
@@ -325,6 +328,27 @@ OuterPackedDim Lowerer::ResolveOuterPackedDimUncached(const lang::Expr& base,
   if (const auto* call = std::get_if<lang::CallExpr>(&base.node); call != nullptr) {
     if (const auto* rt = InferCallReturnStructType(*call, sidx, fb); rt != nullptr) {
       return OuterPackedDimFromType(*rt);
+    }
+    return OuterPackedDim{};
+  }
+
+  if (const auto* cast = std::get_if<lang::CastExpr>(&base.node); cast != nullptr) {
+    if (cast->target_type == "const" && cast->operand != nullptr) {
+      return ResolveOuterPackedDimUncached(*cast->operand, sidx, fb, pkg_ctx);
+    }
+    if (const auto rt = ResolveCastPackedType(*cast, sidx, fb, pkg_ctx, base.loc); rt.has_value()) {
+      return OuterPackedDimFromType(*rt, 0u);
+    }
+    if (cast->target_data_type != nullptr && cast->target_data_type->is_type_op &&
+        cast->target_data_type->type_op_expr != nullptr) {
+      return ResolveOuterPackedDimUncached(*cast->target_data_type->type_op_expr, sidx, fb,
+                                           pkg_ctx);
+    }
+    if (cast->width_expr != nullptr) {
+      if (const auto* top = std::get_if<lang::TypeOpExpr>(&cast->width_expr->node);
+          top != nullptr && top->expr != nullptr) {
+        return ResolveOuterPackedDimUncached(*top->expr, sidx, fb, pkg_ctx);
+      }
     }
     return OuterPackedDim{};
   }
@@ -446,6 +470,16 @@ OuterPackedDim Lowerer::ResolveOuterPackedDimUncached(const lang::Expr& base,
     if (const auto* rcall = std::get_if<lang::CallExpr>(&cur->node); rcall != nullptr) {
       if (const auto* rt = InferCallReturnStructType(*rcall, sidx, fb); rt != nullptr) {
         return apply_indexed(*rt, 0u);
+      }
+      return OuterPackedDim{};
+    }
+    if (const auto* rcast = std::get_if<lang::CastExpr>(&cur->node); rcast != nullptr) {
+      if (const auto rt = ResolveCastPackedType(*rcast, sidx, fb, pkg_ctx, cur->loc);
+          rt.has_value()) {
+        if (index_depth < rt->packed_dims.size() || PackedLeafWidth(*rt) > 1u) {
+          return apply_indexed(*rt, 0u);
+        }
+        return OuterPackedDim{.four_state = rt->four_state};
       }
       return OuterPackedDim{};
     }

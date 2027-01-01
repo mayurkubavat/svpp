@@ -277,16 +277,29 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
                                                                                : std::nullopt,
       };
     };
+    auto lower_sig_idx_lv = [&](SignalId sig_id, const std::string& idx_pkg) -> Result<ir::IrLvalue> {
+      const ir::SimSignal& sig = design_.signals[sig_id.Index()];
+      ir::HvlKind elem_hk = sig.hvl_elem_kind;
+      if (elem_hk == ir::HvlKind::kNone)
+        if (const auto uit = design_.signal_unpacked_dims.find(sig_id.raw);
+            uit != design_.signal_unpacked_dims.end() && uit->second.size() >= 2u)
+          elem_hk = uit->second[1].kind;
+      SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, idx_pkg));
+      return make_idx_lv(
+          ir::HvlIndexLval{.handle_sig = sig_id, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
+          sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state, sig.hvl_elem_is_string,
+          sig.class_id, elem_hk, sig.hvl_elem_is_real, sig.covergroup_id);
+    };
     // Check for class collection field `obj.arr[i]` / `obj.q[i]` / `obj.map[k]` or XMR HVL signal.
     if (const auto* mem = std::get_if<lang::MemberExpr>(&ix->base->node); mem != nullptr) {
       const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
-      if (cdef == nullptr) {
-        cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
-      }
+      if (cdef == nullptr) cdef = InferClassDefOfExpr(*mem->base, sidx, fb);
       if (cdef != nullptr) {
+        const bool via_this = std::holds_alternative<lang::ThisExpr>(mem->base->node);
         if (const auto fit = cdef->field_index.find(mem->member);
             fit != cdef->field_index.end() && (cdef->fields[fit->second].is_array ||
                                                is_hvl_coll(cdef->fields[fit->second].hvl_kind))) {
+          SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(*cdef, mem->member, via_this, fb, expr.loc));
           const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
           const ir::HvlKind hk = is_hvl_coll(fm.hvl_kind) ? fm.hvl_kind : ir::HvlKind::kDynArray;
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he,
@@ -302,15 +315,8 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             sfit != cdef->static_fields.end() && sfit->second.IsValid() &&
             sfit->second.Index() < design_.signals.size() &&
             is_hvl_coll(design_.signals[sfit->second.Index()].hvl_kind)) {
-          const ir::SimSignal& sig = design_.signals[sfit->second.Index()];
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
-          return make_idx_lv(
-              ir::HvlIndexLval{
-                  .handle_sig = sfit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
-              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
-              sig.covergroup_id);
+          SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(*cdef, mem->member, via_this, fb, expr.loc));
+          return lower_sig_idx_lv(sfit->second, current_pkg_ctx_);
         }
       }
       if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, ix->base->loc);
@@ -318,15 +324,7 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         SVPP_ASSIGN_OR_RETURN(ir::IrLvalue xlv, std::move(*xmr_lv));
         if (const auto* sl = std::get_if<ir::SignalLval>(&xlv.target);
             sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
-          const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
-          return make_idx_lv(
-              ir::HvlIndexLval{
-                  .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
-              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
-              sig.covergroup_id);
+          return lower_sig_idx_lv(sl->signal, current_pkg_ctx_);
         }
       }
     }
@@ -337,19 +335,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         if (auto slv = TryLowerScopedStaticLval(*hid, sidx, ix->base->loc); slv.has_value()) {
           if (const auto cid = ResolveScopedClassTarget(*hid, sidx, ix->base->loc); cid.has_value()) {
             SVPP_RETURN_IF_ERROR(
-                CheckFieldAccess(design_.classes[cid->Index()], hid->name, expr.loc));
+                CheckFieldWriteAccess(design_.classes[cid->Index()], hid->name, false, fb, expr.loc));
           }
           if (const auto* sl = std::get_if<ir::SignalLval>(&slv->target);
               sl != nullptr && is_hvl_coll(design_.signals[sl->signal.Index()].hvl_kind)) {
-            const ir::SimSignal& sig = design_.signals[sl->signal.Index()];
-            SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke,
-                                  LowerExpr(*ix->index, sidx, fb, nullptr, current_pkg_ctx_));
-            return make_idx_lv(
-                ir::HvlIndexLval{
-                    .handle_sig = sl->signal, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-                sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
-                sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
-                sig.covergroup_id);
+            return lower_sig_idx_lv(sl->signal, current_pkg_ctx_);
           }
         }
       }
@@ -370,26 +360,12 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         if (const auto stit = fb->static_signals.find(hid->name);
             stit != fb->static_signals.end() &&
             is_hvl_coll(design_.signals[stit->second.Index()].hvl_kind)) {
-          const ir::SimSignal& sig = design_.signals[stit->second.Index()];
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
-          return make_idx_lv(
-              ir::HvlIndexLval{
-                  .handle_sig = stit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
-              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
-              sig.covergroup_id);
+          return lower_sig_idx_lv(stit->second, "");
         }
       }
       if (unqualified) {
         if (const auto lsid = LookupLocalImportHvlSignal(hid->name, fb); lsid.has_value()) {
-          const ir::SimSignal& sig = design_.signals[lsid->Index()];
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
-          return make_idx_lv(
-              ir::HvlIndexLval{
-                  .handle_sig = *lsid, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
-              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
-              sig.covergroup_id);
+          return lower_sig_idx_lv(*lsid, "");
         }
       }
       if (unqualified && current_class_.IsValid()) {
@@ -397,18 +373,13 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
         if (const auto sfit = cdef.static_fields.find(hid->name);
             sfit != cdef.static_fields.end() &&
             is_hvl_coll(design_.signals[sfit->second.Index()].hvl_kind)) {
-          const ir::SimSignal& sig = design_.signals[sfit->second.Index()];
-          SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*ix->index, sidx, fb, nullptr, ""));
-          return make_idx_lv(
-              ir::HvlIndexLval{
-                  .handle_sig = sfit->second, .kind = sig.hvl_kind, .key_expr = std::move(ke)},
-              sig.hvl_elem_width, sig.hvl_elem_signed, sig.hvl_elem_four_state,
-              sig.hvl_elem_is_string, sig.class_id, sig.hvl_elem_kind, sig.hvl_elem_is_real,
-              sig.covergroup_id);
+          SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, hid->name, true, fb, expr.loc));
+          return lower_sig_idx_lv(sfit->second, "");
         }
         if (const auto fit = cdef.field_index.find(hid->name);
             fit != cdef.field_index.end() &&
             (cdef.fields[fit->second].is_array || is_hvl_coll(cdef.fields[fit->second].hvl_kind))) {
+          SVPP_RETURN_IF_ERROR(CheckFieldWriteAccess(cdef, hid->name, true, fb, expr.loc));
           const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
           const ir::HvlKind hk = is_hvl_coll(fm.hvl_kind) ? fm.hvl_kind : ir::HvlKind::kDynArray;
           SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he, LowerExpr(*ix->base, sidx, fb, nullptr, ""));

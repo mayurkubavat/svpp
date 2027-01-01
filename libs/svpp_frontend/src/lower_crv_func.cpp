@@ -189,11 +189,11 @@ CEPtr EvalPureSysCall(const lang::CallExpr& nc, EvalFn&& ev, ResDtFn&& res_dt, T
   return nullptr;
 }
 
-template <typename EvalFn, typename ResDtFn>
-CEPtr EvalPureCast(const lang::CastExpr& cast, EvalFn&& ev, ResDtFn&& res_dt, SourceLoc loc) {
+template <typename EvalFn, typename ResDtFn, typename ResNamedFn>
+CEPtr EvalPureCast(const lang::CastExpr& cast, EvalFn&& ev, ResDtFn&& res_dt,
+                   ResNamedFn&& res_named, SourceLoc loc) {
   auto op = ev(*cast.operand);
-  if (!op)
-    return nullptr;
+  if (!op || cast.target_type == "const") return op;
   uint32_t tw = 0u;
   std::optional<bool> ts;
   if (cast.target_type == "signed" || cast.target_type == "unsigned")
@@ -205,10 +205,10 @@ CEPtr EvalPureCast(const lang::CastExpr& cast, EvalFn&& ev, ResDtFn&& res_dt, So
     tw = std::max<uint32_t>(1u, rt.width), ts = rt.is_signed;
   } else if (cast.width_expr) {
     const auto wv = CI64(ev(*cast.width_expr));
-    if (!wv || *wv <= 0 || *wv > 4096)
-      return nullptr;
+    if (!wv || *wv <= 0 || *wv > 4096) return nullptr;
     tw = static_cast<uint32_t>(*wv);
-  }
+  } else if (!cast.target_type.empty() && !res_named(cast, tw, ts, loc))
+    return nullptr;
   return CrvPureBuildCastNode(tw, ts, std::move(op), loc);
 }
 
@@ -439,7 +439,11 @@ std::optional<Result<ir::ConstraintExprPtr>> Lowerer::TryInlinePureConstraintCal
       if (const auto* cast = std::get_if<lang::CastExpr>(&e.node); cast && cast->operand)
         return EvalPureCast(
             *cast, e1,
-            [&](const lang::DataType& dt) { return ResolveDataTypeFull(dt, ps.scope_idx); }, e.loc);
+            [&](const lang::DataType& dt) { return ResolveDataTypeFull(dt, ps.scope_idx); },
+            [&](const lang::CastExpr& ce, uint32_t& tw, std::optional<bool>& ts, SourceLoc cloc) {
+              return ResolveCrvPureNamedCast(ce, lparams, ps.scope_idx, tw, ts, cloc);
+            },
+            e.loc);
       if (const auto* ie = std::get_if<lang::InsideExpr>(&e.node); ie && ie->value) {
         auto val = e1(*ie->value);
         if (!val)

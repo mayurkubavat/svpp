@@ -317,21 +317,15 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerArrayMethodExpr(const lang
   }
   ir::IrExprPtr prebuilt_coll_expr;
   if (!matched) {
-    if (const auto* bmem = std::get_if<lang::MemberExpr>(&mem->base->node); bmem != nullptr) {
-      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb))
-        if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end())
-          matched = fill_cls(*cdef, cdef->fields[fit->second], rec);
-    } else if (const auto* bix = std::get_if<lang::IndexExpr>(&mem->base->node); bix != nullptr) {
-      if (auto r = TryResolveIndexedArrayMethodReceiver(*bix, sidx, fb, pkg_ctx, loc)) {
-        if (!r->has_value()) return std::unexpected(std::move(*r).error());
-        auto& i = **r;
-        rec.collection_kind = i.collection_kind, rec.elem_width = i.elem_width,
-        rec.elem_signed = i.elem_signed, rec.elem_four_state = i.elem_four_state,
-        rec.elem_is_string = i.elem_is_string, rec.elem_is_real = i.elem_is_real,
-        rec.index_is_string = i.index_is_string, rec.elem_class_id = i.elem_class_id,
-        rec.elem_rt = std::move(i.elem_rt), rec.is_assoc = i.is_assoc;
-        prebuilt_coll_expr = std::move(i.prebuilt_collection_expr), matched = true;
-      }
+    if (auto r = TryResolveStaticOrMemberArrayReceiver(*mem->base, sidx, fb, pkg_ctx, false, loc)) {
+      if (!r->has_value()) return std::unexpected(std::move(*r).error());
+      auto& i = **r;
+      rec.collection_kind = i.collection_kind, rec.elem_width = i.elem_width,
+      rec.elem_signed = i.elem_signed, rec.elem_four_state = i.elem_four_state,
+      rec.elem_is_string = i.elem_is_string, rec.elem_is_real = i.elem_is_real,
+      rec.index_is_string = i.index_is_string, rec.elem_class_id = i.elem_class_id,
+      rec.elem_rt = std::move(i.elem_rt), rec.is_assoc = i.is_assoc;
+      prebuilt_coll_expr = std::move(i.prebuilt_collection_expr), matched = true;
     }
   }
   if (!matched && !call.has_array_with) return std::nullopt;
@@ -494,6 +488,16 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareArrayMethodExpr(
         is_array_recv = set_from_sig(design_.signals[sig->Index()]);
     }
   }
+  ir::IrExprPtr prebuilt_coll;
+  if (!is_array_recv) {
+    if (auto r = TryResolveStaticOrMemberArrayReceiver(*mem.base, sidx, fb, pkg_ctx, false, loc)) {
+      if (!r->has_value()) return std::unexpected(std::move(*r).error());
+      auto& i = **r;
+      is_array_recv = set_from_meta(i.collection_kind, i.elem_width, i.elem_signed,
+                                    i.elem_is_string, i.index_is_string);
+      prebuilt_coll = std::move(i.prebuilt_collection_expr);
+    }
+  }
   if (!is_array_recv) {
     return std::nullopt;
   }
@@ -506,6 +510,10 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerBareArrayMethodExpr(
                     loc));
   }
   if (am.fixed_array.IsValid()) {
+    return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(am), .loc = loc});
+  }
+  if (prebuilt_coll != nullptr) {
+    am.collection_expr = std::move(prebuilt_coll);
     return std::make_unique<ir::IrExpr>(ir::IrExpr{.node = std::move(am), .loc = loc});
   }
   auto ce = LowerExpr(*mem.base, sidx, fb, nullptr, pkg_ctx);
@@ -617,11 +625,16 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
     }
     if (!shadowed && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
-      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end())
+      if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+        if (auto acc = CheckFieldWriteAccess(cdef, id->name, true, fb, loc); !acc.has_value())
+          return std::unexpected(std::move(acc).error());
         shadowed = true, resolve_cls_field(cdef, cdef.fields[fit->second]);
-      else if (const auto sfit = cdef.static_fields.find(id->name);
-               sfit != cdef.static_fields.end())
+      } else if (const auto sfit = cdef.static_fields.find(id->name);
+                 sfit != cdef.static_fields.end()) {
+        if (auto acc = CheckFieldWriteAccess(cdef, id->name, true, fb, loc); !acc.has_value())
+          return std::unexpected(std::move(acc).error());
         shadowed = true, resolve_sig(design_.signals[sfit->second.Index()], nullptr);
+      }
     }
     if (!shadowed && sidx.has_value()) {
       const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
@@ -630,10 +643,17 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
       else if (b.signal.has_value())
         resolve_sig(design_.signals[b.signal->Index()], b.type);
     }
-  } else if (const auto* bmem = std::get_if<lang::MemberExpr>(&mem->base->node); bmem != nullptr) {
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb))
-      if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end())
-        resolve_cls_field(*cdef, cdef->fields[fit->second]);
+  }
+  if (!matched) {
+    if (auto r = TryResolveStaticOrMemberArrayReceiver(*mem->base, sidx, fb, pkg_ctx, true, loc)) {
+      if (!r->has_value()) return std::unexpected(std::move(*r).error());
+      auto& i = **r;
+      rec.collection_kind = i.collection_kind, rec.elem_width = i.elem_width,
+      rec.elem_signed = i.elem_signed, rec.elem_four_state = i.elem_four_state,
+      rec.elem_is_string = i.elem_is_string, rec.elem_is_real = i.elem_is_real,
+      rec.index_is_string = i.index_is_string, rec.elem_class_id = i.elem_class_id,
+      rec.elem_rt = std::move(i.elem_rt), rec.is_assoc = i.is_assoc, matched = true;
+    }
   }
   if (rec.is_assoc) {
     return std::unexpected(
@@ -693,14 +713,6 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerArrayMethodStmt(const lang
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(am), .loc = loc});
 }
 
-ir::HvlKind RangeDimKindToHvlKind(lang::RangeDim::Kind k) noexcept {
-  if (k == lang::RangeDim::Kind::kQueue)
-    return ir::HvlKind::kQueue;
-  if (k == lang::RangeDim::Kind::kAssociative)
-    return ir::HvlKind::kAssocArray;
-  return ir::HvlKind::kDynArray;
-}
-
 bool IsQueueReturningArrayMethod(std::string_view name) noexcept {
   const auto k = ClassifyArrayMethod(name);
   if (!k.has_value() || IsOrderingMethod(*k))
@@ -708,91 +720,6 @@ bool IsQueueReturningArrayMethod(std::string_view name) noexcept {
   return *k != ir::ArrayMethodKind::kSum && *k != ir::ArrayMethodKind::kProduct &&
          *k != ir::ArrayMethodKind::kAnd && *k != ir::ArrayMethodKind::kOr &&
          *k != ir::ArrayMethodKind::kXor;
-}
-
-bool CollectEnclosingLocalVarsForExpr(const lang::Stmt* stmt, const lang::IndexExpr* target,
-                                      std::vector<const lang::VarDecl*>& out) {
-  if (stmt == nullptr || target == nullptr) return false;
-  auto ehas = [&](auto&& self, const lang::Expr* e) -> bool {
-    if (e == nullptr) return false;
-    return std::visit(
-        [&](const auto& n) -> bool {
-          using T = std::decay_t<decltype(n)>;
-          if constexpr (std::is_same_v<T, lang::IndexExpr>)
-            return (&n == target) || self(self, n.base.get()) || self(self, n.index.get());
-          else if constexpr (std::is_same_v<T, lang::MemberExpr>) return self(self, n.base.get());
-          else if constexpr (std::is_same_v<T, lang::SliceExpr>)
-            return self(self, n.base.get()) || self(self, n.lhs.get()) || self(self, n.rhs.get());
-          else if constexpr (std::is_same_v<T, lang::UnaryExpr>) return self(self, n.operand.get());
-          else if constexpr (std::is_same_v<T, lang::BinaryExpr> || std::is_same_v<T, lang::AssignExpr>)
-            return self(self, n.lhs.get()) || self(self, n.rhs.get());
-          else if constexpr (std::is_same_v<T, lang::TernaryExpr>)
-            return self(self, n.cond.get()) || self(self, n.then_expr.get()) || self(self, n.else_expr.get());
-          else if constexpr (std::is_same_v<T, lang::CastExpr>)
-            return self(self, n.operand.get()) || self(self, n.width_expr.get());
-          else if constexpr (std::is_same_v<T, lang::ConcatExpr> || std::is_same_v<T, lang::StreamExpr>)
-            return std::ranges::any_of(n.elements, [&](const auto& el) { return self(self, el.get()); });
-          else if constexpr (std::is_same_v<T, lang::ReplicateExpr>)
-            return self(self, n.count.get()) || std::ranges::any_of(n.elements, [&](const auto& el) { return self(self, el.get()); });
-          else if constexpr (std::is_same_v<T, lang::CallExpr>)
-            return self(self, n.callee.get()) || self(self, n.array_with_expr.get()) ||
-                   std::ranges::any_of(n.args, [&](const auto& a) { return self(self, a.get()); });
-          else return false;
-        },
-        e->node);
-  };
-  auto rec = [&](const lang::Stmt* s) { return CollectEnclosingLocalVarsForExpr(s, target, out); };
-  auto visit_scoped = [&](const auto& vars, const auto& children) {
-    const size_t saved = out.size();
-    for (const lang::VarDecl& vd : vars) {
-      if (ehas(ehas, vd.init.get())) return true;
-      out.push_back(&vd);
-    }
-    if (std::ranges::any_of(children, [&](const auto& c) { return rec(c.get()); })) return true;
-    out.resize(saved);
-    return false;
-  };
-  return std::visit(
-      [&](const auto& n) -> bool {
-        using T = std::decay_t<decltype(n)>;
-        if constexpr (std::is_same_v<T, lang::BlockStmt>) return visit_scoped(n.local_vars, n.stmts);
-        else if constexpr (std::is_same_v<T, lang::ForkStmt>) return visit_scoped(n.locals, n.branches);
-        else if constexpr (std::is_same_v<T, lang::AssignStmt> || std::is_same_v<T, lang::ForceReleaseStmt>)
-          return ehas(ehas, n.lhs.get()) || ehas(ehas, n.rhs.get());
-        else if constexpr (std::is_same_v<T, lang::ExprStmt>) return ehas(ehas, n.expr.get());
-        else if constexpr (std::is_same_v<T, lang::ReturnStmt>) return ehas(ehas, n.value.get());
-        else if constexpr (std::is_same_v<T, lang::IfStmt>)
-          return ehas(ehas, n.cond.get()) || rec(n.then_branch.get()) || rec(n.else_branch.get());
-        else if constexpr (std::is_same_v<T, lang::CaseStmt>)
-          return ehas(ehas, n.selector.get()) || std::ranges::any_of(n.items, [&](const auto& ci) {
-                   return std::ranges::any_of(ci.patterns, [&](const auto& p) { return ehas(ehas, p.get()); }) || rec(ci.body.get());
-                 });
-        else if constexpr (std::is_same_v<T, lang::ForStmt>) {
-          const size_t saved = out.size();
-          for (const lang::VarDecl& iv : n.init_vars) {
-            if (ehas(ehas, iv.init.get())) return true;
-            out.push_back(&iv);
-          }
-          if (ehas(ehas, n.cond.get()) ||
-              std::ranges::any_of(n.init_stmts, [&](const auto& s) { return rec(s.get()); }) ||
-              std::ranges::any_of(n.step_stmts, [&](const auto& s) { return rec(s.get()); }) ||
-              rec(n.body.get())) return true;
-          out.resize(saved);
-          return false;
-        } else if constexpr (std::is_same_v<T, lang::WhileStmt> || std::is_same_v<T, lang::WaitStmt>)
-          return ehas(ehas, n.cond.get()) || rec(n.body.get());
-        else if constexpr (std::is_same_v<T, lang::ForeachStmt>) return ehas(ehas, n.array_expr.get()) || rec(n.body.get());
-        else if constexpr (std::is_same_v<T, lang::RepeatStmt>) return ehas(ehas, n.count.get()) || rec(n.body.get());
-        else if constexpr (std::is_same_v<T, lang::ForeverStmt> || std::is_same_v<T, lang::DelayStmt> ||
-                             std::is_same_v<T, lang::EventCtrlStmt> || std::is_same_v<T, lang::CycleDelayStmt>)
-          return rec(n.body.get());
-        else if constexpr (std::is_same_v<T, lang::ImmediateAssertStmt>)
-          return ehas(ehas, n.cond.get()) || rec(n.pass_stmt.get()) || rec(n.fail_stmt.get());
-        else if constexpr (std::is_same_v<T, lang::ExpectStmt> || std::is_same_v<T, lang::WaitOrderStmt>)
-          return rec(n.pass_stmt.get()) || rec(n.fail_stmt.get());
-        else return false;
-      },
-      stmt->node);
 }
 
 }  // namespace svpp::frontend::detail

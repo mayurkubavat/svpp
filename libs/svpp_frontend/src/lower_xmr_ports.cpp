@@ -583,80 +583,31 @@ Status Lowerer::LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
 std::optional<Status> Lowerer::TryLowerInoutAssign(size_t sidx,
                                                    const lang::ContinuousAssignDecl& ca) {
   const ScopeContext& ctx = scopes_[sidx];
-  std::vector<InoutSlice> target_slices;
-
-  if (const auto* id = std::get_if<lang::IdentExpr>(&ca.lhs->node); id != nullptr) {
-    const auto ait = ctx.inout_aliases.find(id->name);
-    if (ait == ctx.inout_aliases.end()) {
-      return std::nullopt;
-    }
-    target_slices = ait->second;
-  } else if (const auto* sl = std::get_if<lang::SliceExpr>(&ca.lhs->node); sl != nullptr) {
-    const auto* bid = std::get_if<lang::IdentExpr>(&sl->base->node);
-    if (bid == nullptr) {
-      return std::nullopt;
-    }
-    const auto ait = ctx.inout_aliases.find(bid->name);
-    if (ait == ctx.inout_aliases.end()) {
-      return std::nullopt;
-    }
-    const auto* rt = ctx.FindDirectSignalType(bid->name);
-    uint32_t w = 1u;
-    int64_t rel_lo = 0;
-    if (sl->kind == lang::SliceKind::kConstRange) {
-      auto hi = EvalStaticI64(*sl->lhs, sidx);
-      auto lo = EvalStaticI64(*sl->rhs, sidx);
-      if (!hi.has_value() || !lo.has_value()) {
-        return std::unexpected(Error::Make(
-            ErrorCode::kElaboration, "non-constant slice on inout port continuous assign", ca.loc));
-      }
-      w = static_cast<uint32_t>(std::abs(*hi - *lo) + 1);
-      rel_lo = InoutPackedOffset(rt, std::min(*hi, *lo), std::max(*hi, *lo));
-    } else {
-      auto base_i = EvalStaticI64(*sl->lhs, sidx);
-      auto wi = IndexedPartWidth(*sl->rhs, sidx);
-      if (!base_i.has_value() || !wi.has_value()) {
-        return std::unexpected(Error::Make(
-            ErrorCode::kElaboration, "non-constant slice on inout port continuous assign", ca.loc));
-      }
-      w = *wi;
-      const int64_t sp = static_cast<int64_t>(w) - 1;
-      const int64_t lo = (sl->kind == lang::SliceKind::kIndexedPlus) ? *base_i : (*base_i - sp);
-      const int64_t hi = (sl->kind == lang::SliceKind::kIndexedPlus) ? (*base_i + sp) : *base_i;
-      rel_lo = InoutPackedOffset(rt, lo, hi);
-    }
-    if (rel_lo < 0) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kElaboration, "out-of-range slice on inout port continuous assign", ca.loc));
-    }
-    target_slices = ClipInoutSlices(ait->second, static_cast<uint32_t>(rel_lo), w, 0u);
-  } else if (const auto* ix = std::get_if<lang::IndexExpr>(&ca.lhs->node); ix != nullptr) {
-    const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node);
-    if (bid == nullptr) {
-      return std::nullopt;
-    }
-    const auto ait = ctx.inout_aliases.find(bid->name);
-    if (ait == ctx.inout_aliases.end()) {
-      return std::nullopt;
-    }
-    auto bit = EvalStaticI64(*ix->index, sidx);
-    if (!bit.has_value()) {
-      return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                         "non-constant bit index on inout port continuous assign",
-                                         ca.loc));
-    }
-    const int64_t rel_lo = InoutPackedOffset(ctx.FindDirectSignalType(bid->name), *bit, *bit);
-    if (rel_lo < 0) {
-      return std::unexpected(Error::Make(ErrorCode::kElaboration,
-                                         "out-of-range bit index on inout port continuous assign",
-                                         ca.loc));
-    }
-    target_slices = ClipInoutSlices(ait->second, static_cast<uint32_t>(rel_lo), 1u, 0u);
-  } else {
+  auto range_opt = ResolveInoutAssignBitRange(sidx, *ca.lhs, ca.loc);
+  if (!range_opt.has_value()) {
     return std::nullopt;
   }
+  if (!range_opt->has_value()) {
+    return std::unexpected(std::move(*range_opt).error());
+  }
+  const InoutAssignBitRange& rng = **range_opt;
+  const auto ait = ctx.inout_aliases.find(rng.port_name);
+  if (ait == ctx.inout_aliases.end()) {
+    return std::nullopt;
+  }
+  std::vector<InoutSlice> target_slices =
+      (rng.width == 0u) ? ait->second : ClipInoutSlices(ait->second, rng.rel_lo, rng.width, 0u);
 
   const lang::ResolvedType* lhs_struct = InferLhsStructType(*ca.lhs, sidx, nullptr);
+  std::optional<lang::ResolvedType> owned_hint;
+  if (lhs_struct == nullptr ||
+      ((!lhs_struct->packed_dims.empty() || !lhs_struct->unpacked_dims.empty()) &&
+       !lhs_struct->struct_fields.empty() &&
+       std::holds_alternative<lang::IndexExpr>(ca.lhs->node)) ||
+      std::holds_alternative<lang::MemberExpr>(ca.lhs->node)) {
+    owned_hint = InferLhsStructTypeOwned(*ca.lhs, sidx, nullptr);
+    lhs_struct = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+  }
   for (const InoutSlice& sl : target_slices) {
     auto rhs_full = LowerExpr(*ca.rhs, sidx, nullptr, lhs_struct, "");
     if (!rhs_full.has_value()) {

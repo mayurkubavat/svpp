@@ -455,55 +455,7 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
   }
   if (const auto* cast = std::get_if<lang::CastExpr>(&e.node);
       cast != nullptr && cast->operand != nullptr) {
-    auto non_int_real = [&]() -> Result<Logic4> {
-      return std::unexpected(Error::Make(ErrorCode::kElaboration, "non-integral real cast", e.loc));
-    };
-    if (cast->target_type == "real" || cast->target_type == "shortreal" ||
-        cast->target_type == "realtime" ||
-        (cast->target_data_type != nullptr &&
-         cast->target_data_type->kind == lang::BaseTypeKind::kReal))
-      return non_int_real();
-    SVPP_ASSIGN_OR_RETURN(Logic4 inner, EvalStaticLogic(*cast->operand, sidx, fb));
-    if (cast->target_type == "signed")
-      return inner.Resize(inner.Width(), true);
-    if (cast->target_type == "unsigned")
-      return inner.Resize(inner.Width(), false);
-    if (cast->width_expr != nullptr) {
-      SVPP_ASSIGN_OR_RETURN(const int64_t w, EvalStaticI64(*cast->width_expr, sidx, fb));
-      return inner.Resize(static_cast<uint32_t>(std::max<int64_t>(1, w)), inner.IsSigned());
-    }
-    if (!cast->target_type.empty()) {
-      if (cast->package_scope.empty() && sidx < scopes_.size() && scopes_[sidx].elab != nullptr) {
-        if (const auto* td = scopes_[sidx].elab->FindTypedef(cast->target_type); td != nullptr)
-          return td->kind == lang::BaseTypeKind::kReal
-                     ? non_int_real()
-                     : Result<Logic4>(inner.Resize(td->width, td->is_signed));
-      }
-      const std::optional<size_t> opt_sidx =
-          (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
-      lang::DataType named_dt;
-      named_dt.kind = lang::BaseTypeKind::kNamed;
-      const std::string_view tt(cast->target_type);
-      if (const size_t sep = tt.rfind("::"); sep != std::string_view::npos) {
-        named_dt.package_name = std::string(tt.substr(0u, sep));
-        named_dt.type_name = std::string(tt.substr(sep + 2u));
-      } else {
-        named_dt.package_name = cast->package_scope;
-        named_dt.type_name = cast->target_type;
-      }
-      const lang::ResolvedType rt = ResolveAstTypeQuick(named_dt, opt_sidx);
-      if (rt.kind == lang::BaseTypeKind::kReal)
-        return non_int_real();
-      if (rt.kind != lang::BaseTypeKind::kNamed || !rt.struct_fields.empty() ||
-          !rt.enum_members.empty())
-        return inner.Resize(rt.width, rt.is_signed);
-      if (const auto tit = all_package_typedefs_.find(named_dt.type_name);
-          tit != all_package_typedefs_.end() && tit->second != nullptr)
-        return tit->second->kind == lang::BaseTypeKind::kReal
-                   ? non_int_real()
-                   : Result<Logic4>(inner.Resize(tit->second->width, tit->second->is_signed));
-    }
-    return inner;
+    return EvalStaticCastLogic(*cast, sidx, fb, e.loc);
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&e.node);
       call != nullptr && call->callee != nullptr) {

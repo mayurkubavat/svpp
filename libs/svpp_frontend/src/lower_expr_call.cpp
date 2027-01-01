@@ -275,7 +275,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
       }
       std::optional<uint32_t> method_sub_id;
       std::optional<uint32_t> static_sub_id;
-      if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+      if (const ir::SimClassDef* cdef = ResolveMethodReceiverClassDef(*mem->base, sidx, fb);
           cdef != nullptr) {
         if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end()) {
           method_sub_id = mit->second;

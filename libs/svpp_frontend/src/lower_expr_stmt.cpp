@@ -373,7 +373,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
         if (auto rlv = LowerLvalue(*mem->base, sidx, fb))
           mc.receiver_lval = std::move(*rlv);
         std::optional<uint32_t> method_sub_id;
-        const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb);
+        const ir::SimClassDef* cdef = ResolveMethodReceiverClassDef(*mem->base, sidx, fb);
         if (cdef) {
           if (const auto mit = cdef->vtable.find(mem->member); mit != cdef->vtable.end())
             method_sub_id = mit->second,

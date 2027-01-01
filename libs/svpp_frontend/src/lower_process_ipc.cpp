@@ -247,7 +247,8 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerParenlessExprAsStmt(
 
     std::optional<uint32_t> method_sub_id;
     std::optional<uint32_t> static_sub_id;
-    if (const ir::SimClassDef* cdef = ResolveExprClassDef(*mem->base, sidx, fb); cdef != nullptr) {
+    if (const ir::SimClassDef* cdef = ResolveMethodReceiverClassDef(*mem->base, sidx, fb);
+        cdef != nullptr) {
       if (auto acc = CheckMethodAccess(*cdef, mem->member, expr.loc); !acc.has_value()) {
         return std::unexpected(std::move(acc).error());
       }

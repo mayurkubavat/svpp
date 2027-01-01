@@ -401,6 +401,21 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
     return nullptr;
   }
 
+  if (const auto* tern = std::get_if<lang::TernaryExpr>(&e.node); tern != nullptr) {
+    const ir::SimClassDef* tc =
+        tern->then_expr ? InferClassDefOfExpr(*tern->then_expr, sidx, fb) : nullptr;
+    const ir::SimClassDef* ec =
+        tern->else_expr ? InferClassDefOfExpr(*tern->else_expr, sidx, fb) : nullptr;
+    if (tc == nullptr) return ec;
+    if (ec == nullptr || tc == ec || IsSubclassOrSame(ec->id, tc->id)) return tc;
+    if (IsSubclassOrSame(tc->id, ec->id)) return ec;
+    ClassId cur = tc->base_class;
+    for (uint32_t g = 0u; g < 32u && cur.IsValid() && cur.Index() < design_.classes.size(); ++g) {
+      if (IsSubclassOrSame(ec->id, cur)) return &design_.classes[cur.Index()];
+      cur = design_.classes[cur.Index()].base_class;
+    }
+    return tc;
+  }
   if (const auto* cast = std::get_if<lang::CastExpr>(&e.node); cast != nullptr) {
     if (cast->target_data_type != nullptr) {
       const auto& dt = *cast->target_data_type;
@@ -519,13 +534,23 @@ const ir::SimClassDef* Lowerer::InferClassDefOfExpr(const lang::Expr& e, std::op
       }
     } else if (const auto* mem = std::get_if<lang::MemberExpr>(&call->callee->node);
                mem != nullptr && mem->base != nullptr) {
+      if (mem->member == "pop_front" || mem->member == "pop_back") {
+        const size_t base_rank = ComputeExprUnpackedRank(*mem->base, sidx, fb);
+        if (base_rank >= 2u) {
+          return nullptr;
+        }
+        if (base_rank == 1u) {
+          return InferClassDefOfExpr(*mem->base, sidx, fb);
+        }
+      }
       if (const ir::SimClassDef* bcls = InferClassDefOfExpr(*mem->base, sidx, fb);
           bcls != nullptr) {
         if (const auto mit = bcls->vtable.find(mem->member); mit != bcls->vtable.end()) {
           return ret_cls_of_sub(mit->second);
         }
-        if (mem->member == "pop_front" || mem->member == "pop_back") {
-          return bcls;
+        if (const auto smit = bcls->static_methods.find(mem->member);
+            smit != bcls->static_methods.end()) {
+          return ret_cls_of_sub(smit->second);
         }
       }
     }

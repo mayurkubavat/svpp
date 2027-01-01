@@ -468,6 +468,10 @@ const lang::ResolvedType* Lowerer::InferBaseStructTypeUncached(const lang::Expr&
         } else if (b.array.has_value()) {
           return b.type;
         }
+        if (const auto* st = LookupScopeSignalType(*sidx, aid->name);
+            st != nullptr && !st->struct_fields.empty()) {
+          return st;
+        }
         if (scopes_[*sidx].elab != nullptr) {
           if (const auto* pt = scopes_[*sidx].elab->FindParamType(aid->name); pt != nullptr) {
             return !pt->struct_fields.empty() ? pt : nullptr;

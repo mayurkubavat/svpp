@@ -537,11 +537,45 @@ std::optional<std::pair<uint32_t, bool>> CrvPureBuiltinCastSpec(std::string_view
     return std::make_pair(8u, true);
   if (tname == "shortint")
     return std::make_pair(16u, true);
-  if (tname == "int")
+  if (tname == "int" || tname == "integer")
     return std::make_pair(32u, true);
   if (tname == "longint")
     return std::make_pair(64u, true);
+  if (tname == "bit" || tname == "logic" || tname == "reg")
+    return std::make_pair(1u, false);
+  if (tname == "time")
+    return std::make_pair(64u, false);
   return std::nullopt;
+}
+
+bool Lowerer::ResolveCrvPureNamedCast(const lang::CastExpr& ce,
+                                      const std::unordered_map<std::string, Logic4>& lparams,
+                                      std::optional<size_t> sidx, uint32_t& tw,
+                                      std::optional<bool>& ts, SourceLoc loc) const {
+  if (ce.package_scope.empty() && ce.scope_chain.empty() &&
+      !block_typedefs_.contains(ce.target_type)) {
+    if (const auto lpit = lparams.find(ce.target_type); lpit != lparams.end()) {
+      if (!lpit->second.IsKnown()) return false;
+      const auto uv = lpit->second.Resize(64u, lpit->second.IsSigned()).ToU64();
+      if (!uv.has_value()) return false;
+      const auto wv = static_cast<int64_t>(*uv);
+      if (wv <= 0 || wv > 4096) return false;
+      tw = static_cast<uint32_t>(wv);
+      return true;
+    }
+  }
+  const ResolvedCastTarget tgt = ResolveNamedCastTarget(ce, sidx, nullptr, loc);
+  if (tgt.kind == ResolvedCastTarget::Kind::kType && tgt.type.width > 0u &&
+      tgt.type.width <= 4096u && tgt.type.kind != lang::BaseTypeKind::kReal &&
+      tgt.type.kind != lang::BaseTypeKind::kString) {
+    tw = tgt.type.width, ts = tgt.type.is_signed;
+    return true;
+  }
+  if (tgt.kind == ResolvedCastTarget::Kind::kWidth && tgt.width > 0 && tgt.width <= 4096) {
+    tw = static_cast<uint32_t>(tgt.width);
+    return true;
+  }
+  return false;
 }
 
 std::pair<uint32_t, uint32_t> ResolveCrvSliceBounds(lang::SliceKind kind, uint32_t lhs_v,

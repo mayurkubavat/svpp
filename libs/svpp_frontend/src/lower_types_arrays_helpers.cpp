@@ -551,6 +551,10 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
         dit != sig_unpacked_dim_count_.end()) {
       r = std::max<size_t>(r, dit->second);
     }
+    if (const auto uit = design_.signal_unpacked_dims.find(s.id.raw);
+        uit != design_.signal_unpacked_dims.end()) {
+      r = std::max<size_t>(r, uit->second.size());
+    }
     return r;
   };
   auto class_member_urank = [&](const ir::SimClassDef* cdef,
@@ -564,10 +568,14 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
         return 1u + (is_dyn_hvl(fm.hvl_elem_kind) ? 1u : 0u);
       return 0u;
     }
-    if (const auto sit = cdef->static_fields.find(mname);
-        sit != cdef->static_fields.end() && sit->second.IsValid() &&
-        sit->second.Index() < design_.signals.size()) {
-      return signal_urank(design_.signals[sit->second.Index()]);
+    for (ClassId w = cdef->id; w.IsValid() && w.Index() < design_.classes.size();
+         w = design_.classes[w.Index()].base_class) {
+      const ir::SimClassDef& wc = design_.classes[w.Index()];
+      if (const auto sit = wc.static_fields.find(mname);
+          sit != wc.static_fields.end() && sit->second.IsValid() &&
+          sit->second.Index() < design_.signals.size()) {
+        return signal_urank(design_.signals[sit->second.Index()]);
+      }
     }
     return std::nullopt;
   };
@@ -577,6 +585,20 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
     if (b.type != nullptr) return 0u;
     return std::nullopt;
   };
+  if (const auto* ix = std::get_if<lang::IndexExpr>(&base.node); ix != nullptr) {
+    size_t depth = 1u;
+    const lang::Expr* root = ix->base.get();
+    while (const auto* inner = root ? std::get_if<lang::IndexExpr>(&root->node) : nullptr) {
+      if (!inner->base) break;
+      ++depth;
+      root = inner->base.get();
+    }
+    if (root != nullptr) {
+      const size_t r = ComputeExprUnpackedRank(*root, sidx, fb);
+      return (r > depth) ? (r - depth) : 0u;
+    }
+    return 0u;
+  }
   if (const auto* bmem = std::get_if<lang::MemberExpr>(&base.node);
       bmem != nullptr && bmem->base != nullptr) {
     const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
@@ -599,6 +621,7 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
         const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
         size_t r = (lm.fixed_array_size > 0u || is_dyn_hvl(lm.hvl_kind)) ? 1u : 0u;
         r += is_dyn_hvl(lm.hvl_elem_kind) ? 1u : 0u;
+        r = std::max<size_t>(r, lm.unpacked_dims.size());
         if (const auto dit = fb->slot_unpacked_dims.find(lit->second);
             dit != fb->slot_unpacked_dims.end())
           r = std::max<size_t>(r, dit->second);
@@ -618,6 +641,10 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
       if (const auto r = class_member_urank(&design_.classes[current_class_.Index()], bid->name);
           r.has_value())
         return *r;
+    }
+    if (!unqual) {
+      if (const auto ssid = LookupScopedStaticHvlSignal(*bid, sidx); ssid.has_value())
+        return signal_urank(design_.signals[ssid->Index()]);
     }
     if (unqual && sidx.has_value()) {
       if (const auto aid = LookupFrameArray(*sidx, bid->name, fb); aid.has_value())

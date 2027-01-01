@@ -300,6 +300,8 @@ void Lowerer::DiscoverInstanceClassSpecs() {
       for (const auto& item : items) {
         if (const auto* vd = std::get_if<lang::VarDecl>(&item.node))
           Type(vd->type), Expr(vd->init.get());
+        else if (const auto* pd = std::get_if<lang::ParamDecl>(&item.node))
+          Type(pd->type), Expr(pd->default_value.get());
         else if (const auto* td = std::get_if<lang::TypedefDecl>(&item.node))
           Type(td->type);
         else if (!sidx.has_value() && std::holds_alternative<lang::SubprogramDecl>(item.node))

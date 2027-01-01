@@ -234,7 +234,8 @@ std::optional<SignalId> Lowerer::LookupScopedStaticHvlSignal(const lang::IdentEx
 std::optional<Result<Lowerer::IndexedArrayReceiverInfo>>
 Lowerer::TryResolveIndexedArrayMethodReceiver(const lang::IndexExpr& bix,
                                               std::optional<size_t> sidx, LocalFrameBuilder* fb,
-                                              const std::string& pkg_ctx, SourceLoc loc) {
+                                              const std::string& pkg_ctx, SourceLoc loc,
+                                              bool require_write_acl) {
   std::vector<const lang::Expr*> idxs;
   idxs.push_back(bix.index.get());
   const lang::Expr* root = bix.base.get();
@@ -382,6 +383,21 @@ Lowerer::TryResolveIndexedArrayMethodReceiver(const lang::IndexExpr& bix,
     return Result<IndexedArrayReceiverInfo>(std::move(out));
   };
 
+  auto check_acl = [&](const ir::SimClassDef& cdef, std::string_view m, bool via_this) {
+    return require_write_acl ? CheckFieldWriteAccess(cdef, m, via_this, fb, loc)
+                             : CheckFieldAccess(cdef, m, loc);
+  };
+  auto find_cls_rt = [&](ClassId start, const std::string& nm) -> const lang::ResolvedType* {
+    for (ClassId w = start; w.IsValid() && w.Index() < class_field_types_.size();
+         w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
+                                                  : ClassId::Invalid()) {
+      if (const auto tit = class_field_types_[w.Index()].find(nm);
+          tit != class_field_types_[w.Index()].end()) {
+        return &tit->second;
+      }
+    }
+    return nullptr;
+  };
   if (const auto* id = std::get_if<lang::IdentExpr>(&root->node); id != nullptr) {
     const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
     if (unqual && fb != nullptr) {
@@ -412,12 +428,16 @@ Lowerer::TryResolveIndexedArrayMethodReceiver(const lang::IndexExpr& bix,
     if (unqual && current_class_.IsValid()) {
       const ir::SimClassDef& cdef = design_.classes[current_class_.Index()];
       if (const auto fit = cdef.field_index.find(id->name); fit != cdef.field_index.end()) {
+        if (auto acc = check_acl(cdef, id->name, true); !acc.has_value())
+          return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
         if (auto r = fill_from_cls_field(cdef, cdef.fields[fit->second]))
           return Result<IndexedArrayReceiverInfo>(std::move(*r));
         return std::nullopt;
       }
       if (const auto sfit = cdef.static_fields.find(id->name); sfit != cdef.static_fields.end()) {
-        if (auto r = fill_from_sig(sfit->second, nullptr))
+        if (auto acc = check_acl(cdef, id->name, true); !acc.has_value())
+          return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
+        if (auto r = fill_from_sig(sfit->second, find_cls_rt(cdef.id, id->name)))
           return Result<IndexedArrayReceiverInfo>(std::move(*r));
         return std::nullopt;
       }
@@ -433,7 +453,17 @@ Lowerer::TryResolveIndexedArrayMethodReceiver(const lang::IndexExpr& bix,
     }
     if (!unqual) {
       if (const auto ssid = LookupScopedStaticHvlSignal(*id, sidx); ssid.has_value()) {
-        if (auto r = fill_from_sig(*ssid, nullptr))
+        if (auto cs = CheckClassScope(*id, sidx, root->loc); !cs.has_value())
+          return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(cs).error()));
+        const lang::ResolvedType* field_rt = nullptr;
+        if (const auto scid = ResolveScopedClassTarget(*id, sidx, root->loc);
+            scid.has_value() && scid->Index() < design_.classes.size()) {
+          if (auto acc = check_acl(design_.classes[scid->Index()], id->name, false);
+              !acc.has_value())
+            return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
+          field_rt = find_cls_rt(*scid, id->name);
+        }
+        if (auto r = fill_from_sig(*ssid, field_rt))
           return Result<IndexedArrayReceiverInfo>(std::move(*r));
       }
     }
@@ -450,16 +480,144 @@ Lowerer::TryResolveIndexedArrayMethodReceiver(const lang::IndexExpr& bix,
     }
   } else if (const auto* bmem = std::get_if<lang::MemberExpr>(&root->node);
              bmem != nullptr && bmem->base != nullptr) {
-    if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*bmem->base, sidx, fb)) {
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
+    if (cdef == nullptr) cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
+    if (cdef != nullptr) {
+      const bool via_this = std::holds_alternative<lang::ThisExpr>(bmem->base->node);
       if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
+        if (auto acc = check_acl(*cdef, bmem->member, via_this); !acc.has_value())
+          return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
         if (auto r = fill_from_cls_field(*cdef, cdef->fields[fit->second]))
           return Result<IndexedArrayReceiverInfo>(std::move(*r));
       }
       if (const auto sfit = cdef->static_fields.find(bmem->member);
           sfit != cdef->static_fields.end()) {
-        if (auto r = fill_from_sig(sfit->second, nullptr))
+        if (auto acc = check_acl(*cdef, bmem->member, via_this); !acc.has_value())
+          return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
+        if (auto r = fill_from_sig(sfit->second, find_cls_rt(cdef->id, bmem->member)))
           return Result<IndexedArrayReceiverInfo>(std::move(*r));
       }
+    }
+  }
+  return std::nullopt;
+}
+
+std::optional<Result<Lowerer::IndexedArrayReceiverInfo>>
+Lowerer::TryResolveStaticOrMemberArrayReceiver(const lang::Expr& base, std::optional<size_t> sidx,
+                                               LocalFrameBuilder* fb, const std::string& pkg_ctx,
+                                               bool require_write_acl, SourceLoc loc) {
+  auto find_cls_rt = [&](ClassId start, const std::string& nm) -> const lang::ResolvedType* {
+    for (ClassId w = start; w.IsValid() && w.Index() < class_field_types_.size();
+         w = (w.Index() < design_.classes.size()) ? design_.classes[w.Index()].base_class
+                                                  : ClassId::Invalid()) {
+      if (const auto tit = class_field_types_[w.Index()].find(nm);
+          tit != class_field_types_[w.Index()].end()) {
+        return &tit->second;
+      }
+    }
+    return nullptr;
+  };
+  auto fill_sig = [&](SignalId sid, const lang::ResolvedType* rt)
+      -> std::optional<IndexedArrayReceiverInfo> {
+    if (!sid.IsValid() || sid.Index() >= design_.signals.size()) return std::nullopt;
+    const ir::SimSignal& s = design_.signals[sid.Index()];
+    if (s.hvl_kind != ir::HvlKind::kQueue && s.hvl_kind != ir::HvlKind::kDynArray &&
+        s.hvl_kind != ir::HvlKind::kAssocArray) {
+      return std::nullopt;
+    }
+    IndexedArrayReceiverInfo out;
+    out.collection_kind = s.hvl_kind;
+    out.is_assoc = (s.hvl_kind == ir::HvlKind::kAssocArray);
+    out.elem_width = s.hvl_elem_is_string ? 64u : std::max<uint32_t>(1u, s.hvl_elem_width);
+    out.elem_signed = !s.hvl_elem_is_string && !s.hvl_elem_is_real && s.hvl_elem_signed;
+    out.elem_four_state = !s.hvl_elem_is_string && !s.hvl_elem_is_real && s.hvl_elem_four_state;
+    out.elem_is_string = s.hvl_elem_is_string;
+    out.elem_is_real = s.hvl_elem_is_real;
+    out.index_is_string = s.hvl_key_is_string;
+    out.elem_class_id = s.class_id;
+    if (rt != nullptr) out.elem_rt = *rt;
+    return out;
+  };
+  auto fill_field = [&](const ir::SimClassDef& cdef,
+                        const ir::ClassFieldMeta& fm) -> std::optional<IndexedArrayReceiverInfo> {
+    const ir::HvlKind hk =
+        (fm.hvl_kind != ir::HvlKind::kNone)
+            ? fm.hvl_kind
+            : (fm.is_array ? ir::HvlKind::kDynArray : ir::HvlKind::kNone);
+    if (hk != ir::HvlKind::kQueue && hk != ir::HvlKind::kDynArray &&
+        hk != ir::HvlKind::kAssocArray) {
+      return std::nullopt;
+    }
+    IndexedArrayReceiverInfo out;
+    out.collection_kind = hk;
+    out.is_assoc = (hk == ir::HvlKind::kAssocArray);
+    out.elem_width = fm.hvl_elem_is_string ? 64u : std::max<uint32_t>(1u, fm.elem_width);
+    out.elem_signed = !fm.hvl_elem_is_string && !fm.hvl_elem_is_real && fm.elem_signed;
+    out.elem_four_state = !fm.hvl_elem_is_string && !fm.hvl_elem_is_real && fm.four_state;
+    out.elem_is_string = fm.hvl_elem_is_string;
+    out.elem_is_real = fm.hvl_elem_is_real;
+    out.index_is_string = fm.hvl_key_is_string;
+    out.elem_class_id = fm.class_id;
+    if (const auto* rt = find_cls_rt(cdef.id, fm.name); rt != nullptr) out.elem_rt = *rt;
+    return out;
+  };
+
+  if (const auto* id = std::get_if<lang::IdentExpr>(&base.node);
+      id != nullptr && (!id->package_scope.empty() || !id->scope_chain.empty())) {
+    if (const auto ssid = LookupScopedStaticHvlSignal(*id, sidx); ssid.has_value()) {
+      if (auto cs = CheckClassScope(*id, sidx, base.loc); !cs.has_value())
+        return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(cs).error()));
+      const lang::ResolvedType* field_rt = nullptr;
+      if (const auto scid = ResolveScopedClassTarget(*id, sidx, base.loc);
+          scid.has_value() && scid->Index() < design_.classes.size()) {
+        const auto& cdef = design_.classes[scid->Index()];
+        Status acc = require_write_acl ? CheckFieldWriteAccess(cdef, id->name, false, fb, loc)
+                                       : CheckFieldAccess(cdef, id->name, loc);
+        if (!acc.has_value())
+          return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
+        field_rt = find_cls_rt(*scid, id->name);
+      }
+      if (auto r = fill_sig(*ssid, field_rt)) return Result<IndexedArrayReceiverInfo>(std::move(*r));
+    }
+    if (!HasInnerNonPackageBinding(*id, sidx, fb)) {
+      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base.loc); psid.has_value()) {
+        if (auto r = fill_sig(*psid, FindPkgSignalType(*psid)))
+          return Result<IndexedArrayReceiverInfo>(std::move(*r));
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto* bmem = std::get_if<lang::MemberExpr>(&base.node);
+      bmem != nullptr && bmem->base != nullptr) {
+    const ir::SimClassDef* cdef = ResolveExprClassDef(*bmem->base, sidx, fb);
+    if (cdef == nullptr) cdef = InferClassDefOfExpr(*bmem->base, sidx, fb);
+    if (cdef == nullptr) return std::nullopt;
+    const bool via_this = std::holds_alternative<lang::ThisExpr>(bmem->base->node);
+    if (const auto fit = cdef->field_index.find(bmem->member); fit != cdef->field_index.end()) {
+      Status acc = require_write_acl ? CheckFieldWriteAccess(*cdef, bmem->member, via_this, fb, loc)
+                                     : CheckFieldAccess(*cdef, bmem->member, loc);
+      if (!acc.has_value())
+        return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
+      if (auto r = fill_field(*cdef, cdef->fields[fit->second]))
+        return Result<IndexedArrayReceiverInfo>(std::move(*r));
+    }
+    if (const auto sfit = cdef->static_fields.find(bmem->member);
+        sfit != cdef->static_fields.end()) {
+      Status acc = require_write_acl ? CheckFieldWriteAccess(*cdef, bmem->member, via_this, fb, loc)
+                                     : CheckFieldAccess(*cdef, bmem->member, loc);
+      if (!acc.has_value())
+        return Result<IndexedArrayReceiverInfo>(std::unexpected(std::move(acc).error()));
+      if (auto r = fill_sig(sfit->second, find_cls_rt(cdef->id, bmem->member)))
+        return Result<IndexedArrayReceiverInfo>(std::move(*r));
+    }
+    return std::nullopt;
+  }
+  if (const auto* bix = std::get_if<lang::IndexExpr>(&base.node); bix != nullptr) {
+    if (auto r = TryResolveIndexedArrayMethodReceiver(*bix, sidx, fb, pkg_ctx, loc,
+                                                      require_write_acl)) {
+      if (!r->has_value()) return r;
+      if (require_write_acl && (**r).prebuilt_collection_expr != nullptr) return std::nullopt;
+      return r;
     }
   }
   return std::nullopt;

@@ -1169,6 +1169,76 @@ TEST(SvppDpiTrack2Test, EmptyStructOpenArrayGetArrayPtrIsNull) {
   EXPECT_NE(res->stdout_text.find("EMPTY_SOA_NULL=1"), std::string::npos) << res->stdout_text;
 }
 
+TEST(SvppDpiTrack2Test, PackageDpiImportScopedContextAndWildcardPropagation) {
+  constexpr std::string_view kSv = R"sv(
+    package dpi_shadow_pkg;
+      localparam int ROWS = 9;
+      localparam int COLS = 9;
+      typedef struct packed {
+        bit [7:0] decoy;
+      } pkt_t;
+    endpackage
+
+    package dpi_iface_pkg;
+      localparam int ROWS = 4;
+      localparam int COLS = 4;
+      localparam int OUT_R = 2;
+      localparam int OUT_C = 3;
+      typedef struct packed {
+        bit [15:0] hi;
+        bit [31:0] lo;
+      } pkt_t;
+
+      import "DPI-C" function void c_packed_struct_2state_swap(
+          input pkt_t in_s, output pkt_t out_s);
+      import "DPI-C" function int c_fixed_2d_bit8(
+          input bit [7:0] a[ROWS][COLS], output int out_b[OUT_R][OUT_C]);
+    endpackage
+
+    module top;
+      import dpi_iface_pkg::*;
+
+      class caller_c;
+        function int run_fixed();
+          bit [7:0] grid[ROWS][COLS];
+          int out_b[OUT_R][OUT_C];
+          for (int r = 0; r < ROWS; r++)
+            for (int c = 0; c < COLS; c++)
+              grid[r][c] = 8'(r * 4 + c + 1);
+          return c_fixed_2d_bit8(grid, out_b) + out_b[1][2];
+        endfunction
+      endclass
+
+      initial begin
+        automatic caller_c obj = new();
+        pkt_t pin, pout;
+        int sum_and_cell;
+        pin.hi = 16'h0041;
+        pin.lo = 32'h12345678;
+        c_packed_struct_2state_swap(pin, pout);
+        sum_and_cell = obj.run_fixed();
+        $display("PKG_DPI hi=%04h lo=%08h arr=%0d", pout.hi, pout.lo, sum_and_cell);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_pkg_wildcard_scoped.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_TRACK2_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // sum(1..16) = 136 (0x88, sum & 0xF = 8); out_b[1][2] = 2*100 + 2*10 + 8 = 228; 136 + 228 = 364.
+  // lo ^ 0xA5A5A5A5 = 0xB791F3DD; hi + 1 = 0x0042.
+  EXPECT_NE(res->stdout_text.find("PKG_DPI hi=0042 lo=b791f3dd arr=364"), std::string::npos)
+      << res->stdout_text;
+}
+
 #endif
 
 }  // namespace

@@ -81,14 +81,22 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
           sfit != cdef->static_fields.end() && sfit->second.IsValid() &&
           sfit->second.Index() < design_.signals.size() &&
           is_hvl_coll(design_.signals[sfit->second.Index()].hvl_kind)) {
+        SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, mem->member, expr.loc));
         const ir::SimSignal& sig = design_.signals[sfit->second.Index()];
+        ir::HvlKind elem_hk = sig.hvl_elem_kind;
+        bool multi_dim = false;
+        if (const auto uit = design_.signal_unpacked_dims.find(sfit->second.raw);
+            uit != design_.signal_unpacked_dims.end() && uit->second.size() >= 2u) {
+          multi_dim = true;
+          if (elem_hk == ir::HvlKind::kNone) elem_hk = uit->second[1].kind;
+        }
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
         return std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = ir::HvlIndexReadIrExpr{.handle_sig = sfit->second,
                                            .local_slot = std::nullopt,
                                            .kind = sig.hvl_kind,
-                                           .elem_kind = sig.hvl_elem_kind,
-                                           .elem_is_real = sig.hvl_elem_is_real,
+                                           .elem_kind = elem_hk,
+                                           .elem_is_real = sig.hvl_elem_is_real && !multi_dim,
                                            .key_expr = std::move(ke)},
             .loc = expr.loc,
         });
@@ -215,14 +223,22 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       if (const auto sfit = cdef.static_fields.find(aid->name);
           sfit != cdef.static_fields.end() &&
           is_hvl_coll(design_.signals[sfit->second.Index()].hvl_kind)) {
+        SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, aid->name, expr.loc));
         const ir::SimSignal& sig = design_.signals[sfit->second.Index()];
+        ir::HvlKind elem_hk = sig.hvl_elem_kind;
+        bool multi_dim = false;
+        if (const auto uit = design_.signal_unpacked_dims.find(sfit->second.raw);
+            uit != design_.signal_unpacked_dims.end() && uit->second.size() >= 2u) {
+          multi_dim = true;
+          if (elem_hk == ir::HvlKind::kNone) elem_hk = uit->second[1].kind;
+        }
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
         return std::make_unique<ir::IrExpr>(ir::IrExpr{
             .node = ir::HvlIndexReadIrExpr{.handle_sig = sfit->second,
                                            .local_slot = std::nullopt,
                                            .kind = sig.hvl_kind,
-                                           .elem_kind = sig.hvl_elem_kind,
-                                           .elem_is_real = sig.hvl_elem_is_real,
+                                           .elem_kind = elem_hk,
+                                           .elem_is_real = sig.hvl_elem_is_real && !multi_dim,
                                            .key_expr = std::move(ke)},
             .loc = expr.loc,
         });
@@ -503,13 +519,22 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
         inspect_class_field(cdef, outer_id->name);
         if (nested_hk == ir::HvlKind::kNone) {
           if (const auto sfit = cdef.static_fields.find(outer_id->name);
-              sfit != cdef.static_fields.end())
+              sfit != cdef.static_fields.end()) {
+            SVPP_RETURN_IF_ERROR(CheckFieldAccess(cdef, outer_id->name, expr.loc));
             apply_sig_meta(sfit->second);
+          }
         }
       }
       if (!unqual && nested_hk == ir::HvlKind::kNone) {
-        if (const auto ssid = LookupScopedStaticHvlSignal(*outer_id, sidx); ssid.has_value())
+        if (const auto ssid = LookupScopedStaticHvlSignal(*outer_id, sidx); ssid.has_value()) {
+          SVPP_RETURN_IF_ERROR(CheckClassScope(*outer_id, sidx, root_e->loc));
+          if (const auto scid = ResolveScopedClassTarget(*outer_id, sidx, root_e->loc);
+              scid.has_value() && scid->Index() < design_.classes.size()) {
+            SVPP_RETURN_IF_ERROR(
+                CheckFieldAccess(design_.classes[scid->Index()], outer_id->name, expr.loc));
+          }
           apply_sig_meta(*ssid);
+        }
       }
       if (unqual && nested_hk == ir::HvlKind::kNone && sidx.has_value()) {
         if (const auto sid = LookupScopeSignal(*sidx, outer_id->name); sid.has_value()) {
@@ -543,9 +568,18 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       }
     } else if (const auto* omem = root_e ? std::get_if<lang::MemberExpr>(&root_e->node) : nullptr;
                omem != nullptr && omem->base != nullptr) {
-      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*omem->base, sidx, fb);
-          cdef != nullptr) {
+      const ir::SimClassDef* cdef = ResolveExprClassDef(*omem->base, sidx, fb);
+      if (cdef == nullptr) cdef = InferClassDefOfExpr(*omem->base, sidx, fb);
+      if (cdef != nullptr) {
         inspect_class_field(*cdef, omem->member);
+        if (nested_hk == ir::HvlKind::kNone) {
+          if (const auto sfit = cdef->static_fields.find(omem->member);
+              sfit != cdef->static_fields.end() && sfit->second.IsValid() &&
+              sfit->second.Index() < design_.signals.size()) {
+            SVPP_RETURN_IF_ERROR(CheckFieldAccess(*cdef, omem->member, expr.loc));
+            apply_sig_meta(sfit->second);
+          }
+        }
       }
     }
     const bool depth_in_bounds =
@@ -661,140 +695,6 @@ ir::IrExprPtr Lowerer::BuildPackedBitLsbExpr(ir::IrExprPtr base_idx, const Outer
     });
   }
   return phys;
-}
-
-const ir::SimClassDef* Lowerer::ResolveIndexExprClassDef(const lang::IndexExpr& idx,
-                                                         std::optional<size_t> sidx,
-                                                         const LocalFrameBuilder* fb) const {
-  auto cls_by_id = [&](ClassId cid) -> const ir::SimClassDef* {
-    return (cid.IsValid() && cid.Index() < design_.classes.size()) ? &design_.classes[cid.Index()]
-                                                                   : nullptr;
-  };
-  auto resolve_elem = [&](ir::HvlKind hk, ClassId cid) -> const ir::SimClassDef* {
-    return (hk == ir::HvlKind::kQueue || hk == ir::HvlKind::kDynArray ||
-            hk == ir::HvlKind::kAssocArray)
-               ? cls_by_id(cid)
-               : nullptr;
-  };
-  auto resolve_sim_arr = [&](ArrayId aid, size_t depth) -> const ir::SimClassDef* {
-    if (!aid.IsValid() || aid.Index() >= design_.arrays.size()) {
-      return nullptr;
-    }
-    const ir::SimArray& arr = design_.arrays[aid.Index()];
-    if (depth != arr.dims.size() || arr.hvl_elem_kind != ir::HvlKind::kClassObject) {
-      return nullptr;
-    }
-    const lang::ResolvedType* elem = FindArrayElemType(aid);
-    if (elem == nullptr) {
-      if (const auto pit = pkg_array_elem_types_.find(aid.raw);
-          pit != pkg_array_elem_types_.end()) {
-        elem = pit->second;
-      }
-    }
-    if (const auto cit = ResolveArrayElemClassId(aid, elem, sidx); cit.has_value()) {
-      return cls_by_id(*cit);
-    }
-    return nullptr;
-  };
-
-  size_t depth = 1u;
-  const lang::Expr* base = idx.base.get();
-  while (const auto* inner = base ? std::get_if<lang::IndexExpr>(&base->node) : nullptr) {
-    if (!inner->base) {
-      break;
-    }
-    ++depth;
-    base = inner->base.get();
-  }
-  if (base == nullptr) {
-    return nullptr;
-  }
-
-  auto sig_dim_count = [&](SignalId sid, const ir::SimSignal& s) -> size_t {
-    if (const auto it = sig_unpacked_dim_count_.find(sid.raw);
-        it != sig_unpacked_dim_count_.end() && it->second > 0u) {
-      return it->second;
-    }
-    return IsContainerHvlKind(s.hvl_elem_kind) ? 2u : 1u;
-  };
-  if (const auto* id = std::get_if<lang::IdentExpr>(&base->node); id != nullptr) {
-    const bool unqual = id->scope_chain.empty() && id->package_scope.empty();
-    if (unqual && fb != nullptr) {
-      if (const auto it = fb->slot_by_name.find(id->name); it != fb->slot_by_name.end()) {
-        const auto& lm = (*fb->slots)[it->second];
-        const auto dit = fb->slot_unpacked_dims.find(it->second);
-        const size_t nd =
-            (dit != fb->slot_unpacked_dims.end() && dit->second > 0u) ? dit->second : 1u;
-        return (depth == nd) ? resolve_elem(lm.hvl_kind, lm.class_id) : nullptr;
-      }
-      if (const auto stit = fb->static_signals.find(id->name); stit != fb->static_signals.end()) {
-        const ir::SimSignal& s = design_.signals[stit->second.Index()];
-        return (depth == sig_dim_count(stit->second, s)) ? resolve_elem(s.hvl_kind, s.class_id)
-                                                         : nullptr;
-      }
-      if (const auto sait = fb->static_arrays.find(id->name); sait != fb->static_arrays.end()) {
-        return resolve_sim_arr(sait->second, depth);
-      }
-    }
-    if (unqual && current_class_.IsValid()) {
-      const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
-      if (const auto fit = cur.field_index.find(id->name); fit != cur.field_index.end()) {
-        const auto& fm = cur.fields[fit->second];
-        const size_t nd = fm.unpacked_dims.empty() ? 1u : fm.unpacked_dims.size();
-        return (depth == nd) ? resolve_elem(fm.hvl_kind, fm.class_id) : nullptr;
-      }
-      if (const auto sfit = cur.static_fields.find(id->name); sfit != cur.static_fields.end()) {
-        const ir::SimSignal& s = design_.signals[sfit->second.Index()];
-        return (depth == sig_dim_count(sfit->second, s)) ? resolve_elem(s.hvl_kind, s.class_id)
-                                                         : nullptr;
-      }
-    }
-    if (unqual && sidx.has_value()) {
-      if (const auto aid = LookupFrameArray(*sidx, id->name, fb); aid.has_value()) {
-        return resolve_sim_arr(*aid, depth);
-      }
-      if (const auto sid = LookupScopeSignal(*sidx, id->name); sid.has_value()) {
-        const ir::SimSignal& s = design_.signals[sid->Index()];
-        return (depth == sig_dim_count(*sid, s)) ? resolve_elem(s.hvl_kind, s.class_id) : nullptr;
-      }
-    }
-    if (!HasInnerNonPackageBinding(*id, sidx, fb)) {
-      if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value()) {
-        return resolve_sim_arr(*paid, depth);
-      }
-      if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base->loc); psid.has_value()) {
-        const ir::SimSignal& s = design_.signals[psid->Index()];
-        return (depth == sig_dim_count(*psid, s)) ? resolve_elem(s.hvl_kind, s.class_id) : nullptr;
-      }
-    }
-  } else if (const auto* mem = std::get_if<lang::MemberExpr>(&base->node);
-             mem != nullptr && mem->base != nullptr) {
-    if (const ir::SimClassDef* base_cls = ResolveExprClassDef(*mem->base, sidx, fb);
-        base_cls != nullptr) {
-      if (const auto fit = base_cls->field_index.find(mem->member);
-          fit != base_cls->field_index.end()) {
-        const auto& fm = base_cls->fields[fit->second];
-        const size_t nd = fm.unpacked_dims.empty() ? 1u : fm.unpacked_dims.size();
-        if (depth == nd) {
-          if (const auto* c = resolve_elem(fm.hvl_kind, fm.class_id)) return c;
-        }
-      }
-    }
-    if (auto chain = TryResolveStructMemberChain(*base, sidx, fb);
-        chain.has_value() && chain->leaf_field != nullptr &&
-        !chain->leaf_field->unpacked_dims.empty() &&
-        depth == chain->leaf_field->unpacked_dims.size()) {
-      StructArrayIndexHop hop{.field = chain->leaf_field};
-      hop.indices.resize(depth, nullptr);
-      chain->index_hops.push_back(std::move(hop));
-      chain->width = chain->leaf_field->packed_elem_width;
-      if (const StructLeafHandleInfo lh = ResolveStructChainLeafHandle(*base, *chain, sidx, fb);
-          lh.hvl_kind == ir::HvlKind::kClassObject && lh.class_id.IsValid()) {
-        return cls_by_id(lh.class_id);
-      }
-    }
-  }
-  return nullptr;
 }
 
 }  // namespace svpp::frontend::detail

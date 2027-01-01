@@ -2706,4 +2706,772 @@ endmodule
   EXPECT_EQ(res->stdout_text, "MAT=11,12,13;21,22,23 OBJ=101,202 QQ=5,8,9\n");
 }
 
+TEST(SvppFrontendTypesArraysIeeeTest, NamedParamAndTypedefSizeCastsInStaticAndPureCrvFuncs) {
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto res = CompileAndRun(R"sv(
+package cast_eval_pkg;
+  localparam int PW = 6;
+  typedef logic [7:0] u8_t;
+  typedef logic signed [7:0] s8_t;
+
+  class cfg_c #(parameter int N = 4);
+    localparam int CW = N + 4;
+    typedef logic [N-1:0] narrow_t;
+  endclass
+
+  class const_holder_c;
+    localparam int C_LW = 10;
+    localparam int C_CLS_W = cfg_c#(6)::CW'(16'h1234);
+    localparam int C_PKG_W = cast_eval_pkg::PW'(16'h1234);
+    localparam int C_TD_U = u8_t'(16'h1234);
+    localparam int C_TD_S = s8_t'(8'hF0);
+    localparam int C_SEXT = C_LW'(4'sb1110);
+  endclass
+endpackage
+
+module top;
+  import cast_eval_pkg::*;
+
+  localparam int LW = 10;
+  localparam int M_LW = LW'(16'h1234);
+  localparam int M_PW = cast_eval_pkg::PW'(16'h1234);
+
+  function automatic int eval_local_const_casts();
+    localparam int FLW = 10;
+    localparam int F_LW = FLW'(16'h1234);
+    localparam int F_PW = cast_eval_pkg::PW'(16'h1234);
+    localparam int F_CW = cfg_c#(6)::CW'(16'h1234);
+    localparam int F_TD_U = u8_t'(16'h1234);
+    localparam int F_TD_S = s8_t'(8'hF0);
+    localparam int F_SEXT = FLW'(4'sb1110);
+    return F_LW + F_PW + F_CW + F_TD_U + F_TD_S + F_SEXT;
+  endfunction
+
+  function automatic int mask_by_params(int unsigned v);
+    localparam int FW = 5;
+    int a = FW'(v);
+    int b = cast_eval_pkg::PW'(v);
+    int c = cfg_c#(4)::CW'(v);
+    int d = u8_t'(v);
+    return a + b + c + d;
+  endfunction
+
+  class crv_item_c;
+    rand bit [15:0] x;
+    constraint c_eq {
+      x == 16'h01AB;
+      mask_by_params(x) == (5'(16'h01AB) + 6'(16'h01AB) + 8'(16'h01AB) + 8'(16'h01AB));
+    }
+  endclass
+
+  initial begin
+    automatic crv_item_c it = new();
+    automatic int ok = it.randomize();
+    automatic int fsum = eval_local_const_casts();
+    $display("STATIC=%0h,%0h,%0h,%0h,%0d,%0d MOD=%0h,%0h FSUM=%0d CRV=%0d,%04h",
+             const_holder_c::C_CLS_W, const_holder_c::C_PKG_W, const_holder_c::C_TD_U,
+             cfg_c#(6)::CW'(16'h1234), const_holder_c::C_TD_S, const_holder_c::C_SEXT,
+             M_LW, M_PW, fsum, ok, it.x);
+    $finish;
+  end
+endmodule
+)sv", copts);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // FSUM = 0x234(564) + 0x34(52) + 0x234(564) + 0x34(52) + (-16) + (-2) = 1214.
+  EXPECT_EQ(res->stdout_text,
+            "STATIC=234,34,34,234,-16,-2 MOD=234,34 FSUM=1214 CRV=1,01ab\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ChainedInferredReceiverMethodCallsAndAcl) {
+  auto res = CompileAndRun(R"sv(
+package recv_pkg;
+  class base_c;
+    int tag;
+    function new(int t = 1);
+      tag = t;
+    endfunction
+    virtual function int compute(int a = 10, int b = 20);
+      return tag + a + b;
+    endfunction
+    static function int static_id(int scale = 2);
+      return 7 * scale;
+    endfunction
+  endclass
+
+  class derived_c extends base_c;
+    function new(int t = 2);
+      super.new(t);
+    endfunction
+    virtual function int compute(int a = 100, int b = 200);
+      return tag * 10 + a + b;
+    endfunction
+    static function int static_id(int scale = 3);
+      return 11 * scale;
+    endfunction
+  endclass
+
+  typedef derived_c deriv_alias_t;
+endpackage
+
+module top;
+  import recv_pkg::*;
+
+  function automatic deriv_alias_t make_deriv(int t);
+    deriv_alias_t d = new(t);
+    return d;
+  endfunction
+
+  initial begin
+    automatic base_c bh = make_deriv(4);
+    deriv_alias_t q[$];
+    deriv_alias_t q2d[$][$];
+    int r1, r2, r3, r4, r5;
+    q.push_back(make_deriv(5));
+    q2d.push_back(q);
+    q2d[0].push_back(make_deriv(6));
+    // Chained call receiver with named arg + default arg.
+    r1 = make_deriv(3).compute(.b(5));
+    // Typedef-cast receiver with named arg + default arg.
+    r2 = (deriv_alias_t'(bh)).compute(.b(7));
+    // Static method on ternary of chained calls with default arg.
+    r3 = (1 ? make_deriv(1) : make_deriv(2)).static_id();
+    // Queue pop_front() chained into method call with default args.
+    r4 = q.pop_front().compute(.b(1));
+    // Container methods must still dispatch to queue built-ins, not element class.
+    r5 = q2d[0].size();
+    $display("R=%0d,%0d,%0d,%0d,%0d", r1, r2, r3, r4, r5);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // r1 = 3*10 + 100 + 5 = 135; r2 = 4*10 + 100 + 7 = 147;
+  // r3 = 11 * 3 = 33; r4 = 5*10 + 100 + 1 = 151; r5 = 2.
+  EXPECT_EQ(res->stdout_text, "R=135,147,33,151,2\n");
+
+  // Negative IEEE §8.18 ACL check on inferred chained receiver.
+  auto bad = CompileAndRun(R"sv(
+module top;
+  class box_c;
+    local function int secret(int x = 1);
+      return x + 41;
+    endfunction
+  endclass
+  typedef box_c box_t;
+  function automatic box_t make_box();
+    box_t b = new();
+    return b;
+  endfunction
+  initial begin
+    $display("%0d", make_box().secret());
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad.has_value());
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, MultiDimClassStaticArraysMethodsAndAcl) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  class base_c;
+    static int mat[2][3];
+    static int queues[2][$];
+    static int flat_q[$];
+    local static int loc_mat[2][2];
+    protected static int prot_mat[2][2];
+
+    function void init_local();
+      loc_mat[1][0] = 77;
+      this.loc_mat[1][1] = 88;
+    endfunction
+
+    function int read_local();
+      return loc_mat[1][0] + this.loc_mat[1][1];
+    endfunction
+  endclass
+
+  class child_c extends base_c;
+    function void set_prot(base_c h);
+      prot_mat[0][1] = 19;
+      h.prot_mat[1][0] = 23;
+    endfunction
+
+    function int get_prot(base_c h);
+      return prot_mat[0][1] + h.prot_mat[1][0];
+    endfunction
+  endclass
+
+  initial begin
+    automatic base_c obj = new();
+    automatic child_c ch = new();
+    int found[$];
+    int idx[$];
+    int s_cls, s_obj, s_flat;
+
+    // Multi-dim static fixed array read/write via both handle and class scope.
+    obj.mat[0][2] = 15;
+    base_c::mat[1][1] = 25;
+
+    // Indexed static queue array push_back, read/write, locator, reduction, and ordering methods.
+    base_c::queues[0].push_back(30);
+    obj.queues[0].push_back(10);
+    obj.queues[0].push_back(20);
+    obj.queues[0][1] = 12;
+    base_c::queues[0].sort();
+    s_cls = base_c::queues[0].sum();
+    idx = base_c::queues[0].find_first_index(x) with (x == 20);
+    found = obj.queues[0].find(x) with (x >= 20);
+
+    obj.queues[1].push_back(5);
+    obj.queues[1].push_back(9);
+    obj.queues[1].rsort();
+    s_obj = obj.queues[1].sum();
+
+    base_c::flat_q.push_back(4);
+    obj.flat_q.push_back(1);
+    obj.flat_q.push_back(3);
+    obj.flat_q.sort();
+    s_flat = obj.flat_q.sum();
+
+    obj.init_local();
+    ch.set_prot(obj);
+
+    $display("MAT=%0d,%0d Q0=%0d,%0d,%0d SUM=%0d,%0d,%0d IDX=%0d FND=%0d Q1=%0d,%0d FLAT=%0d,%0d ACL=%0d,%0d",
+             base_c::mat[0][2], obj.mat[1][1],
+             base_c::queues[0][0], obj.queues[0][1], obj.queues[0][2],
+             s_cls, s_obj, s_flat, idx[0], found.size(),
+             base_c::queues[1][0], obj.queues[1][1],
+             base_c::flat_q[0], obj.flat_q[2],
+             obj.read_local(), ch.get_prot(obj));
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "MAT=15,25 Q0=12,20,30 SUM=62,14,8 IDX=1 FND=2 Q1=9,5 FLAT=1,4 ACL=165,42\n");
+
+  // Negative IEEE §8.18 ACL checks: external read, write, and array methods on local/protected
+  // static arrays must be rejected.
+  auto bad_read = CompileAndRun(R"sv(
+module top;
+  class c;
+    local static int m[2][2];
+  endclass
+  initial begin
+    automatic c o = new();
+    $display("%0d", o.m[0][1]);
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_read.has_value());
+
+  auto bad_write = CompileAndRun(R"sv(
+module top;
+  class c;
+    local static int m[2][2];
+  endclass
+  initial begin
+    automatic c o = new();
+    o.m[0][1] = 5;
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_write.has_value());
+
+  auto bad_method_scoped = CompileAndRun(R"sv(
+module top;
+  class c;
+    local static int q[2][$];
+  endclass
+  initial begin
+    $display("%0d", c::q[0].sum());
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_method_scoped.has_value());
+
+  auto bad_method_handle = CompileAndRun(R"sv(
+module top;
+  class c;
+    protected static int q[2][$];
+  endclass
+  initial begin
+    automatic c o = new();
+    o.q[0].sort();
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_method_handle.has_value());
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, InoutPortPackedAndMixedStructArrayContinuousAssign) {
+  auto res = CompileAndRun(R"sv(
+package io_struct_pkg;
+  typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } nib_pair_t;
+endpackage
+
+module io_driver
+  import io_struct_pkg::*;
+(
+  inout wire nib_pair_t [1:0] packed_bus,
+  inout wire nib_pair_t single_pkt,
+  inout wire nib_pair_t [1:0] mixed_arr [2]
+);
+  assign packed_bus[0] = '{hi: 4'hA, lo: 4'h5};
+  assign packed_bus[1] = '{4'h3, 4'hC};
+  assign single_pkt.hi = 4'h9;
+  assign single_pkt.lo = 4'h6;
+  assign mixed_arr[0][1] = '{hi: 4'h7, lo: 4'hE};
+  assign mixed_arr[1][0] = '{4'hD, 4'h2};
+endmodule
+
+module top;
+  import io_struct_pkg::*;
+  wire nib_pair_t [1:0] pbus;
+  wire nib_pair_t spkt;
+  wire nib_pair_t [1:0] marr [2];
+
+  io_driver u_drv(.packed_bus(pbus), .single_pkt(spkt), .mixed_arr(marr));
+
+  initial begin
+    #1;
+    $display("PBUS=%0h,%0h;%0h,%0h SPKT=%0h,%0h MARR=%0h,%0h;%0h,%0h",
+             pbus[0].hi, pbus[0].lo, pbus[1].hi, pbus[1].lo,
+             spkt.hi, spkt.lo,
+             marr[0][1].hi, marr[0][1].lo, marr[1][0].hi, marr[1][0].lo);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "PBUS=a,5;3,c SPKT=9,6 MARR=7,e;d,2\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, CastWidthIdentDirectScopeTypedefShadowingAndPackedLeafWidth) {
+  auto res = CompileAndRun(R"sv(
+package unimported_shadow_pkg;
+  typedef logic [7:0] W;
+endpackage
+
+package val_pkg;
+  localparam int T = 12;
+endpackage
+
+module top;
+  import val_pkg::*;
+
+  // Unimported package typedef `W` must NOT shadow module `localparam int W = 12`.
+  localparam int W = 12;
+  // Direct module typedef `T` (8-bit) must take precedence over imported `val_pkg::T = 12`.
+  typedef logic [7:0] T;
+
+  typedef logic [7:0] local_td_t;
+  localparam int P = 12;
+
+  typedef struct packed {
+    logic [3:0] hi;
+    logic [3:0] lo;
+  } nib_pair_t;
+  typedef nib_pair_t [3:0] quad_pair_t;
+  typedef logic [3:0][7:0] bytes4_t;
+
+  function automatic int fn_param_shadows_outer_td(int x);
+    localparam int T = 10;
+    return T'(x);
+  endfunction
+
+  function automatic int fn_td_shadows_outer_param(int x);
+    typedef logic [5:0] P;
+    return P'(x);
+  endfunction
+
+  initial begin
+    automatic logic [15:0] raw16 = 16'h1234;
+    automatic logic [31:0] raw32 = 32'h12345678;
+    automatic logic [31:0] raw_b = 32'hAABBCCDD;
+    automatic logic [11:0] w_cast = W'(raw16);
+    automatic logic [11:0] t_cast = T'(raw16);
+    automatic int fn_p = fn_param_shadows_outer_td(32'h1234);
+    automatic int fn_t = fn_td_shadows_outer_param(32'h1234);
+    automatic logic [7:0] q_elem = (quad_pair_t'(raw32))[2];
+    automatic logic [3:0] q_nib = (quad_pair_t'(raw32))[2][7:4];
+    automatic logic [7:0] b_elem = (bytes4_t'(raw_b))[1];
+    automatic logic [15:0] b_slice = (bytes4_t'(raw_b))[2:1];
+    automatic logic [7:0] pat_elem = (bytes4_t'('{8'h11, 8'h22, 8'h33, 8'h44}))[2];
+
+    $display("SHADOW=%0h,%0h,%0h,%0h PACKED=%02h,%01h,%02h,%04h,%02h",
+             w_cast, t_cast, fn_p, fn_t, q_elem, q_nib, b_elem, b_slice, pat_elem);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // W'(16'h1234) = 12'h234; T'(16'h1234) = 8'h34; fn_p = 10'(32'sd4660) sign-extended = fffffe34;
+  // fn_t = 6'h34 (unsigned typedef); q_elem = 8'h34; q_nib = 4'h3; b_elem = 8'hCC;
+  // b_slice = 16'hBBCC; pat_elem = 8'h22.
+  EXPECT_EQ(res->stdout_text, "SHADOW=234,34,fffffe34,34 PACKED=34,3,cc,bbcc,22\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, StaticTwoStateCastCoercesXzAndRejectsInvalidSizeWidth) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef bit [3:0] b4_t;
+  function automatic logic [3:0] get_coerced();
+    localparam logic [3:0] R = b4_t'(4'b10xz);
+    return R;
+  endfunction
+  localparam logic [3:0] MOD_R = b4_t'(4'b10xz);
+  initial begin
+    $display("R=%b,%b", MOD_R, get_coerced());
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "R=1000,1000\n");
+
+  auto bad_zero = CompileAndRun(R"sv(
+module top;
+  function automatic int f();
+    localparam int Z = 0;
+    localparam int V = Z'(8'hAA);
+    return V;
+  endfunction
+  initial begin
+    $display("%0d", f());
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_zero.has_value());
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, DerivedLocalStaticAclConstSortAndStaticRealMatrix) {
+  // Unqualified 2D static real matrix read/write inside class must preserve row handle & real leaf.
+  auto ok_real = CompileAndRun(R"sv(
+module top;
+  class real_holder_c;
+    static real s_mat[2][2];
+    function void fill();
+      s_mat[0][1] = 2.5;
+      s_mat[1][0] = 3.25;
+    endfunction
+    function real total();
+      return s_mat[0][1] + s_mat[1][0];
+    endfunction
+  endclass
+  initial begin
+    automatic real_holder_c h = new();
+    h.fill();
+    $display("REAL=%.2f", h.total());
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(ok_real.has_value()) << ok_real.error().Format();
+  EXPECT_EQ(ok_real->stdout_text, "REAL=5.75\n");
+
+  // Derived-class unqualified read of base `local static` 2D array must be rejected.
+  auto bad_deriv_read = CompileAndRun(R"sv(
+module top;
+  class base_c;
+    local static int loc_mat[2][2];
+  endclass
+  class child_c extends base_c;
+    function int bad();
+      return loc_mat[0][1];
+    endfunction
+  endclass
+  initial begin
+    automatic child_c c = new();
+    $display("%0d", c.bad());
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_deriv_read.has_value());
+
+  // Derived-class unqualified 1D write to base `local static` array must be rejected.
+  auto bad_deriv_write = CompileAndRun(R"sv(
+module top;
+  class base_c;
+    local static int loc_q[$];
+  endclass
+  class child_c extends base_c;
+    function void bad();
+      loc_q[0] = 5;
+    endfunction
+  endclass
+  initial begin
+    automatic child_c c = new();
+    c.bad();
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_deriv_write.has_value());
+
+  // Derived-class unqualified indexed `.sum()` on base `local static` array must be rejected.
+  auto bad_deriv_sum = CompileAndRun(R"sv(
+module top;
+  class base_c;
+    local static int loc_q[2][$];
+  endclass
+  class child_c extends base_c;
+    function int bad();
+      return loc_q[0].sum();
+    endfunction
+  endclass
+  initial begin
+    automatic child_c c = new();
+    $display("%0d", c.bad());
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_deriv_sum.has_value());
+
+  // Derived-class unqualified indexed `.sort()` on base `local static` array must be rejected.
+  auto bad_deriv_sort = CompileAndRun(R"sv(
+module top;
+  class base_c;
+    local static int loc_q[2][$];
+  endclass
+  class child_c extends base_c;
+    function void bad();
+      loc_q[0].sort();
+    endfunction
+  endclass
+  initial begin
+    automatic child_c c = new();
+    c.bad();
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_deriv_sort.has_value());
+
+  // Mutating `static const` indexed array via `.sort()` must be rejected (IEEE §8.19).
+  auto bad_const_sort = CompileAndRun(R"sv(
+module top;
+  class holder_c;
+    static const int c_arr[2][$] = '{ '{3, 1, 2}, '{6, 4, 5} };
+  endclass
+  initial begin
+    holder_c::c_arr[0].sort();
+    $finish;
+  end
+endmodule
+)sv");
+  EXPECT_FALSE(bad_const_sort.has_value());
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ContainerMethodCollisionWithElementClassMethods) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  class item_c;
+    int id;
+    function new(int v = 0);
+      id = v;
+    endfunction
+    function int size();
+      return 999;
+    endfunction
+    function item_c pop_front();
+      item_c r = new(888);
+      return r;
+    endfunction
+  endclass
+
+  class holder_c;
+    static item_c grid[2][$];
+  endclass
+
+  typedef item_c item_q_t[$];
+
+  function automatic item_c mk_item(int v);
+    item_c r = new(v);
+    return r;
+  endfunction
+
+  function automatic item_q_t get_items();
+    item_q_t q;
+    q.push_back(mk_item(11));
+    q.push_back(mk_item(22));
+    q.push_back(mk_item(33));
+    return q;
+  endfunction
+
+  initial begin
+    item_c q1[$];
+    item_c q2[$];
+    item_c q2d[$][$];
+    item_c popped[$];
+    automatic item_c scalar = new(7);
+    int s_grid, s_tern, s_pop2d, s_call, s_scalar, id_pop1d;
+
+    holder_c::grid[0].push_back(mk_item(1));
+    holder_c::grid[0].push_back(mk_item(2));
+    q1.push_back(mk_item(10));
+    q2.push_back(mk_item(20));
+    q2.push_back(mk_item(30));
+    q2.push_back(mk_item(40));
+    q2.push_back(mk_item(50));
+    q2d.push_back(q2);
+
+    s_grid = holder_c::grid[0].size();
+    s_tern = (0 ? q1 : q2).size();
+    popped = q2d.pop_front();
+    s_pop2d = popped.size();
+    s_call = get_items().size();
+    s_scalar = scalar.size();
+    id_pop1d = q1.pop_front().id;
+
+    $display("S=%0d,%0d,%0d,%0d SC=%0d POP1=%0d",
+             s_grid, s_tern, s_pop2d, s_call, s_scalar, id_pop1d);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "S=2,4,4,3 SC=999 POP1=10\n");
+
+  // Direct chained `q2d.pop_front().size()` must NOT bind to element class `item_c::size`:
+  // 1) Non-static `item_c::size(int required_arg)` would fail arg binding if mis-resolved.
+  // 2) `static function int size()` would lower to `FuncCallIrExpr` instead of `HvlMethodCallIrExpr`.
+  auto pop2d_design = svpp::frontend::CompileString("pop2d_chain.sv", R"sv(
+module top;
+  class item_c;
+    function int size(int required_arg);
+      return required_arg;
+    endfunction
+    function item_c pop_front();
+      item_c r = new();
+      return r;
+    endfunction
+  endclass
+  class holder_c;
+    static item_c grid[2][$];
+  endclass
+  initial begin
+    item_c q2d[$][$];
+    automatic holder_c h = new();
+    int n1, n2;
+    n1 = q2d.pop_front().size();
+    n2 = h.grid[0].size();
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(pop2d_design.has_value()) << pop2d_design.error().Format();
+  int size_calls = 0;
+  for (const auto& proc : pop2d_design->processes) {
+    if (!proc.body) continue;
+    const auto* blk = std::get_if<svpp::ir::BlockIrStmt>(&proc.body->node);
+    if (!blk) continue;
+    for (const auto& st : blk->stmts) {
+      const auto* as = std::get_if<svpp::ir::AssignIrStmt>(&st->node);
+      if (!as || !as->rhs) continue;
+      if (const auto* mc = svpp::ir::GetBoxedIf<svpp::ir::HvlMethodCallIrExpr>(as->rhs->node);
+          mc != nullptr && mc->method == "size") {
+        ++size_calls;
+        EXPECT_FALSE(mc->static_subprogram_id.has_value());
+      }
+    }
+  }
+  EXPECT_EQ(size_calls, 2);
+
+  auto pop2d_static_design = svpp::frontend::CompileString("pop2d_static_chain.sv", R"sv(
+module top;
+  class item_c;
+    static function int size();
+      return 999;
+    endfunction
+    function item_c pop_front();
+      item_c r = new();
+      return r;
+    endfunction
+  endclass
+  initial begin
+    item_c q2d[$][$];
+    int n;
+    n = q2d.pop_front().size();
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(pop2d_static_design.has_value()) << pop2d_static_design.error().Format();
+  bool found_hvl_size = false;
+  for (const auto& proc : pop2d_static_design->processes) {
+    if (!proc.body) continue;
+    const auto* blk = std::get_if<svpp::ir::BlockIrStmt>(&proc.body->node);
+    if (!blk) continue;
+    for (const auto& st : blk->stmts) {
+      const auto* as = std::get_if<svpp::ir::AssignIrStmt>(&st->node);
+      if (!as || !as->rhs) continue;
+      EXPECT_FALSE(std::holds_alternative<svpp::ir::FuncCallIrExpr>(as->rhs->node));
+      if (const auto* mc = svpp::ir::GetBoxedIf<svpp::ir::HvlMethodCallIrExpr>(as->rhs->node);
+          mc != nullptr && mc->method == "size") {
+        found_hvl_size = true;
+        EXPECT_FALSE(mc->static_subprogram_id.has_value());
+      }
+    }
+  }
+  EXPECT_TRUE(found_hvl_size);
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ReexportedPackageParamShadowsUnitTypedefAndCrvConstCast) {
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_crv = true;
+  auto res = CompileAndRun(R"sv(
+typedef logic [7:0] W;
+
+package leaf_param_pkg;
+  localparam int W = 12;
+endpackage
+
+package reexport_pkg;
+  import leaf_param_pkg::*;
+  export leaf_param_pkg::*;
+endpackage
+
+module top;
+  import reexport_pkg::*;
+
+  function automatic int pure_const_cast(int unsigned v);
+    return const'(v) + W'(v);
+  endfunction
+
+  class item_c;
+    rand bit [15:0] x;
+    constraint c {
+      x == 16'h1234;
+      pure_const_cast(x) == (16'h1234 + 12'h234);
+    }
+  endclass
+
+  initial begin
+    automatic logic [15:0] raw = 16'h1234;
+    automatic logic [15:0] cast_v = W'(raw);
+    automatic item_c it = new();
+    automatic int ok = it.randomize();
+    $display("REEXP=%0h CRV=%0d,%04h", cast_v, ok, it.x);
+    $finish;
+  end
+endmodule
+)sv", copts);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "REEXP=234 CRV=1,1234\n");
+}
+
 }  // namespace

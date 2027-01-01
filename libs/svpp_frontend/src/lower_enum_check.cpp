@@ -524,11 +524,174 @@ std::optional<uint32_t> Lowerer::TryResolveScopedClassMethod(const lang::IdentEx
   return std::nullopt;
 }
 
+const ir::SimClassDef* Lowerer::ResolveMethodReceiverClassDef(const lang::Expr& e,
+                                                              std::optional<size_t> sidx,
+                                                              const LocalFrameBuilder* fb) const {
+  auto sig_is_coll = [&](SignalId sid) noexcept {
+    if (!sid.IsValid() || sid.Index() >= design_.signals.size()) return false;
+    const ir::SimSignal& s = design_.signals[sid.Index()];
+    return IsContainerHvlKind(s.hvl_kind) || s.fixed_array_size > 0u;
+  };
+  auto sub_returns_container = [&](uint32_t sub_id) -> bool {
+    if (sub_id < design_.subprograms.size()) {
+      const ir::SimSubprogram& sub = design_.subprograms[sub_id];
+      if (!sub.returns_void && sub.return_slot < sub.locals.size()) {
+        const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
+        if (IsContainerHvlKind(rm.hvl_kind) || rm.fixed_array_size > 0u || !rm.unpacked_dims.empty())
+          return true;
+      }
+    }
+    if (const PendingSubprogram* ps = FindSubprogramMeta(sub_id);
+        ps != nullptr && ps->decl != nullptr && !ps->decl->is_task) {
+      const lang::CompactVector<lang::RangeDim> no_dims;
+      if (const auto* udims = EffectiveUnpackedDims(ps->decl->return_type, &no_dims, ps->scope_idx);
+          udims != nullptr && !udims->empty()) {
+        return true;
+      }
+      if (!ResolveAstTypeQuick(ps->decl->return_type, ps->scope_idx).unpacked_dims.empty()) {
+        return true;
+      }
+    }
+    return false;
+  };
+  auto is_container_expr = [&](auto&& self, const lang::Expr& ex) -> bool {
+    if (const auto* tern = std::get_if<lang::TernaryExpr>(&ex.node); tern != nullptr) {
+      return (tern->then_expr != nullptr && self(self, *tern->then_expr)) ||
+             (tern->else_expr != nullptr && self(self, *tern->else_expr));
+    }
+    if (const auto* id = std::get_if<lang::IdentExpr>(&ex.node); id != nullptr) {
+      const bool unqual = id->scope_chain.empty() && id->package_scope.empty();
+      if (unqual && fb != nullptr) {
+        if (const auto lit = fb->slot_by_name.find(id->name); lit != fb->slot_by_name.end()) {
+          const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
+          if (IsContainerHvlKind(lm.hvl_kind) || lm.fixed_array_size > 0u) return true;
+        } else if (fb->static_arrays.contains(id->name)) {
+          return true;
+        } else if (const auto sit = fb->static_signals.find(id->name);
+                   sit != fb->static_signals.end() && sig_is_coll(sit->second)) {
+          return true;
+        }
+      }
+      if (unqual && current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+        const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
+        if (const auto fit = cur.field_index.find(id->name); fit != cur.field_index.end()) {
+          const ir::ClassFieldMeta& fm = cur.fields[fit->second];
+          if (fm.is_array || IsContainerHvlKind(fm.hvl_kind)) return true;
+        } else if (const auto sfit = cur.static_fields.find(id->name);
+                   sfit != cur.static_fields.end() && sig_is_coll(sfit->second)) {
+          return true;
+        }
+      }
+      if (!unqual) {
+        if (const auto ssid = LookupScopedStaticHvlSignal(*id, sidx);
+            ssid.has_value() && sig_is_coll(*ssid)) {
+          return true;
+        }
+      }
+      if (unqual && sidx.has_value()) {
+        const ScopeBinding b = LookupScopeBinding(*sidx, id->name);
+        if (b.array.has_value() || (b.signal.has_value() && sig_is_coll(*b.signal))) return true;
+      }
+      if (!HasInnerNonPackageBinding(*id, sidx, fb)) {
+        if (LookupPackageArray(*id, sidx, fb).has_value()) return true;
+        if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, ex.loc);
+            psid.has_value() && sig_is_coll(*psid)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    if (const auto* mem = std::get_if<lang::MemberExpr>(&ex.node);
+        mem != nullptr && mem->base != nullptr) {
+      if (const ir::SimClassDef* cdef = InferClassDefOfExpr(*mem->base, sidx, fb); cdef != nullptr) {
+        if (const auto fit = cdef->field_index.find(mem->member); fit != cdef->field_index.end()) {
+          const ir::ClassFieldMeta& fm = cdef->fields[fit->second];
+          if (fm.is_array || IsContainerHvlKind(fm.hvl_kind)) return true;
+        } else if (const auto sfit = cdef->static_fields.find(mem->member);
+                   sfit != cdef->static_fields.end() && sig_is_coll(sfit->second)) {
+          return true;
+        }
+      }
+      if (const auto chain = TryResolveStructMemberChain(ex, sidx, fb);
+          chain.has_value() && chain->leaf_field != nullptr &&
+          !chain->leaf_field->unpacked_dims.empty()) {
+        return true;
+      }
+      return false;
+    }
+    if (const auto* ix = std::get_if<lang::IndexExpr>(&ex.node); ix != nullptr) {
+      return ComputeExprUnpackedRank(ex, sidx, fb) > 0u;
+    }
+    if (const auto* call = std::get_if<lang::CallExpr>(&ex.node);
+        call != nullptr && call->callee != nullptr) {
+      if (const auto* cm = std::get_if<lang::MemberExpr>(&call->callee->node);
+          cm != nullptr && cm->base != nullptr) {
+        const std::string_view m = cm->member;
+        if (m == "find" || m == "find_first" || m == "find_last" || m == "find_index" ||
+            m == "find_first_index" || m == "find_last_index" || m == "min" || m == "max" ||
+            m == "unique" || m == "unique_index") {
+          return true;
+        }
+        if ((m == "pop_front" || m == "pop_back") &&
+            ComputeExprUnpackedRank(*cm->base, sidx, fb) >= 2u) {
+          return true;
+        }
+        if (const auto hier_sub = TryResolveHierarchicalSubprogram(*cm, sidx, fb);
+            hier_sub.has_value() && sub_returns_container(*hier_sub)) {
+          return true;
+        }
+        if (!self(self, *cm->base)) {
+          if (const ir::SimClassDef* bcls = InferClassDefOfExpr(*cm->base, sidx, fb);
+              bcls != nullptr) {
+            if (const auto mit = bcls->vtable.find(cm->member);
+                mit != bcls->vtable.end() && sub_returns_container(mit->second))
+              return true;
+            if (const auto smit = bcls->static_methods.find(cm->member);
+                smit != bcls->static_methods.end() && sub_returns_container(smit->second))
+              return true;
+          }
+        }
+      } else if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);
+                 cid != nullptr) {
+        if (cid->package_scope.empty() && cid->scope_chain.empty()) {
+          if (const auto lsub = TryResolveLocalImportSubprogram(cid->name, fb);
+              lsub.has_value() && sub_returns_container(*lsub))
+            return true;
+          if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+            const ir::SimClassDef& cur = design_.classes[current_class_.Index()];
+            if (const auto smit = cur.static_methods.find(cid->name);
+                smit != cur.static_methods.end() && sub_returns_container(smit->second))
+              return true;
+            if (const auto mit = cur.vtable.find(cid->name);
+                mit != cur.vtable.end() && sub_returns_container(mit->second))
+              return true;
+          }
+        } else if (const auto scsub = TryResolveScopedClassMethod(*cid, sidx);
+                   scsub.has_value() && sub_returns_container(*scsub)) {
+          return true;
+        }
+        if (const auto sub = ResolveSubprogram(cid->package_scope, cid->name, sidx, current_pkg_ctx_);
+            sub.has_value() && sub_returns_container(*sub)) {
+          return true;
+        }
+      }
+    }
+    return false;
+  };
+  if (is_container_expr(is_container_expr, e)) {
+    return nullptr;
+  }
+  if (const ir::SimClassDef* r = ResolveExprClassDef(e, sidx, fb); r != nullptr) {
+    return r;
+  }
+  return InferClassDefOfExpr(e, sidx, fb);
+}
+
 Result<std::optional<uint32_t>> Lowerer::TryResolveStaticMethodOnHandle(const lang::MemberExpr& mem,
                                                                         std::optional<size_t> sidx,
                                                                         const LocalFrameBuilder* fb,
                                                                         SourceLoc loc) const {
-  const ir::SimClassDef* cdef = ResolveExprClassDef(*mem.base, sidx, fb);
+  const ir::SimClassDef* cdef = ResolveMethodReceiverClassDef(*mem.base, sidx, fb);
   if (cdef == nullptr)
     return std::optional<uint32_t>{std::nullopt};
   SVPP_RETURN_IF_ERROR(CheckMethodAccess(*cdef, mem.member, loc));

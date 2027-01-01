@@ -102,6 +102,9 @@ struct OuterPackedDim {
 [[nodiscard]] OuterPackedDim OuterPackedDimFromType(const lang::ResolvedType& rt,
                                                     size_t packed_peeled = 0u);
 
+/// Computes the bit width of the innermost packed leaf element after peeling all `packed_dims`.
+[[nodiscard]] uint32_t PackedLeafWidth(const lang::ResolvedType& rt) noexcept;
+
 /// Sentinel negative bit LSB guaranteed out-of-bounds for any packed vector.
 inline constexpr int64_t kSafeOobBitLsb = -(int64_t{1} << 40);
 
@@ -507,7 +510,10 @@ class Lowerer {
   };
   [[nodiscard]] std::optional<Result<IndexedArrayReceiverInfo>> TryResolveIndexedArrayMethodReceiver(
       const lang::IndexExpr& bix, std::optional<size_t> sidx, LocalFrameBuilder* fb,
-      const std::string& pkg_ctx, SourceLoc loc);
+      const std::string& pkg_ctx, SourceLoc loc, bool require_write_acl = false);
+  [[nodiscard]] std::optional<Result<IndexedArrayReceiverInfo>> TryResolveStaticOrMemberArrayReceiver(
+      const lang::Expr& base, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, bool require_write_acl, SourceLoc loc);
   [[nodiscard]] std::optional<ir::IrExprPtr> HoistSingleEvalIndexSlot(
       const lang::Expr& index_expr, std::optional<size_t> sidx, LocalFrameBuilder* fb,
       const std::string& pkg_ctx, SourceLoc loc, uint32_t& out_slot);
@@ -626,6 +632,9 @@ class Lowerer {
                                                      const LocalFrameBuilder* fb) const;
   const ir::SimClassDef* ResolveExprClassDefComplex(const lang::Expr& e, std::optional<size_t> sidx,
                                                     const LocalFrameBuilder* fb) const;
+  const ir::SimClassDef* ResolveMethodReceiverClassDef(const lang::Expr& e,
+                                                       std::optional<size_t> sidx,
+                                                       const LocalFrameBuilder* fb) const;
   const ir::SimClassDef* ResolveSubprogramReturnClassDef(uint32_t sub_id) const;
   [[nodiscard]] bool IsSubclassOrSame(ClassId derived, ClassId base) const noexcept;
   Status CheckMemberVisibility(std::string_view member_name, const ir::ClassMemberAccess& access,
@@ -1314,6 +1323,32 @@ class Lowerer {
                                                       const PendingSubprogram* callee_ps,
                                                       size_t arg_idx, ir::IrExprPtr lowered_arg,
                                                       SourceLoc loc);
+  struct ResolvedCastTarget {
+    enum class Kind { kNone, kType, kWidth, kClassHandle };
+    Kind kind = Kind::kNone;
+    lang::ResolvedType type;
+    int64_t width = 0;
+  };
+  [[nodiscard]] bool HasDirectScopeTypedef(std::string_view name, std::optional<size_t> sidx,
+                                           const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<int64_t> TryEvalCastWidthIdent(const lang::CastExpr& node,
+                                                             std::optional<size_t> sidx,
+                                                             const LocalFrameBuilder* fb,
+                                                             SourceLoc loc) const;
+  [[nodiscard]] ResolvedCastTarget ResolveNamedCastTarget(const lang::CastExpr& node,
+                                                          std::optional<size_t> sidx,
+                                                          const LocalFrameBuilder* fb,
+                                                          SourceLoc loc) const;
+  [[nodiscard]] std::optional<lang::ResolvedType> ResolveCastPackedType(
+      const lang::CastExpr& node, std::optional<size_t> sidx, const LocalFrameBuilder* fb,
+      const std::string& pkg_ctx, SourceLoc loc) const;
+  [[nodiscard]] Result<Logic4> EvalStaticCastLogic(const lang::CastExpr& cast, size_t sidx,
+                                                   const LocalFrameBuilder* fb,
+                                                   SourceLoc loc) const;
+  [[nodiscard]] bool ResolveCrvPureNamedCast(const lang::CastExpr& ce,
+                                             const std::unordered_map<std::string, Logic4>& lparams,
+                                             std::optional<size_t> sidx, uint32_t& tw,
+                                             std::optional<bool>& ts, SourceLoc loc) const;
   Result<ir::IrExprPtr> LowerCastExprExt(const lang::CastExpr& node, std::optional<size_t> sidx,
                                          LocalFrameBuilder* fb, const std::string& pkg_ctx,
                                          SourceLoc loc);
@@ -1701,6 +1736,13 @@ class Lowerer {
   Status LowerUnpackedArrayPortConn(size_t sidx, size_t child_sidx,
                                     const lang::ElaboratedSignal& port, ArrayId child_arr,
                                     const lang::Expr* conn_expr, bool from_wildcard, SourceLoc loc);
+  struct InoutAssignBitRange {
+    std::string port_name;
+    uint32_t rel_lo = 0u;
+    uint32_t width = 0u;  ///< 0 indicates full port width.
+  };
+  [[nodiscard]] std::optional<Result<InoutAssignBitRange>> ResolveInoutAssignBitRange(
+      size_t sidx, const lang::Expr& lhs, SourceLoc loc) const;
   std::optional<Status> TryLowerInoutAssign(size_t sidx, const lang::ContinuousAssignDecl& ca);
   std::optional<Status> TryLowerInoutGate(size_t sidx, const lang::GateInstDecl& gate,
                                           ir::SimGateKind gk, bool is_tristate);
