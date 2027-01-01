@@ -789,6 +789,9 @@ struct PortCollapseAnalysis {
   /// Instance-scoped signals referenced in a `ClockingDecl` event or target.
   std::unordered_map<const lang::ElaboratedInstance*, std::unordered_set<std::string>>
       clocking_inst_signals;
+  /// Instance-scoped signals driven by a clocking `output`/`inout` (directly or transitively).
+  std::unordered_map<const lang::ElaboratedInstance*, std::unordered_set<std::string>>
+      clocking_driven_inst_signals;
   /// Conservative fallback terminal leaf names for unresolved `ForceReleaseStmt` XMR paths.
   std::unordered_set<std::string> forced_xmr_leaf_names;
   /// Conservative fallback terminal leaf names for unresolved XMR write paths.
@@ -829,8 +832,11 @@ void ResolvePortCollapseXmrs(const lang::ElaboratedDesign& elab, PortCollapseAna
 [[nodiscard]] bool ClockingRefsName(const lang::ElaboratedInstance& inst,
                                     std::string_view name) noexcept;
 
-/// Propagates clocking-referenced child/interface/bind port connections upward to parent
-/// `clocking_inst_signals` so port collapse does not alias across clocking-driven wires.
+/// Returns true if any `ClockingDecl` directly on `inst` drives `name` (`output` or `inout`).
+[[nodiscard]] bool ClockingDrivesName(const lang::ElaboratedInstance& inst,
+                                      std::string_view name) noexcept;
+
+/// Propagates clocking port references and clocking-driven input wires upward through hierarchy.
 void PropagateClockingPortRefs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis);
 
 /// Parses a static integer literal (with optional unary +/- and SV base prefix) for XMR indexing.

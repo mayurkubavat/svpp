@@ -416,8 +416,7 @@ Status Lowerer::LowerScopeBehavior(size_t sidx) {
     }
 
     for (const lang::ElaboratedSignal& port : celab.Ports()) {
-      if ((port.port_dir == lang::PortDir::kInout &&
-           scopes_[child_sidx].inout_aliases.contains(port.name)) ||
+      if (scopes_[child_sidx].inout_aliases.contains(port.name) ||
           port.port_dir == lang::PortDir::kRef ||
           scopes_[child_sidx].ref_ports.contains(port.name) ||
           scopes_[child_sidx].collapsed_ports.contains(port.name)) {

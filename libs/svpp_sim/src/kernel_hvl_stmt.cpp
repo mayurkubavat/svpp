@@ -483,8 +483,12 @@ Status Kernel::Impl::ExecHvlMethodStmt(const ir::SimDesign& design, StateBuffer&
             }
           }
         }
-        const EvalVal av = EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0,
-                                    sub.args[i].width);
+        const uint32_t arg_ctx_w =
+            (slot < sub.locals.size() && sub.locals[slot].hvl_kind != ir::HvlKind::kNone)
+                ? 64u
+                : sub.args[i].width;
+        const EvalVal av =
+            EvalExpr(design, state, *node.args[i], procs[pid.Index()].locals, now, 0, arg_ctx_w);
         const ir::HvlKind arg_hk = ResolveReceiverHvlKind(design, av, *node.args[i]);
         current_this_ = saved_this;
         procs[pid.Index()].current_this = saved_proc_this;

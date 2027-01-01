@@ -1670,6 +1670,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     const ir::IrExpr* clk_iff = nullptr;
     uint64_t remaining_cycles = 0;
     uint64_t output_skew = 0;
+    bool is_re_nba = true;
     std::vector<NbaArrayWrite> writes;
   };
   bool track_clocking_arr_history = false;
@@ -1724,6 +1725,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                       bool is_cb_drive);
   void EnqueuePendingCycleArrayDrive(const ir::SimClockingBlock& cb, uint64_t cycles,
                                      uint64_t output_skew, std::vector<NbaArrayWrite> writes);
+  void EnqueuePendingCycleArrayDriveRaw(SignalId clk_sig, ir::IrEdge clk_edge,
+                                        const ir::IrExpr* clk_iff, uint64_t cycles,
+                                        uint64_t output_skew, bool is_re_nba,
+                                        std::vector<NbaArrayWrite> writes);
   bool CommitClockingOrVifWholeArrayWrite(const ir::SimDesign& design, StateBuffer& state,
                                           ScopeId target_scope, const ir::ObjFieldLval& target,
                                           const Logic4& rhs, ir::HvlKind rhs_hvl_kind,
@@ -1741,6 +1746,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                           const std::vector<Logic4>& locals, uint64_t now,
                                           ProcessId driver, bool is_nba, uint64_t delay_ticks,
                                           ir::HvlKind rhs_hvl_kind = ir::HvlKind::kNone);
+  bool TryCaptureFixedArrayRefOutTarget(const ir::SimDesign& design, const StateBuffer& state,
+                                        const ir::HvlIndexLval& target,
+                                        const std::vector<Logic4>& locals, uint64_t now,
+                                        uint32_t rec_depth, CapturedOutTarget& cap);
   void AdvancePendingCycleArrayDrives(const ir::SimDesign& design, const StateBuffer& state,
                                       SignalId sig, Bit4 old_lsb, Bit4 new_lsb, uint64_t now);
   bool TryScheduleIntraCycleVifArrayDrive(const ir::SimDesign& design, const StateBuffer& state,
@@ -1828,6 +1837,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   [[nodiscard]] std::optional<Logic4> LookupClockingHistory(SignalId sig, uint64_t now,
                                                             uint64_t skew) const;
+  [[nodiscard]] static SignalId ResolveCanonicalSignalAlias(const ir::SimDesign& design,
+                                                            SignalId sid) noexcept;
+  void IndexScopeSignalsAndChildren(const ir::SimDesign& design);
   void InitClockingRuntime(const ir::SimDesign& design);
   void ResetClockingRuntimeOnRestore();
   bool EvalEventIffGuard(const ir::SimDesign& design, const StateBuffer& state,
@@ -1938,6 +1950,12 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   static Logic4 ResizeForAssign(const Logic4& rhs, uint32_t target_w, bool target_signed);
   [[nodiscard]] static bool ExprHasDynamicTypedLeaf(const ir::IrExpr& expr,
                                                     uint32_t depth = 0u) noexcept;
+  static void AdjustDynamicUnsizedFillPair(const ir::IrExpr& lhs_expr, const ir::IrExpr& rhs_expr,
+                                           bool dyn_l, bool dyn_r, uint32_t base_ctx_w, EvalVal& l,
+                                           EvalVal& r, uint32_t& eff_w) noexcept;
+  [[nodiscard]] std::optional<ExprTypeInfo> InferHvlMethodCallTypeInfo(
+      const ir::SimDesign& design, const ir::HvlMethodCallIrExpr& mc,
+      const std::vector<Logic4>& locals) const;
   [[nodiscard]] std::optional<ExprTypeInfo> InferObjFieldTypeInfo(const ir::SimDesign& design,
                                                                   const ir::ObjFieldReadIrExpr& of,
                                                                   const std::vector<Logic4>& locals,

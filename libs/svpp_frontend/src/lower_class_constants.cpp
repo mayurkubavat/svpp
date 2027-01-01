@@ -499,7 +499,8 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticAssignPattern(const lang::Assig
     return true;
   };
 
-  if (has_rt && !rt.struct_fields.empty() && rt.width <= kMaxPatternBits) {
+  if (has_rt && !rt.struct_fields.empty() && rt.unpacked_dims.empty() &&
+      rt.width <= kMaxPatternBits) {
     Logic4 out = Logic4::Zero(std::max<uint32_t>(1u, rt.width), rt.is_signed);
     const bool keyed = !pat.items.empty() && pat.items[0].key.has_value();
     if (keyed) {
@@ -542,22 +543,46 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticAssignPattern(const lang::Assig
   }
 
   if (has_rt && rt.width > 0u && rt.width <= kMaxPatternBits) {
-    const uint32_t elem_w = (rt.packed_elem_width > 0u && (rt.width % rt.packed_elem_width) == 0u)
-                                ? rt.packed_elem_width
-                                : 1u;
-    const uint32_t num_elems = rt.width / elem_w;
+    const bool is_unpacked_arr = !rt.unpacked_dims.empty();
+    uint32_t elem_w = (rt.packed_elem_width > 0u && (rt.width % rt.packed_elem_width) == 0u)
+                          ? rt.packed_elem_width
+                          : 1u;
+    uint32_t num_elems = rt.width / elem_w;
+    lang::ResolvedType elem_rt;
+    const lang::ResolvedType* elem_rt_ptr = nullptr;
+    if (is_unpacked_arr) {
+      const lang::ResolvedUnpackedDim& ud0 = rt.unpacked_dims[0];
+      if ((ud0.kind == lang::RangeDim::Kind::kRange || ud0.kind == lang::RangeDim::Kind::kSize) &&
+          ud0.count > 0u && (rt.width % ud0.count) == 0u) {
+        num_elems = ud0.count;
+        elem_w = rt.width / num_elems;
+        elem_rt = rt;
+        elem_rt.unpacked_dims.erase(elem_rt.unpacked_dims.begin());
+        elem_rt.width = elem_w;
+        if (elem_rt.unpacked_dims.empty() && elem_rt.packed_dims.empty()) {
+          elem_rt.packed_elem_width = 0u;
+        }
+        elem_rt_ptr = &elem_rt;
+      }
+    }
     Logic4 out = Logic4::Zero(rt.width, rt.is_signed);
     if (!pat.items.empty() && pat.items[0].key.has_value()) {
       for (const lang::PatternItem& item : pat.items) {
         if (item.key && *item.key == "default" && item.value) {
-          SVPP_ASSIGN_OR_RETURN(Logic4 ev,
-                                eval_for(*item.value, elem_w, false, rt.four_state, nullptr));
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 ev,
+              eval_for(*item.value, elem_w, elem_rt_ptr ? elem_rt_ptr->is_signed : false,
+                       rt.four_state, elem_rt_ptr));
           for (uint32_t i = 0u; i < num_elems; ++i)
             CopyVecBits(out, i * elem_w, ev, elem_w);
         }
       }
-      const int32_t hi = !rt.packed_dims.empty() ? rt.packed_dims[0].first : rt.msb;
-      const int32_t lo = !rt.packed_dims.empty() ? rt.packed_dims[0].second : rt.lsb;
+      const int32_t hi =
+          is_unpacked_arr ? rt.unpacked_dims[0].left
+                          : (!rt.packed_dims.empty() ? rt.packed_dims[0].first : rt.msb);
+      const int32_t lo =
+          is_unpacked_arr ? rt.unpacked_dims[0].right
+                          : (!rt.packed_dims.empty() ? rt.packed_dims[0].second : rt.lsb);
       const bool desc = (hi >= lo);
       for (const lang::PatternItem& item : pat.items) {
         if (!item.key || *item.key == "default" || !item.value)
@@ -574,10 +599,15 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticAssignPattern(const lang::Assig
             k = *kv, ok_k = true;
         if (!ok_k)
           continue;
-        const int64_t phys = desc ? (k - static_cast<int64_t>(lo)) : (static_cast<int64_t>(lo) - k);
+        const int64_t phys =
+            is_unpacked_arr
+                ? (desc ? (static_cast<int64_t>(hi) - k) : (k - static_cast<int64_t>(hi)))
+                : (desc ? (k - static_cast<int64_t>(lo)) : (static_cast<int64_t>(lo) - k));
         if (phys >= 0 && static_cast<uint64_t>(phys) < num_elems) {
-          SVPP_ASSIGN_OR_RETURN(Logic4 ev,
-                                eval_for(*item.value, elem_w, false, rt.four_state, nullptr));
+          SVPP_ASSIGN_OR_RETURN(
+              Logic4 ev,
+              eval_for(*item.value, elem_w, elem_rt_ptr ? elem_rt_ptr->is_signed : false,
+                       rt.four_state, elem_rt_ptr));
           CopyVecBits(out, static_cast<uint32_t>(phys) * elem_w, ev, elem_w);
         }
       }
@@ -586,8 +616,12 @@ std::optional<Result<Logic4>> Lowerer::EvalStaticAssignPattern(const lang::Assig
     std::vector<const lang::Expr*> flat;
     if (flatten_pos(num_elems, flat) && flat.size() == num_elems && num_elems > 0u) {
       for (uint32_t i = 0u; i < num_elems; ++i) {
-        SVPP_ASSIGN_OR_RETURN(Logic4 ev, eval_for(*flat[i], elem_w, false, rt.four_state, nullptr));
-        CopyVecBits(out, (num_elems - 1u - i) * elem_w, ev, elem_w);
+        SVPP_ASSIGN_OR_RETURN(
+            Logic4 ev,
+            eval_for(*flat[i], elem_w, elem_rt_ptr ? elem_rt_ptr->is_signed : false, rt.four_state,
+                     elem_rt_ptr));
+        const uint32_t dst_lsb = is_unpacked_arr ? (i * elem_w) : ((num_elems - 1u - i) * elem_w);
+        CopyVecBits(out, dst_lsb, ev, elem_w);
       }
       return out;
     }

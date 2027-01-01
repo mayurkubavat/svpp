@@ -417,18 +417,19 @@ Result<std::string> Lowerer::EvalStaticString(const lang::Expr& e, size_t sidx,
                 if (auto sv = search_pkg_str_agg(imp->package_name, false))
                   return std::move(*sv);
         }
-        if (auto sv = idx_pkg_agg("$unit"))
-          return std::move(*sv);
-        if (auto sv = search_imp_list(elab_.unit_imports))
-          return std::move(*sv);
+        if (auto sv = idx_pkg_agg("$unit")) return std::move(*sv);
+        if (auto sv = search_imp_list(elab_.unit_imports)) return std::move(*sv);
       }
     }
   }
-  if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node);
-      mem && mem->base && (mem->member == "toupper" || mem->member == "tolower")) {
-    SVPP_ASSIGN_OR_RETURN(std::string recv, EvalStaticString(*mem->base, sidx, fb));
-    TransformAsciiCase(recv, mem->member == "toupper");
-    return recv;
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
+    if (const auto agg = TryEvalAggregateMember(
+            e, (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt, fb))
+      if (const auto* sv = agg->AsString(); sv != nullptr) return *sv;
+    if (mem->base && (mem->member == "toupper" || mem->member == "tolower")) {
+      SVPP_ASSIGN_OR_RETURN(std::string recv, EvalStaticString(*mem->base, sidx, fb));
+      return TransformAsciiCase(recv, mem->member == "toupper"), recv;
+    }
   }
   if (const auto* call = std::get_if<lang::CallExpr>(&e.node); call && call->callee) {
     if (const auto* cid = std::get_if<lang::IdentExpr>(&call->callee->node);

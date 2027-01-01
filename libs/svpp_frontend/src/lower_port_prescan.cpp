@@ -775,6 +775,7 @@ void Lowerer::PreScanPortCollapse() {
   if (port_collapse_.disable_all_collapse) {
     preserve_port_signals_ = true;
     port_collapse_ = {};
+    PropagateClockingPortRefs(elab_, port_collapse_);
     return;
   }
   ResolvePortCollapseXmrs(elab_, port_collapse_);

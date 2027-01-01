@@ -198,6 +198,7 @@ void Kernel::Impl::ExecAssignStmt(const ir::SimDesign& design, StateBuffer& stat
 
   if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(node.lhs.target);
       alv != nullptr && alv->indices.empty() && !alv->slice.has_value() &&
+      node.IntraCycleDelay() == nullptr &&
       std::holds_alternative<ir::ArrayReadExpr>(node.rhs->node) &&
       std::get<ir::ArrayReadExpr>(node.rhs->node).indices.empty()) {
     const ArrayId dst_aid = ResolveActiveArray(alv->array);
@@ -263,6 +264,132 @@ void Kernel::Impl::ExecAssignStmt(const ir::SimDesign& design, StateBuffer& stat
       }
     }
     return;
+  }
+
+  if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(node.lhs.target);
+      alv != nullptr && !alv->slice.has_value() &&
+      !std::holds_alternative<ir::StreamIrExpr>(node.rhs->node)) {
+    const ArrayId dst_aid = ResolveActiveArray(alv->array);
+    if (dst_aid.IsValid() && dst_aid.Index() < design.arrays.size() &&
+        alv->indices.size() < design.arrays[dst_aid.Index()].dims.size()) {
+      Logic4 rhs_handle;
+      ir::HvlKind rhs_hk = ir::HvlKind::kNone;
+      bool rhs_fresh_temp = false;
+      if (std::holds_alternative<ir::ConcatIrExpr>(node.rhs->node)) {
+        rhs_handle = EvalQueueConcatToHandle(design, state,
+                                             std::get<ir::ConcatIrExpr>(node.rhs->node),
+                                             procs[pid.Index()].locals, now, 0);
+        rhs_hk = ir::HvlKind::kQueue;
+        rhs_fresh_temp = true;
+      } else {
+        EvalVal rhs = EvalExpr(design, state, *node.rhs, procs[pid.Index()].locals, now, 0);
+        rhs_hk = ResolveReceiverHvlKind(design, rhs, *node.rhs);
+        rhs_handle = std::move(rhs.logic);
+        rhs_fresh_temp = rhs.is_fresh_temp_container;
+      }
+      if (ShouldHaltExecution()) {
+        return;
+      }
+      auto clone_snap_handle = [&]() -> std::pair<Logic4, ir::HvlKind> {
+        ir::HvlKind snap_hk = rhs_hk;
+        if (snap_hk != ir::HvlKind::kQueue && snap_hk != ir::HvlKind::kDynArray) {
+          const auto raw_h = static_cast<uint32_t>(rhs_handle.ToU64().value_or(0));
+          snap_hk = (raw_h != 0u && hvl_heap.GetDynArray(raw_h) == nullptr &&
+                     hvl_heap.GetQueue(raw_h) != nullptr)
+                        ? ir::HvlKind::kQueue
+                        : ir::HvlKind::kDynArray;
+        }
+        return {CloneContainerIfNeeded(snap_hk, snap_hk, rhs_handle), snap_hk};
+      };
+      if (node.IntraCycleDelay() != nullptr) {
+        const EvalVal cv =
+            EvalExpr(design, state, *node.IntraCycleDelay(), procs[pid.Index()].locals, now, 0);
+        if (ShouldHaltExecution()) {
+          return;
+        }
+        const uint64_t cycles = cv.logic.ToU64().value_or(0);
+        SignalId clk_sig = ResolveCanonicalSignalAlias(design, node.intra->cycle_clk);
+        ir::IrEdge clk_edge = node.intra->cycle_edge;
+        if (!clk_sig.IsValid() && !design.clockings.empty()) {
+          clk_sig = ResolveCanonicalSignalAlias(design, design.clockings[0].clock_sig);
+          clk_edge = design.clockings[0].clock_edge;
+        }
+        if (node.non_blocking) {
+          std::vector<NbaArrayWrite> writes;
+          ScheduleNbaContainerToSimArray(design, state, dst_aid, alv->indices, rhs_handle, rhs_hk,
+                                         procs[pid.Index()].locals, now, writes);
+          const bool is_re =
+              pid.IsValid() && pid.Index() < procs.size() && procs[pid.Index()].is_reactive;
+          if (cycles == 0u || !clk_sig.IsValid()) {
+            auto& dst_q = is_re ? re_nba_array_queue : nba_array_queue;
+            for (auto& w : writes) dst_q.push_back(std::move(w));
+          } else {
+            EnqueuePendingCycleArrayDriveRaw(clk_sig, clk_edge, nullptr, cycles, 0u, is_re,
+                                             std::move(writes));
+          }
+        } else {
+          CapturedOutTarget cap =
+              CaptureBlockingIntraDelayTarget(design, state, node.lhs, pid, now);
+          if (ShouldHaltExecution()) {
+            return;
+          }
+          auto [rhs_snap, snap_hk] = clone_snap_handle();
+          if (cycles == 0u || !clk_sig.IsValid()) {
+            CommitCapturedOutTarget(design, &state, state, cap, rhs_snap,
+                                    procs[pid.Index()].locals, now, pid, std::nullopt, snap_hk);
+          } else {
+            auto pend = std::make_unique<PendingBlockingIntraDelay>();
+            pend->kind = PendingBlockingIntraDelay::Kind::kLval;
+            pend->target = std::move(cap);
+            pend->rhs_val = std::move(rhs_snap);
+            pend->rhs_hvl_kind = snap_hk;
+            ExecFrame delay_commit;
+            delay_commit.kind = ExecFrame::Kind::kBlockingIntraDelay;
+            delay_commit.stmt = cur_stmt;
+            delay_commit.EnsurePayload().blocking_intra_delay = std::move(pend);
+            procs[pid.Index()].frames.push_back(std::move(delay_commit));
+            RegisterGcHvlProc(pid);
+            procs[pid.Index()].frames.push_back(ExecFrame{
+                .kind = ExecFrame::Kind::kCycleDelay,
+                .stmt = cur_stmt,
+                .remaining = static_cast<int64_t>(cycles),
+                .cycle_clk = clk_sig,
+                .cycle_edge = clk_edge,
+            });
+          }
+        }
+      } else if (node.non_blocking) {
+        uint64_t nba_delay_ticks = 0u;
+        if (const ir::IrExpr* idelay = node.IntraDelay(); idelay != nullptr) {
+          const EvalVal dv = EvalExpr(design, state, *idelay, procs[pid.Index()].locals, now, 0);
+          nba_delay_ticks = ScaleDelayToTicks(design, dv, false);
+        }
+        ScheduleNbaLvalue(design, state, node.lhs, rhs_handle, procs[pid.Index()].locals, now, pid,
+                          nba_delay_ticks, rhs_hk, rhs_fresh_temp);
+      } else if (node.IntraDelay() != nullptr) {
+        CapturedOutTarget cap = CaptureBlockingIntraDelayTarget(design, state, node.lhs, pid, now);
+        if (ShouldHaltExecution()) {
+          return;
+        }
+        auto [rhs_snap, snap_hk] = clone_snap_handle();
+        const EvalVal dv =
+            EvalExpr(design, state, *node.IntraDelay(), procs[pid.Index()].locals, now, 0);
+        if (ShouldHaltExecution()) {
+          return;
+        }
+        auto pend = std::make_unique<PendingBlockingIntraDelay>();
+        pend->kind = PendingBlockingIntraDelay::Kind::kLval;
+        pend->target = std::move(cap);
+        pend->rhs_val = std::move(rhs_snap);
+        pend->rhs_hvl_kind = snap_hk;
+        SuspendBlockingIntraDelay(pid, cur_stmt, std::move(pend),
+                                  ScaleDelayToTicks(design, dv, false), now, suspended);
+      } else {
+        (void)WriteContainerToSimArray(design, state, dst_aid, alv->indices, rhs_handle, rhs_hk,
+                                       procs[pid.Index()].locals, now, 0u);
+      }
+      return;
+    }
   }
 
   if (ResolveLvalHvlKind(design, node.lhs) == ir::HvlKind::kQueue &&

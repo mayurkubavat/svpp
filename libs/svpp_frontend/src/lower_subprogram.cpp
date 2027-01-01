@@ -660,11 +660,13 @@ Status Lowerer::LowerAllSubprogramBodies() {
     const bool method_is_automatic = sub.is_automatic || ps.owner_class.IsValid();
     for (const lang::VarDecl& lv : sub.local_vars) {
       if (lv.is_localparam && lv.init != nullptr) {
-        const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, ps.scope_idx);
+        lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, ps.scope_idx);
+        NormalizeUnpackedStructLayout(lrt);
         if (TryBindLocalParam(lv, lrt, fb, eval_sidx)) {
           for (const lang::TypedefDecl& td : sub.local_typedefs) {
             if (!td.name.empty()) {
               auto td_rt = resolve_local_td(td);
+              NormalizeUnpackedStructLayout(td_rt);
               BindLocalEnumLiterals(td_rt, &fb);
               block_typedefs_.insert_or_assign(td.name, std::move(td_rt));
               block_typedef_asts_.insert_or_assign(td.name, &td.type);
@@ -673,7 +675,8 @@ Status Lowerer::LowerAllSubprogramBodies() {
           continue;
         }
       }
-      const lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
+      lang::ResolvedType lrt = ResolveAstTypeQuick(lv.type, ps.scope_idx);
+      NormalizeUnpackedStructLayout(lrt);
       if (lv.type.kind == lang::BaseTypeKind::kEnum) {
         BindLocalEnumLiterals(lrt, &fb);
       }

@@ -585,9 +585,14 @@ Result<size_t> Lowerer::AllocateScopeTree(const lang::ElaboratedInstance& inst,
       }
       auto bind_or_alloc_port = [&](const lang::ElaboratedSignal& eff, const lang::PortDecl* pd,
                                     const lang::ElaboratedSignal* bsig, bool borrowed) {
-        if (parent_ctx_idx.has_value() &&
-            TryCollapsePort(ctx_idx, *parent_ctx_idx, eff, port_conn_map, pd, bsig, borrowed)) {
-          return;
+        if (parent_ctx_idx.has_value()) {
+          if (TryBindClockingDrivenInputWire(ctx_idx, *parent_ctx_idx, inst, eff,
+                                             ConvertNetKind(eff.type.net_kind), port_conn_map)) {
+            return;
+          }
+          if (TryCollapsePort(ctx_idx, *parent_ctx_idx, eff, port_conn_map, pd, bsig, borrowed)) {
+            return;
+          }
         }
         AllocateSignalOrArray(ctx_idx, eff, /*is_port=*/true, borrowed);
       };

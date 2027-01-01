@@ -167,24 +167,46 @@ Status Lowerer::LowerOrderedCallArgs(uint32_t sub_id, const std::vector<lang::Ex
 
     const bool is_ref = (i < n_formal && callee_sub.args[i].dir == ir::ArgDir::kRef);
     const bool is_const_ref = (is_ref && callee_sub.args[i].is_const);
-    if (!is_default && is_ref && sidx.has_value()) {
-      if (const auto* aid_expr = std::get_if<lang::IdentExpr>(&aexpr->node);
-          aid_expr != nullptr && aid_expr->package_scope.empty() && aid_expr->scope_chain.empty() &&
-          (fb == nullptr || !fb->slot_by_name.contains(aid_expr->name))) {
-        if (const auto aid = LookupScopeArray(*sidx, aid_expr->name); aid.has_value()) {
-          out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-              .node = ir::ConstExpr{.value = Logic4::FromU64(64u, aid->raw, false)},
-              .loc = aexpr->loc,
-          }));
-          out_lvals.emplace_back(ir::IrLvalue{
-              .target = ir::ArrayRefLval{.array = *aid},
-              .width = design_.arrays[aid->Index()].elem_width,
-              .is_signed = design_.arrays[aid->Index()].elem_signed,
-              .four_state = design_.arrays[aid->Index()].elem_four_state,
-              .hvl_kind = ir::HvlKind::kFixedArrayRef,
-          });
-          continue;
+    if (!is_default && is_ref) {
+      std::optional<ArrayId> ref_aid;
+      if (sidx.has_value()) {
+        if (const auto* aid_expr = std::get_if<lang::IdentExpr>(&aexpr->node);
+            aid_expr != nullptr && aid_expr->package_scope.empty() &&
+            aid_expr->scope_chain.empty() &&
+            (fb == nullptr || !fb->slot_by_name.contains(aid_expr->name))) {
+          ref_aid = LookupScopeArray(*sidx, aid_expr->name);
         }
+      }
+      if (!ref_aid.has_value()) {
+        if (const auto* mem = std::get_if<lang::MemberExpr>(&aexpr->node); mem != nullptr) {
+          auto check_arr_lv = [&](std::optional<Result<ir::IrLvalue>> lv_opt) {
+            if (lv_opt.has_value() && lv_opt->has_value()) {
+              if (const auto* al = ir::GetBoxedIf<ir::ArrayLval>((*lv_opt)->target);
+                  al != nullptr && al->indices.empty() && al->array.IsValid() &&
+                  al->array.Index() < design_.arrays.size()) {
+                ref_aid = al->array;
+              }
+            }
+          };
+          check_arr_lv(TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, aexpr->loc));
+          if (!ref_aid.has_value()) {
+            check_arr_lv(TryLowerIfaceMemberArrayWholeLval(*mem, sidx, fb, aexpr->loc));
+          }
+        }
+      }
+      if (ref_aid.has_value()) {
+        out_args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
+            .node = ir::ConstExpr{.value = Logic4::FromU64(64u, ref_aid->raw, false)},
+            .loc = aexpr->loc,
+        }));
+        out_lvals.emplace_back(ir::IrLvalue{
+            .target = ir::ArrayRefLval{.array = *ref_aid},
+            .width = design_.arrays[ref_aid->Index()].elem_width,
+            .is_signed = design_.arrays[ref_aid->Index()].elem_signed,
+            .four_state = design_.arrays[ref_aid->Index()].elem_four_state,
+            .hvl_kind = ir::HvlKind::kFixedArrayRef,
+        });
+        continue;
       }
     }
 
@@ -696,6 +718,11 @@ Logic4 Lowerer::ComputeStructDefaultInit(const lang::DataType* ast_dt, const lan
     const lang::ResolvedStructField& f = rt.struct_fields[i];
     if (f.width == 0u || f.is_void)
       continue;
+    if (StructFieldContainerHvlKind(f) != ir::HvlKind::kNone) {
+      for (uint32_t b = 0; b < f.width && (f.lsb_offset + b) < out.Width(); ++b)
+        out.SetBit(f.lsb_offset + b, Bit4::kZero);
+      continue;
+    }
     Logic4 fv = f.is_real ? Logic4::Zero(64, false)
                           : (f.four_state ? Logic4::AllX(f.width, f.is_signed)
                                           : Logic4::Zero(f.width, f.is_signed));

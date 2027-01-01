@@ -41,9 +41,10 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   std::unique_ptr<ir::TaggedMemberCheck> tag_check;
   const std::vector<lang::ResolvedStructField>* fields = nullptr;
   const lang::ResolvedType* root_rt = InferBaseStructType(*cur, sidx, fb);
-  // Reject unindexed or partially-indexed packed arrays of packed structs (`arr.field`,
+  // Reject unindexed or partially-indexed packed or unpacked arrays of structs (`arr.field`,
   // `arr2[i].field`) while allowing fully-indexed elements (`arr[i].field`, `arr2[i][j].field`).
-  if (root_rt != nullptr && !root_rt->packed_dims.empty()) {
+  if (root_rt != nullptr &&
+      (!root_rt->packed_dims.empty() || std::holds_alternative<lang::IndexExpr>(cur->node))) {
     size_t idx_depth = 0u;
     const lang::Expr* base_e = cur;
     for (;;) {
@@ -184,6 +185,15 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
           tag_check = std::move(inner_chain->tag_check);
           fields = &lf.sub_fields;
           chain_start = 0u;
+        } else {
+          const ir::HvlKind ck = StructFieldContainerHvlKind(lf);
+          if (ck == ir::HvlKind::kQueue || ck == ir::HvlKind::kDynArray ||
+              ck == ir::HvlKind::kAssocArray) {
+            root_expr = cur;
+            acc_lsb = 0u;
+            fields = &lf.sub_fields;
+            chain_start = 0u;
+          }
         }
       } else if (!lf.packed_dims.empty() &&
                  idxs.size() == lf.unpacked_dims.size() + lf.packed_dims.size()) {

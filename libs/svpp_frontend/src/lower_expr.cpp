@@ -21,6 +21,15 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                          const lang::ResolvedType* struct_hint,
                                          const std::string& pkg_ctx) {
   const ScopedExprResolveDepth expr_memo_depth(expr_resolve_memo_);
+  if (!hoisted_expr_slots_.empty() && fb != nullptr) {
+    if (const auto hit = hoisted_expr_slots_.find(&expr);
+        hit != hoisted_expr_slots_.end() && hit->second < fb->slots->size()) {
+      const ir::LocalSlotMeta& lm = (*fb->slots)[hit->second];
+      return std::make_unique<ir::IrExpr>(ir::IrExpr{
+          .node = ir::LocalReadExpr{hit->second, lm.width, lm.is_signed, lm.four_state},
+          .loc = expr.loc});
+    }
+  }
   auto lookup_class_param = [&](ClassId cid, const std::string& name,
                                 SourceLoc loc) -> ir::IrExprPtr {
     if (auto param = ClassParameter(cid, name, loc)) {
@@ -482,8 +491,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
             return std::move(*bare_am);
           }
           // Constant unpacked-struct/aggregate parameter member read (`cfg.address`,
-          // `my_cfg.limit`).
-          if (auto agg_e = TryLowerAggregateParamMember(expr, sidx, fb, expr.loc);
+          // `CFG[i].name`, `CFG[i].gain`).
+          if (auto agg_e = TryLowerAggregateParamMember(expr, sidx, fb, pkg_ctx, expr.loc);
               agg_e != nullptr) {
             return agg_e;
           }
@@ -763,12 +772,8 @@ uint32_t Lowerer::InferAstExprWidth(const lang::Expr& e, size_t sidx,
       }
     }
   }
-  if (std::holds_alternative<lang::MemberExpr>(e.node)) {
-    const std::optional<size_t> opt_sidx =
-        (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
-    if (const auto chain = TryResolveStructMemberChain(e, opt_sidx, fb); chain.has_value()) {
-      return chain->width;
-    }
+  if (const auto* mem = std::get_if<lang::MemberExpr>(&e.node); mem != nullptr) {
+    return InferMemberExprWidth(*mem, e, sidx, fb);
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node);
       ix != nullptr && ix->base != nullptr) {

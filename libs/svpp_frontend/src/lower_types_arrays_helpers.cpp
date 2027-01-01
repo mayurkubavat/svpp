@@ -586,11 +586,15 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
             binding_urank(ResolveHierOrIfaceMemberBinding(*bmem->base, bmem->member, sidx, fb));
         r.has_value())
       return *r;
+    if (const auto chain = TryResolveStructMemberChain(base, sidx, fb);
+        chain.has_value() && chain->leaf_field != nullptr) {
+      return chain->leaf_field->unpacked_dims.size();
+    }
     return 0u;
   }
-  if (const auto* bid = std::get_if<lang::IdentExpr>(&base.node);
-      bid != nullptr && bid->package_scope.empty() && bid->scope_chain.empty()) {
-    if (fb != nullptr) {
+  if (const auto* bid = std::get_if<lang::IdentExpr>(&base.node); bid != nullptr) {
+    const bool unqual = bid->package_scope.empty() && bid->scope_chain.empty();
+    if (unqual && fb != nullptr) {
       if (const auto lit = fb->slot_by_name.find(bid->name); lit != fb->slot_by_name.end()) {
         const ir::LocalSlotMeta& lm = (*fb->slots)[lit->second];
         size_t r = (lm.fixed_array_size > 0u || is_dyn_hvl(lm.hvl_kind)) ? 1u : 0u;
@@ -610,16 +614,32 @@ size_t Lowerer::ComputeExprUnpackedRank(const lang::Expr& base, std::optional<si
         return r;
       }
     }
-    if (current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
+    if (unqual && current_class_.IsValid() && current_class_.Index() < design_.classes.size()) {
       if (const auto r = class_member_urank(&design_.classes[current_class_.Index()], bid->name);
           r.has_value())
         return *r;
     }
-    if (sidx.has_value()) {
+    if (unqual && sidx.has_value()) {
       if (const auto aid = LookupFrameArray(*sidx, bid->name, fb); aid.has_value())
         return design_.arrays[aid->Index()].dims.size();
       if (const auto r = binding_urank(LookupScopeBinding(*sidx, bid->name)); r.has_value())
         return *r;
+    }
+    if (!HasInnerNonPackageBinding(*bid, sidx, fb)) {
+      if (const auto paid = LookupPackageArray(*bid, sidx, fb); paid.has_value())
+        return design_.arrays[paid->Index()].dims.size();
+      if (const auto psid = LookupPackageGlobalSignal(*bid, sidx, fb, base.loc); psid.has_value())
+        return signal_urank(design_.signals[psid->Index()]);
+    }
+    if (const auto ca = LookupConstArrayParamForExpr(base, sidx, fb, current_pkg_ctx_);
+        ca.has_value()) {
+      return ca->dims.empty() ? 1u : ca->dims.size();
+    }
+  }
+  if (const auto* bcall = std::get_if<lang::CallExpr>(&base.node); bcall != nullptr) {
+    if (const auto* rt = InferCallReturnStructType(*bcall, sidx, fb);
+        rt != nullptr && !rt->unpacked_dims.empty()) {
+      return rt->unpacked_dims.size();
     }
   }
   return 0u;

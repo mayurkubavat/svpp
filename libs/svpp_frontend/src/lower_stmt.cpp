@@ -222,11 +222,9 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           }
           const lang::ResolvedType* hint = InferLhsStructType(*node.lhs, sidx, fb);
           std::optional<lang::ResolvedType> owned_hint;
-          if (hint == nullptr || ((!hint->packed_dims.empty() || !hint->unpacked_dims.empty()) &&
-                                  !hint->struct_fields.empty() &&
-                                  std::holds_alternative<lang::IndexExpr>(node.lhs->node))) {
+          if (hint == nullptr || std::holds_alternative<lang::IndexExpr>(node.lhs->node)) {
             owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
-            hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+            if (owned_hint.has_value()) hint = &(*owned_hint);
           }
           auto try_lower_cb_or_vif_arr_lval =
               [&](const lang::Expr& lx) -> std::optional<Result<ir::IrLvalue>> {
@@ -359,6 +357,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
             }
             return std::nullopt;
           };
+          StructContainerLazyGuard lazy_guard{this};
+          SVPP_RETURN_IF_ERROR(PrepareStructContainerLazyInit(*node.lhs, lazy_guard, sidx, fb, pkg_ctx, stmt.loc));
           ir::IrLvalue lhs;
           if (auto special_lv = try_lower_cb_or_vif_arr_lval(*node.lhs); special_lv.has_value()) {
             SVPP_ASSIGN_OR_RETURN(lhs, std::move(*special_lv));
@@ -380,16 +380,19 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                   ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
             }
           }
-          if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lhs.target);
-              arr && arr->indices.empty() && !arr->slice) {
-            if (const auto ca = LookupConstArrayParamForExpr(*node.rhs, sidx, fb, pkg_ctx);
-                ca.has_value()) {
-              SVPP_ASSIGN_OR_RETURN(
-                  auto blk,
-                  LowerFixedArrayFromConstParam(
-                      arr->array, *ca, node.kind == lang::AssignKind::kNonBlocking, node.rhs->loc));
-              return std::make_unique<ir::IrStmt>(
-                  ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
+          if (const auto* arr = ir::GetBoxedIf<ir::ArrayLval>(lhs.target); arr && !arr->slice) {
+            const bool nba = (node.kind == lang::AssignKind::kNonBlocking);
+            if (arr->indices.empty()) {
+              if (const auto ca = LookupConstArrayParamForExpr(*node.rhs, sidx, fb, pkg_ctx)) {
+                SVPP_ASSIGN_OR_RETURN(auto blk,
+                                      LowerFixedArrayFromConstParam(arr->array, *ca, nba, node.rhs->loc));
+                return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
+              }
+            }
+            if (auto sf_blk = TryLowerArrayFromStructFieldAssign(*arr, *node.rhs, nba, sidx, fb,
+                                                                 pkg_ctx, stmt.loc)) {
+              SVPP_ASSIGN_OR_RETURN(auto blk, std::move(*sf_blk));
+              return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(blk), .loc = stmt.loc});
             }
           }
           SVPP_RETURN_IF_ERROR(
@@ -453,10 +456,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 .cycle_edge = intra_edge,
             });
           }
-          return std::make_unique<ir::IrStmt>(ir::IrStmt{
-              .node = std::move(asgn),
-              .loc = stmt.loc,
-          });
+          return WrapStructContainerLazyInit(std::move(lazy_guard.pre_stmts), std::move(asgn),
+                                             stmt.loc);
         } else if constexpr (std::is_same_v<T, lang::ForceReleaseStmt>) {
           return LowerForceReleaseStmt(node, stmt.loc, sidx, fb, pkg_ctx);
         } else if constexpr (std::is_same_v<T, lang::ExprStmt>) {
@@ -580,7 +581,8 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           ScopedBlockFrameGuard fork_guard(fb, node.local_imports, active_local_imports_);
           if (fb != nullptr && !node.locals.empty()) {
             for (const lang::VarDecl& lv : node.locals) {
-              const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
+              NormalizeUnpackedStructLayout(lrt);
               if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) continue;
               if (lv.type.kind == lang::BaseTypeKind::kEnum) BindLocalEnumLiterals(lrt, fb);
               fb->EraseStaticArray(lv.name);

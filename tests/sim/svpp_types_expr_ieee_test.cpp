@@ -1832,4 +1832,385 @@ TEST(SvppTypesExprIeeeTest, ContinuousAssignFuncReadingRealUnpackedArray) {
   EXPECT_EQ(parallel->stdout_text, expected);
 }
 
+TEST(SvppTypesExprIeeeTest, UnsizedFillLiteralsContextAndDynamicOperands) {
+  static constexpr const char* kSrc = R"sv(
+    class WidthProvider;
+      logic [63:0] wide_v;
+      logic [7:0] narrow_v;
+      function new(logic [63:0] w, logic [7:0] n);
+        wide_v = w;
+        narrow_v = n;
+      endfunction
+      virtual function logic [63:0] get_wide();
+        return wide_v;
+      endfunction
+      virtual function logic [7:0] get_narrow();
+        return narrow_v;
+      endfunction
+    endclass
+
+    module top;
+      logic [127:0] w_ones, w_zeros, w_xs, w_zs;
+      logic [63:0] x_sel_t, x_sel_f, x_merge_eq, x_merge_diff;
+      logic [7:0] a;
+      logic [15:0] t16_t, t16_f, add16, cat16;
+      logic sel_t, sel_f, sel_x;
+
+      initial begin
+        WidthProvider wp;
+        wp = new(64'hFFFF_FFFF_FFFF_FFFF, 8'hFF);
+        sel_t = 1'b1;
+        sel_f = 1'b0;
+        sel_x = 1'bx;
+        a = 8'h05;
+
+        w_ones  = '1;
+        w_zeros = '0;
+        w_xs    = 'x;
+        w_zs    = 'z;
+        $display("WIDE=%0d,%0d,%0d,%0d",
+                 w_ones === {128{1'b1}},
+                 w_zeros === {128{1'b0}},
+                 w_xs === {128{1'bx}},
+                 w_zs === {128{1'bz}});
+
+        x_sel_t = sel_t ? 'x : 'z;
+        x_sel_f = sel_f ? 'x : 'z;
+        x_merge_eq = sel_x ? '1 : '1;
+        x_merge_diff = sel_x ? '1 : '0;
+        $display("TERN64=%0d,%0d,%0d,%0d",
+                 x_sel_t === {64{1'bx}},
+                 x_sel_f === {64{1'bz}},
+                 x_merge_eq === {64{1'b1}},
+                 x_merge_diff === {64{1'bx}});
+
+        t16_t = sel_t ? '1 : a;
+        t16_f = sel_f ? '1 : a;
+        add16 = a + '1;
+        cat16 = {4'hA, '1};
+        $display("BIN=%04h,%04h,%04h,%04h eq=%0d,%0d",
+                 t16_t, t16_f, add16, cat16,
+                 (8'hFF == '1), (a == '1));
+
+        $display("DYN=%0d,%0d,%0d,%016h,%016h",
+                 (wp.get_wide() == '1),
+                 ('1 == wp.get_wide()),
+                 (wp.get_narrow() == '1),
+                 (wp.get_wide() + '1),
+                 (sel_t ? '1 : wp.get_wide()));
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "WIDE=1,1,1,1\n"
+            "TERN64=1,1,1,1\n"
+            "BIN=ffff,0005,0004,0015 eq=1,0\n"
+            "DYN=1,1,1,fffffffffffffffe,ffffffffffffffff\n");
+}
+
+TEST(SvppTypesExprIeeeTest, AssignHvlContainerToFixedArrayWholeAndSubArray) {
+  static constexpr const char* kSrc = R"sv(
+    typedef struct packed {
+      logic [7:0] hi;
+      logic [7:0] lo;
+    } pair_t;
+
+    module top;
+      logic [7:0] fix1d[0:3];
+      bit [7:0] fix2s[0:2];
+      int fix2d[0:1][0:2];
+      pair_t fix_st[0:1];
+      real fix_r[0:1];
+      int notify_cnt = 0;
+
+      always @(fix1d[2]) begin
+        notify_cnt++;
+      end
+
+      initial begin
+        logic [7:0] dyn4[];
+        logic [7:0] q4[$];
+        int dyn_row[];
+        int q_row[$];
+        int dyn2d[][];
+        pair_t st_q[$];
+        real r_q[$];
+        int idx;
+
+        #1;
+        // 1. Blocking whole-array copy from dyn array and queue + change notification.
+        dyn4 = new[4];
+        dyn4[0] = 8'h11; dyn4[1] = 8'h22; dyn4[2] = 8'h33; dyn4[3] = 8'h44;
+        fix1d = dyn4;
+        #1;
+        $display("BLK_DYN=%02h,%02h,%02h,%02h n=%0d",
+                 fix1d[0], fix1d[1], fix1d[2], fix1d[3], notify_cnt);
+
+        // 2. 4-state container -> 2-state fixed array coercion (X/Z -> 0).
+        q4 = '{8'hAA, 8'hXX, 8'h5Z};
+        fix2s = q4;
+        $display("COERCE2S=%02h,%02h,%02h", fix2s[0], fix2s[1], fix2s[2]);
+
+        // 3. Multi-D whole-array and sub-array copies (blocking & NBA).
+        dyn2d = new[2];
+        dyn2d[0] = new[3]; dyn2d[1] = new[3];
+        dyn2d[0][0] = 1; dyn2d[0][1] = 2; dyn2d[0][2] = 3;
+        dyn2d[1][0] = 4; dyn2d[1][1] = 5; dyn2d[1][2] = 6;
+        fix2d = dyn2d;
+        dyn_row = new[3];
+        dyn_row[0] = 70; dyn_row[1] = 80; dyn_row[2] = 90;
+        fix2d[1] = dyn_row;
+        $display("SUB_BLK=%0d,%0d,%0d;%0d,%0d,%0d",
+                 fix2d[0][0], fix2d[0][1], fix2d[0][2],
+                 fix2d[1][0], fix2d[1][1], fix2d[1][2]);
+
+        q_row = '{100, 200, 300};
+        fix2d[0] <= q_row;
+        q_row[0] = 999;
+        #1;
+        $display("SUB_NBA=%0d,%0d,%0d", fix2d[0][0], fix2d[0][1], fix2d[0][2]);
+
+        // 4. Blocking intra-assignment delay (`= #3`) snapshots index & container.
+        q_row = '{7, 8, 9};
+        idx = 1;
+        fork
+          begin
+            fix2d[idx] = #3 q_row;
+          end
+          begin
+            #1;
+            idx = 0;
+            q_row[0] = 555;
+          end
+        join
+        $display("INTRA=%0d,%0d,%0d;%0d,%0d,%0d",
+                 fix2d[0][0], fix2d[0][1], fix2d[0][2],
+                 fix2d[1][0], fix2d[1][1], fix2d[1][2]);
+
+        // 5. Struct and real container -> fixed array.
+        st_q.push_back('{hi: 8'hAB, lo: 8'hCD});
+        st_q.push_back('{hi: 8'h12, lo: 8'h34});
+        fix_st = st_q;
+        r_q.push_back(1.25);
+        r_q.push_back(2.50);
+        fix_r = r_q;
+        $display("ST_REAL=%02h%02h,%02h%02h,%.2f,%.2f",
+                 fix_st[0].hi, fix_st[0].lo, fix_st[1].hi, fix_st[1].lo,
+                 fix_r[0], fix_r[1]);
+
+        // 6. NBA with intra-assignment delay (`<= #2`) triggers change notification.
+        q4 = '{8'hA0, 8'hB0, 8'hC0, 8'hD0};
+        fix1d <= #2 q4;
+        q4[2] = 8'h00;
+        #3;
+        $display("NBA_DEL=%02h,%02h,%02h,%02h n=%0d",
+                 fix1d[0], fix1d[1], fix1d[2], fix1d[3], notify_cnt);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "BLK_DYN=11,22,33,44 n=1\n"
+            "COERCE2S=aa,00,50\n"
+            "SUB_BLK=1,2,3;70,80,90\n"
+            "SUB_NBA=100,200,300\n"
+            "INTRA=100,200,300;7,8,9\n"
+            "ST_REAL=abcd,1234,1.25,2.50\n"
+            "NBA_DEL=a0,b0,c0,d0 n=2\n");
+}
+
+TEST(SvppTypesExprIeeeTest, ChainedObjectVirtualInterfaceTypeInference) {
+  static constexpr const char* kSrc = R"sv(
+    interface sub_if;
+      logic [63:0] deep_u64;
+    endinterface
+
+    interface lane_if;
+      logic [7:0] u8;
+      logic signed [7:0] s8;
+      logic [63:0] u64;
+      real rval;
+      sub_if sub();
+    endinterface
+
+    class LeafHolder;
+      virtual lane_if vif;
+    endclass
+
+    class OuterHolder;
+      LeafHolder leaf;
+    endclass
+
+    module top;
+      lane_if u0();
+      lane_if u1();
+      virtual lane_if vif_arr[2];
+
+      initial begin
+        OuterHolder outer;
+        logic sel;
+        outer = new();
+        sel = 1'b1;
+        outer.leaf = new();
+        outer.leaf.vif = u0;
+        vif_arr[0] = u0;
+        vif_arr[1] = u1;
+
+        u0.u8 = 8'hFF;
+        u0.s8 = -8'sd5;
+        u0.u64 = 64'hFFFF_FFFF_FFFF_FFFF;
+        u0.rval = 2.25;
+        u0.sub.deep_u64 = 64'hFFFF_FFFF_FFFF_FFFF;
+        u1.u64 = 64'hFFFF_FFFF_FFFF_FFFF;
+
+        $display("CHAIN=%0d,%0d,%0d,%0d,%0d",
+                 (outer.leaf.vif.u8 == '1),
+                 (outer.leaf.vif.u64 == '1),
+                 (outer.leaf.vif.s8 < 0),
+                 (outer.leaf.vif.sub.deep_u64 == '1),
+                 (vif_arr[1].u64 == '1));
+        $display("TERN_REAL=%016h,%02h,%.2f",
+                 (sel ? '1 : outer.leaf.vif.u64),
+                 (sel ? '1 : outer.leaf.vif.u8),
+                 (outer.leaf.vif.rval + 0.5));
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "CHAIN=1,1,1,1,1\n"
+            "TERN_REAL=ffffffffffffffff,ff,2.75\n");
+}
+
+TEST(SvppTypesExprIeeeTest, HierarchicalAndInterfaceFixedArrayIndexing) {
+  static constexpr const char* kSrc = R"sv(
+    interface mem_if;
+      int vec_desc[3:0];
+      int vec_nz[5:2];
+      logic [7:0] mat[0:1][3:1];
+      int q[$];
+    endinterface
+
+    module sub_blk;
+      int arr[3:0];
+      int grid[0:1][2:0];
+    endmodule
+
+    class Agent;
+      virtual mem_if vif;
+    endclass
+
+    module top;
+      mem_if u_if();
+      mem_if ifs[2]();
+      sub_blk u_sub();
+
+      initial begin
+        Agent ag;
+        logic [7:0] row_q[$];
+        logic [7:0] row_out[3:1];
+        int i;
+        ag = new();
+        ag.vif = u_if;
+
+        // Hierarchical module fixed arrays with descending bounds.
+        u_sub.arr[3] = 30; u_sub.arr[2] = 20; u_sub.arr[1] = 10; u_sub.arr[0] = 5;
+        u_sub.grid[0][2] = 102; u_sub.grid[1][0] = 200;
+        $display("SUB=%0d,%0d,%0d,%0d",
+                 u_sub.arr[3], u_sub.arr[0], u_sub.grid[0][2], u_sub.grid[1][0]);
+
+        // Interface & chained object-vif fixed arrays: descending, non-zero, 2D, and queue.
+        ag.vif.vec_desc[3] = 300;
+        ag.vif.vec_desc[0] = 100;
+        ag.vif.vec_nz[5] = 55;
+        ag.vif.vec_nz[2] = 22;
+        ag.vif.mat[0][3] = 8'hA3;
+        ag.vif.mat[0][2] = 8'hA2;
+        ag.vif.mat[0][1] = 8'hA1;
+        ag.vif.q.push_back(77);
+        ag.vif.q.push_back(88);
+
+        // Dynamic interface-array fixed-array element access.
+        i = 1;
+        ifs[i].vec_desc[2] = 444;
+        ifs[i].mat[1][3] = 8'hD3;
+
+        // Partial-dim sub-array write and read on virtual interface 2D array.
+        row_q = '{8'hB3, 8'hB2, 8'hB1};
+        ag.vif.mat[1] = row_q;
+        row_out = ag.vif.mat[1];
+
+        // Blocking intra-assignment delay write to vif fixed array element.
+        i = 2;
+        ag.vif.vec_nz[i] = #2 99;
+
+        // NBA write to vif fixed array element.
+        ag.vif.vec_desc[0] <= 111;
+        #1;
+        i = 1;
+        $display("VIF=%0d,%0d,%0d,%0d MAT=%02h,%02h,%02h ROW=%02h,%02h,%02h Q=%0d,%0d IFARR=%0d,%02h",
+                 ag.vif.vec_desc[3], ag.vif.vec_desc[0],
+                 ag.vif.vec_nz[5], ag.vif.vec_nz[2],
+                 ag.vif.mat[0][3], ag.vif.mat[1][2], u_if.mat[1][1],
+                 row_out[3], row_out[2], row_out[1],
+                 u_if.q[0], u_if.q[1],
+                 ifs[i].vec_desc[2], ifs[i].mat[1][3]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "SUB=30,5,102,200\n"
+            "VIF=300,111,55,99 MAT=a3,b2,b1 ROW=b3,b2,b1 Q=77,88 IFARR=444,d3\n");
+}
+
+TEST(SvppTypesExprIeeeTest, MultiDimRefFixedArrayWriteAndCopyOut) {
+  static constexpr const char* kSrc = R"sv(
+    module top;
+      int mat[0:1][0:2];
+
+      task automatic set_elem(output int dst, input int val);
+        dst = val;
+      endtask
+
+      task automatic add_elem(inout int dst, input int delta);
+        dst = dst + delta;
+      endtask
+
+      task automatic mutate_mat(ref int m[0:1][0:2], input int r, input int c, input int v);
+        m[r][c] = v;
+        set_elem(m[1][2], 99);
+        add_elem(m[r][c], 5);
+      endtask
+
+      initial begin
+        mat[0][0] = 1; mat[0][1] = 2; mat[0][2] = 3;
+        mat[1][0] = 4; mat[1][1] = 5; mat[1][2] = 6;
+        mutate_mat(mat, 0, 1, 42);
+        $display("MAT=%0d,%0d,%0d;%0d,%0d,%0d",
+                 mat[0][0], mat[0][1], mat[0][2],
+                 mat[1][0], mat[1][1], mat[1][2]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const auto res = CompileAndRun(kSrc);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "MAT=1,47,3;4,5,99\n");
+}
+
 }  // namespace

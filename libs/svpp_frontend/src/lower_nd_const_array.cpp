@@ -693,4 +693,56 @@ std::optional<Result<ir::IrExprPtr>> Lowerer::TryLowerSingleEvalConstArrayIndexN
   return Result<ir::IrExprPtr>(std::move(acc));
 }
 
+std::optional<Result<Logic4>> Lowerer::TryEvalConstArrayElemNd(
+    const lang::Expr& root_expr, std::span<const lang::Expr* const> idx_exprs, size_t sidx,
+    const LocalFrameBuilder* fb) const {
+  const auto* bid = std::get_if<lang::IdentExpr>(&root_expr.node);
+  if (bid == nullptr || idx_exprs.empty()) {
+    return std::nullopt;
+  }
+  if (idx_exprs.size() == 1u) {
+    return TryEvalConstArrayElem(*bid, *idx_exprs[0], sidx, fb);
+  }
+  const std::optional<size_t> opt_sidx =
+      (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
+  const auto ca = LookupConstArrayParamForExpr(root_expr, opt_sidx, fb, current_pkg_ctx_);
+  if (!ca.has_value() || ca->elems.empty()) {
+    return std::nullopt;
+  }
+  const size_t nd = ca->dims.empty() ? 1u : ca->dims.size();
+  if (idx_exprs.size() != nd) {
+    return std::nullopt;
+  }
+  size_t linear = 0u;
+  bool oob = false;
+  for (size_t d = 0u; d < nd; ++d) {
+    auto iv = EvalStaticI64(*idx_exprs[d], sidx, fb);
+    if (!iv.has_value()) {
+      return Result<Logic4>(std::unexpected(std::move(iv).error()));
+    }
+    const auto [left, right] = ca->dims[d];
+    const bool asc = (left <= right);
+    const uint64_t span = (asc ? (static_cast<uint64_t>(right) - static_cast<uint64_t>(left))
+                               : (static_cast<uint64_t>(left) - static_cast<uint64_t>(right))) +
+                          1u;
+    if (asc ? (*iv < left || *iv > right) : (*iv > left || *iv < right)) {
+      oob = true;
+      continue;
+    }
+    const auto norm = static_cast<size_t>(asc ? (*iv - left) : (left - *iv));
+    linear = linear * static_cast<size_t>(span) + norm;
+  }
+  if (oob || linear >= ca->elems.size()) {
+    if (const auto* lv0 = std::get_if<Logic4>(&ca->elems[0]); lv0 != nullptr) {
+      return Result<Logic4>(ca->is_four_state ? Logic4::AllX(lv0->Width(), lv0->IsSigned())
+                                              : Logic4::Zero(lv0->Width(), lv0->IsSigned()));
+    }
+    return std::nullopt;
+  }
+  if (const auto* lv = std::get_if<Logic4>(&ca->elems[linear]); lv != nullptr) {
+    return Result<Logic4>(*lv);
+  }
+  return std::nullopt;
+}
+
 }  // namespace svpp::frontend::detail

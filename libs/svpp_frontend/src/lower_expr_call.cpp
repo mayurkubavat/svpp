@@ -477,6 +477,9 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
       }
       EraseLocalNameConflicts(fb, lv.name);
       fb.SetLocalValParam(lv.name, std::move(coerced));
+      if (!lrt.struct_fields.empty()) {
+        fb.type_by_name.insert_or_assign(lv.name, lrt);
+      }
       return true;
     }
   }

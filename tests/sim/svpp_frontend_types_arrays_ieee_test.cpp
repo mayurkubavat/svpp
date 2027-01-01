@@ -1982,4 +1982,728 @@ endmodule
   EXPECT_EQ(dpi_fixed_procs, 2);
 }
 
+TEST(SvppFrontendTypesArraysIeeeTest, ClockingDrivenInputWireBidirectionalCollapse) {
+  auto res = CompileAndRun(R"sv(
+module cb_leaf(input wire clk, input wire [7:0] bus, input wire [7:0] bi);
+  clocking cb @(posedge clk);
+    output #0 bus;
+    inout  #0 bi;
+  endclocking
+  initial begin
+    @(cb);
+    cb.bus <= 8'hA5;
+    cb.bi  <= 8'h3C;
+    @(cb);
+    $display("LEAF bi=%02h", cb.bi);
+  end
+endmodule
+
+module cb_mid(input wire clk, input wire [7:0] bus, input wire [7:0] bi);
+  cb_leaf u_leaf(.clk(clk), .bus(bus), .bi(bi));
+endmodule
+
+module top;
+  logic clk = 0;
+  wire [7:0] net_bus;
+  wire [7:0] net_bi;
+  always #5 clk = ~clk;
+  cb_mid u_mid(.clk(clk), .bus(net_bus), .bi(net_bi));
+  initial begin
+    #12;
+    $display("TOP bus=%02h bi=%02h", net_bus, net_bi);
+    #10;
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "TOP bus=a5 bi=3c\n"
+            "LEAF bi=3c\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, IndexedNewEventDynamicArrayDistinctHandles) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  event ev_fixed_dyn[2][];
+  event ev_2d[][];
+  int hit0 = 0, hit1 = 0, hit2 = 0, hit_a = 0, hit_b = 0;
+  initial begin
+    ev_fixed_dyn[0] = new[3];
+    ev_2d = new[2];
+    ev_2d[1] = new[2];
+    fork
+      begin @(ev_fixed_dyn[0][0]); hit0 = 1; end
+      begin @(ev_fixed_dyn[0][1]); hit1 = 1; end
+      begin @(ev_fixed_dyn[0][2]); hit2 = 1; end
+      begin @(ev_2d[1][0]); hit_a = 1; end
+      begin @(ev_2d[1][1]); hit_b = 1; end
+    join_none
+    #1;
+    -> ev_fixed_dyn[0][1];
+    -> ev_2d[1][0];
+    #1;
+    $display("H=%0d,%0d,%0d,%0d,%0d", hit0, hit1, hit2, hit_a, hit_b);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "H=0,1,0,1,0\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, InferAstExprWidthNonStructMemberExpr) {
+  auto res = CompileAndRun(R"sv(
+interface w_if;
+  logic clk = 0;
+  logic [15:0] bus16;
+  wire [3:0] hi4;
+  wire [7:0] lo8;
+  clocking cb @(posedge clk);
+    input bus16;
+  endclocking
+endinterface
+
+module sub_w;
+  logic [23:0] reg24;
+endmodule
+
+module concat_io(inout wire [11:0] p);
+  assign p = 12'hABC;
+endmodule
+
+class cw_cls;
+  logic [11:0] f12;
+  static logic [19:0] sf20;
+endclass
+
+module top;
+  w_if u_if();
+  sub_w u_sub();
+  concat_io u_io(.p({u_if.hi4, u_if.lo8}));
+  virtual w_if vif;
+  cw_cls obj;
+  initial begin
+    vif = u_if;
+    obj = new();
+    #1;
+    $display("W=%0d,%0d,%0d,%0d,%0d,%0d IO=%01h,%02h",
+             $bits(obj.f12), $bits(obj.sf20), $bits(u_if.bus16),
+             $bits(vif.bus16), $bits(u_if.cb.bus16), $bits(u_sub.reg24),
+             u_if.hi4, u_if.lo8);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "W=12,20,16,16,16,24 IO=a,bc\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, StructFieldQueuePushInsertAssignPatternHint) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    logic [7:0] tag;
+    int payload;
+  } entry_t;
+  typedef struct {
+    entry_t q[$];
+    int pairs[$][2];
+  } holder_t;
+
+  class box_c;
+    holder_t h;
+  endclass
+
+  holder_t s;
+  box_c b;
+  initial begin
+    s.q.push_back('{tag: 8'h12, payload: 100});
+    s.q.push_front('{8'h34, 200});
+    s.q.insert(1, '{tag: 8'h56, payload: 300});
+    s.pairs.push_back('{11, 22});
+    b = new();
+    b.h.q.push_back('{tag: 8'h78, payload: 400});
+    $display("S=%02h:%0d,%02h:%0d,%02h:%0d P=%0d,%0d B=%02h:%0d",
+             s.q[0].tag, s.q[0].payload,
+             s.q[1].tag, s.q[1].payload,
+             s.q[2].tag, s.q[2].payload,
+             s.pairs[0][0], s.pairs[0][1],
+             b.h.q[0].tag, b.h.q[0].payload);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "S=34:200,56:300,12:100 P=11,22 B=78:400\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, InterfaceMemberFixedArrayRefAndDynIfArrayIndexing) {
+  auto res = CompileAndRun(R"sv(
+interface arr_bus_if;
+  logic [7:0] mem [0:3];
+  int mat [2][3];
+endinterface
+
+module top;
+  arr_bus_if ifs [2]();
+  virtual arr_bus_if vif;
+
+  task automatic inc_all(ref logic [7:0] a [0:3]);
+    for (int i = 0; i < 4; i++) a[i] = a[i] + 8'd1;
+  endtask
+
+  initial begin
+    for (int k = 0; k < 2; k++) begin
+      for (int i = 0; i < 4; i++) ifs[k].mem[i] = 8'(k * 16 + i);
+      ifs[k].mat[1][2] = (k + 1) * 100;
+    end
+    vif = ifs[1];
+    vif.mem[2]++;
+    vif.mat[0][1] = 77;
+    inc_all(ifs[0].mem);
+    $display("IF0=%0d,%0d,%0d IF1=%0d,%0d,%0d BIT=%0b",
+             ifs[0].mem[0], ifs[0].mem[3], ifs[0].mat[1][2],
+             ifs[1].mem[2], ifs[1].mat[0][1], vif.mat[1][2],
+             vif.mem[2][0]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "IF0=1,4,100 IF1=19,77,200 BIT=1\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, WholeArrayStructFieldCopyBidirectional) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] hi;
+    logic [7:0] lo;
+  } pkt_t;
+  typedef struct {
+    int a[0:3];
+    pkt_t p[2];
+    int m[2][3];
+  } bundle_t;
+
+  bundle_t s1, s2;
+  int mod_a[0:3];
+  int mod_a2[0:3];
+  pkt_t mod_p[2];
+  pkt_t mod_p2[2];
+  int mod_m[2][3];
+  int mod_m2[2][3];
+
+  initial begin
+    automatic int loc_a[0:3] = '{10, 20, 30, 40};
+    automatic int loc_out[0:3];
+    mod_a = '{1, 2, 3, 4};
+    mod_p = '{'{8'hAA, 8'h11}, '{8'hBB, 8'h22}};
+    mod_m = '{'{11, 12, 13}, '{21, 22, 23}};
+
+    s1.a = mod_a;
+    s1.p = mod_p;
+    s1.m = mod_m;
+    s2.a = s1.a;
+    mod_a2 = s2.a;
+    mod_p2 = s1.p;
+    mod_m2 = s1.m;
+
+    s2.a = loc_a;
+    loc_out = s2.a;
+
+    $display("A=%0d,%0d P=%02h%02h,%02h%02h M=%0d,%0d L=%0d,%0d",
+             mod_a2[0], mod_a2[3],
+             mod_p2[0].hi, mod_p2[0].lo, mod_p2[1].hi, mod_p2[1].lo,
+             mod_m2[0][2], mod_m2[1][1],
+             loc_out[0], loc_out[3]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "A=1,4 P=aa11,bb22 M=13,22 L=10,40\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ConstUnpackedArrayOfStructParamStringRealAccess) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    string name;
+    real gain;
+    int addr;
+  } cfg_t;
+
+  localparam cfg_t CFG[0:2] = '{
+    '{"alpha", 1.5,  100},
+    '{"beta",  2.25, 200},
+    '{"gamma", 3.5,  300}
+  };
+  localparam string S1 = CFG[1].name;
+  localparam real G2 = CFG[2].gain;
+  localparam int A0 = CFG[0].addr;
+
+  initial begin
+    $display("C=%s:%.2f:%0d", S1, G2, A0);
+    for (int i = 0; i < 3; i++) begin
+      $display("D%0d=%s:%.2f:%0d", i, CFG[i].name, CFG[i].gain, CFG[i].addr);
+    end
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "C=beta:3.50:100\n"
+            "D0=alpha:1.50:100\n"
+            "D1=beta:2.25:200\n"
+            "D2=gamma:3.50:300\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, NdStaticConstArrayElemEvalBounds) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  localparam int TBL2 [1:2][3:5] = '{ '{11, 12, 13}, '{21, 22, 23} };
+  localparam int DESC2 [2:1][4:2] = '{ '{100, 101, 102}, '{200, 201, 202} };
+  localparam int CUBE [2][2][2] = '{ '{ '{1, 2}, '{3, 4} }, '{ '{5, 6}, '{7, 8} } };
+
+  localparam int P1 = TBL2[2][4];
+  localparam int P2 = DESC2[1][3];
+  localparam int P3 = CUBE[1][0][1];
+  logic [TBL2[1][3]-1:0] wide_bus;
+
+  initial begin
+    $display("ND=%0d,%0d,%0d W=%0d", P1, P2, P3, $bits(wide_bus));
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "ND=22,201,6 W=11\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, NonRefContainerArgSixtyFourBitHandleWidth) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  function automatic int sum_byte_q(input byte q[$]);
+    int s = 0;
+    foreach (q[i]) s += int'(q[i]);
+    return s;
+  endfunction
+
+  function automatic int sum_nibble_da(input bit [3:0] da[]);
+    int s = 0;
+    foreach (da[i]) s += int'(da[i]);
+    return s;
+  endfunction
+
+  function automatic int sum_nibble_aa(input bit [3:0] aa[string]);
+    int s = 0;
+    foreach (aa[k]) s += int'(aa[k]);
+    return s;
+  endfunction
+
+  function automatic int sum_const_ref_nibble_da(const ref bit [3:0] da[]);
+    int s = 0;
+    foreach (da[i]) s += int'(da[i]);
+    return s;
+  endfunction
+
+  initial begin
+    automatic int churn[$];
+    automatic byte bq[$];
+    automatic bit [3:0] nda[];
+    automatic bit [3:0] naa[string];
+    // Push container handle IDs well past 256 so 4/8-bit truncation would corrupt handles.
+    for (int i = 0; i < 300; i++) begin
+      automatic int tmp[] = new[1];
+      tmp[0] = i;
+      churn.push_back(tmp[0]);
+    end
+    bq = '{8'sd10, 8'sd20, 8'sd30};
+    nda = new[3];
+    nda[0] = 4'd3; nda[1] = 4'd5; nda[2] = 4'd7;
+    naa["a"] = 4'd9; naa["b"] = 4'd4;
+    $display("SUM=%0d,%0d,%0d,%0d", sum_byte_q(bq), sum_nibble_da(nda), sum_nibble_aa(naa),
+             sum_const_ref_nibble_da('{4'd3, 4'd5, 4'd7}));
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "SUM=60,15,13,15\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, StructContainerFieldElementMemberChainReadWrite) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    logic [7:0] tag;
+    int val;
+  } sub_t;
+  typedef struct {
+    int lu;
+    event ev;
+    sub_t sub;
+    logic [7:0] flags;
+  } inner_t;
+  typedef struct {
+    inner_t inner_da[];
+    inner_t inner_q[$];
+    inner_t inner_aa[string];
+  } outer_t;
+
+  outer_t outer_s;
+  event local_ev;
+  int woken = 0;
+
+  initial begin
+    outer_s.inner_da = new[2];
+    outer_s.inner_da[0].lu = 42;
+    outer_s.inner_da[0].ev = local_ev;
+    outer_s.inner_q.push_back('{lu: 1, ev: local_ev, sub: '{tag: 8'h00, val: 0}, flags: 8'h00});
+    outer_s.inner_q.push_back('{lu: 2, ev: local_ev, sub: '{tag: 8'h00, val: 0}, flags: 8'h00});
+    outer_s.inner_q[1].sub.tag = 8'hBE;
+    outer_s.inner_q[1].sub.val = 99;
+    outer_s.inner_aa["k"].flags[3:0] = 4'hA;
+    outer_s.inner_aa["k"].flags[7:4] = 4'h5;
+
+    fork
+      begin
+        @(outer_s.inner_da[0].ev);
+        woken = 1;
+      end
+    join_none
+    #1;
+    -> outer_s.inner_da[0].ev;
+    #1;
+    $display("DA=%0d EV=%0d Q=%02h:%0d AA=%02h",
+             outer_s.inner_da[0].lu, woken,
+             outer_s.inner_q[1].sub.tag, outer_s.inner_q[1].sub.val,
+             outer_s.inner_aa["k"].flags);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "DA=42 EV=1 Q=be:99 AA=5a\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, SubprogramLocalparamUnpackedStructLayout) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    int arr[2];
+    logic [15:0] tag;
+  } rec_t;
+
+  function automatic int check_lp();
+    localparam rec_t LP = '{ '{10, 20}, 16'h1234 };
+    rec_t v;
+    v = LP;
+    if (LP.arr[0] != 10 || LP.arr[1] != 20 || LP.tag != 16'h1234) return -1;
+    if (v.arr[0] != 10 || v.arr[1] != 20 || v.tag != 16'h1234) return -2;
+    return v.arr[0] + v.arr[1] + int'(v.tag);
+  endfunction
+
+  initial begin
+    $display("LP=%0d", check_lp());
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "LP=4690\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, UnpackedDimCapAboveOneMillion) {
+  const std::string kSv = R"sv(
+package cap_pkg;
+  typedef byte huge_t [2000000];
+  byte pkg_buf [2000000];
+endpackage
+
+module top;
+  initial begin
+    typedef byte blk_buf_t [2000000];
+    $display("CAP=%0d", $size(cap_pkg::pkg_buf));
+    $finish;
+  end
+endmodule
+)sv";
+  auto design = svpp::frontend::CompileString("unpacked_dim_cap_64m.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  bool found_pkg_buf = false;
+  for (const auto& sig : design->signals) {
+    if (sig.name == "cap_pkg::pkg_buf") {
+      found_pkg_buf = true;
+      EXPECT_EQ(sig.fixed_array_size, 2'000'000u);
+    }
+  }
+  for (const auto& arr : design->arrays) {
+    if (arr.name == "cap_pkg::pkg_buf" && !arr.dims.empty()) {
+      found_pkg_buf = true;
+      EXPECT_EQ(arr.dims[0].count, 2'000'000u);
+    }
+  }
+  EXPECT_TRUE(found_pkg_buf);
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, PartialUnpackedStructArrayIndexing) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } pkt_t;
+  typedef struct {
+    logic [7:0] a;
+    int b;
+  } urec_t;
+  typedef struct {
+    pkt_t grid[2][2];
+  } box_t;
+
+  pkt_t arr2d[2][3];
+  urec_t uarr2d[2][2];
+  box_t bx;
+
+  initial begin
+    arr2d[1] = '{ '{8'h11, 8'h22}, '{8'h33, 8'h44}, '{8'h55, 8'h66} };
+    uarr2d[0] = '{ '{8'hAA, 10}, '{8'hBB, 20} };
+    bx.grid[1] = '{ '{8'h77, 8'h88}, '{8'h99, 8'hCC} };
+    $display("P=%02h%02h,%02h%02h U=%02h:%0d,%02h:%0d B=%02h%02h,%02h%02h",
+             arr2d[1][0].a, arr2d[1][0].b, arr2d[1][2].a, arr2d[1][2].b,
+             uarr2d[0][0].a, uarr2d[0][0].b, uarr2d[0][1].a, uarr2d[0][1].b,
+             bx.grid[1][0].a, bx.grid[1][0].b, bx.grid[1][1].a, bx.grid[1][1].b);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "P=1122,5566 U=aa:10,bb:20 B=7788,99cc\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, DpiExportFixedAndOpenArrayArgMetaPreservesElementLayout) {
+  auto design = svpp::frontend::CompileString("dpi_export_array_meta.sv", R"sv(
+module top;
+  typedef struct packed {
+    bit [63:0] hi;
+    bit [31:0] lo;
+  } wide_s_t;
+
+  export "DPI-C" function sv_export_arrays;
+  function void sv_export_arrays(
+      input  logic [7:0]   a[4],
+      output bit [127:0]   b[2],
+      inout  wide_s_t      c[2],
+      input  logic [15:0]  open_v[]);
+    b[0] = {120'd0, a[0]};
+    b[1] = {120'd0, a[3]};
+    c[0].lo = c[0].lo + 32'd1;
+  endfunction
+endmodule
+)sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const svpp::ir::SimSubprogram* sub = nullptr;
+  for (const auto& sp : design->subprograms) {
+    if (sp.full_path.ends_with("sv_export_arrays")) {
+      sub = &sp;
+      break;
+    }
+  }
+  ASSERT_NE(sub, nullptr);
+  ASSERT_EQ(sub->args.size(), 4u);
+  // `input logic [7:0] a[4]`: 8-bit 4-state element width (not clobbered to 64-bit handle).
+  EXPECT_EQ(sub->args[0].width, 8u);
+  EXPECT_TRUE(sub->args[0].four_state);
+  EXPECT_FALSE(sub->args[0].dpi_fixed_dims.empty());
+  // `output bit [127:0] b[2]`: 128-bit 2-state element width (not truncated to 64-bit).
+  EXPECT_EQ(sub->args[1].width, 128u);
+  EXPECT_FALSE(sub->args[1].four_state);
+  EXPECT_FALSE(sub->args[1].dpi_fixed_dims.empty());
+  // `inout wide_s_t c[2]`: 96-bit packed struct element width preserved.
+  EXPECT_EQ(sub->args[2].width, 96u);
+  EXPECT_FALSE(sub->args[2].four_state);
+  EXPECT_FALSE(sub->args[2].dpi_fixed_dims.empty());
+  // `input logic [15:0] open_v[]`: 16-bit 4-state open-array element metadata preserved.
+  EXPECT_EQ(sub->args[3].width, 16u);
+  EXPECT_TRUE(sub->args[3].four_state);
+  EXPECT_TRUE(sub->args[3].is_open_array);
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, Const2dUnpackedStructParamDynamicNestedLoopIndices) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    string name;
+    real gain;
+    int code;
+  } entry_t;
+
+  localparam entry_t GRID[0:1][0:1] = '{
+    '{ '{"r0c0", 1.25, 10}, '{"r0c1", 2.50, 20} },
+    '{ '{"r1c0", 3.75, 30}, '{"r1c1", 4.50, 40} }
+  };
+
+  int row_calls = 0;
+  int col_calls = 0;
+  function automatic int next_row(int v);
+    row_calls++;
+    return v;
+  endfunction
+  function automatic int next_col(int v);
+    col_calls++;
+    return v;
+  endfunction
+
+  initial begin
+    for (int i = 0; i < 2; i++) begin
+      for (int j = 0; j < 2; j++) begin
+        $display("G[%0d][%0d]=%s:%.2f:%0d",
+                 i, j, GRID[i][j].name, GRID[i][j].gain, GRID[i][j].code);
+      end
+    end
+    $display("SE=%s CALLS=%0d,%0d",
+             GRID[next_row(1)][next_col(0)].name, row_calls, col_calls);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "G[0][0]=r0c0:1.25:10\n"
+            "G[0][1]=r0c1:2.50:20\n"
+            "G[1][0]=r1c0:3.75:30\n"
+            "G[1][1]=r1c1:4.50:40\n"
+            "SE=r1c0 CALLS=1,1\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ClockingDrivenInputWireDoesNotCollapseParentVariable) {
+  auto res = CompileAndRun(R"sv(
+module drv_child(input logic clk, input wire [7:0] d);
+  clocking cb @(posedge clk);
+    output #0 d;
+  endclocking
+  initial begin
+    @(cb);
+    cb.d <= 8'hAA;
+  end
+endmodule
+
+module top;
+  logic clk = 0;
+  logic [7:0] var_d = 8'h55;
+  drv_child u_drv(.clk(clk), .d(var_d));
+
+  always #5 clk = ~clk;
+  initial begin
+    #20;
+    $display("VAR=%02h", var_d);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "VAR=55\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, StructContainerLazyInitMultiDimNestedAndSingleEvalIndex) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct {
+    int sub_aa[string];
+  } nested_s_t;
+  typedef struct {
+    int aa_da[string][];
+    nested_s_t aa_nested[string];
+    int aa[string];
+  } holder_t;
+
+  holder_t s;
+  holder_t arr[3];
+
+  initial begin
+    automatic int i = 0;
+    // (a) Multi-dim container inside struct: inner dynamic array handle traced through GC churn.
+    s.aa_da["k"] = new[3];
+    s.aa_da["k"][0] = 11;
+    s.aa_da["k"][1] = 22;
+    s.aa_da["k"][2] = 33;
+    for (int g = 0; g < 600; g++) begin
+      automatic int junk[] = new[8];
+      junk[0] = g;
+    end
+    // (b) Nested struct containers initialized outer-to-inner.
+    s.aa_nested["k"].sub_aa["m"] = 77;
+    s.aa_nested["k"].sub_aa["n"] = 88;
+    // (c) Side-effecting index in container base evaluated strictly once.
+    arr[i++].aa["k"] = 42;
+    $display("DA=%0d,%0d,%0d NEST=%0d,%0d IDX=%0d VAL=%0d",
+             s.aa_da["k"][0], s.aa_da["k"][1], s.aa_da["k"][2],
+             s.aa_nested["k"].sub_aa["m"], s.aa_nested["k"].sub_aa["n"],
+             i, arr[0].aa["k"]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "DA=11,22,33 NEST=77,88 IDX=1 VAL=42\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, WholeArrayStructFieldDynamicPrefixGcAndInnerQueueCopy) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  class item_c;
+    int id;
+    function new(int v = 0);
+      id = v;
+    endfunction
+  endclass
+
+  typedef struct {
+    int a[3];
+    item_c objs[2];
+    int m[2][2];
+  } rec_t;
+
+  rec_t s;
+  int mat[2][3];
+
+  initial begin
+    automatic item_c da[];
+    automatic int qq[$][$];
+    for (int r = 0; r < 2; r++) begin
+      s.a = '{(r + 1) * 10 + 1, (r + 1) * 10 + 2, (r + 1) * 10 + 3};
+      mat[r] = s.a;
+    end
+
+    // Copy fixed array of class handles from struct into dynamic array, clear source, stress GC.
+    s.objs[0] = new(101);
+    s.objs[1] = new(202);
+    da = s.objs;
+    s.objs[0] = null;
+    s.objs[1] = null;
+    for (int g = 0; g < 600; g++) begin
+      automatic item_c tmp = new(g);
+      tmp.id += 1;
+    end
+
+    // Copy 2-D fixed array field into nested queue-of-queues preserving inner queue kind.
+    s.m = '{ '{5, 6}, '{7, 8} };
+    qq = s.m;
+    qq[1].push_back(9);
+
+    $display("MAT=%0d,%0d,%0d;%0d,%0d,%0d OBJ=%0d,%0d QQ=%0d,%0d,%0d",
+             mat[0][0], mat[0][1], mat[0][2], mat[1][0], mat[1][1], mat[1][2],
+             da[0].id, da[1].id, qq[0][0], qq[1][1], qq[1][2]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "MAT=11,12,13;21,22,23 OBJ=101,202 QQ=5,8,9\n");
+}
+
 }  // namespace

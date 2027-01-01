@@ -581,9 +581,12 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr xmr_e, std::move(*xmr));
       if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&xmr_e->node);
           ar != nullptr && ar->indices.empty() && ar->array.IsValid() &&
-          ar->array.Index() < design_.arrays.size()) {
+          ar->array.Index() < design_.arrays.size())
         arr_id = ar->array;
-      }
+    }
+    if (!arr_id.has_value()) {
+      if (auto if_arr = TryLowerIfaceMemberArrayIndexExpr(*bmem, idxs, sidx, fb, pkg_ctx, expr.loc))
+        return std::move(*if_arr);
     }
   }
   if (arr_id.has_value()) {

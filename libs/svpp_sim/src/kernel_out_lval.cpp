@@ -123,31 +123,7 @@ Kernel::Impl::CapturedOutTarget Kernel::Impl::CaptureOutTarget(const ir::SimDesi
         cap.kind = CapturedOutTarget::Kind::kNoop;
         return;
       }
-      if (target.kind == ir::HvlKind::kFixedArrayRef && target.local_slot.has_value() &&
-          active_ref_bindings_ != nullptr && *target.local_slot < active_ref_bindings_->size() &&
-          (*active_ref_bindings_)[*target.local_slot].has_value() &&
-          (*active_ref_bindings_)[*target.local_slot]->fixed_array.IsValid()) {
-        const ArrayId aid = (*active_ref_bindings_)[*target.local_slot]->fixed_array;
-        const ir::SimArray& arr = design.arrays[aid.Index()];
-        const EvalVal kv = EvalExpr(design, state, *target.key_expr, locals, now, rec_depth);
-        if (!kv.logic.IsKnown()) {
-          cap.kind = CapturedOutTarget::Kind::kNoop;
-          return;
-        }
-        const auto idx_i64 =
-            static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-        const auto norm = arr.NormalizeIndex(0, idx_i64);
-        if (!norm.has_value()) {
-          cap.kind = CapturedOutTarget::Kind::kNoop;
-          return;
-        }
-        cap.kind = CapturedOutTarget::Kind::kFixedArrayRefElem;
-        cap.arr = aid;
-        cap.linear_idx = *norm;
-        if (target.slice.has_value()) {
-          cap.has_slice = true;
-          cap.slice = ResolveBitSliceChain(*target.slice, arr.elem_width, eval_bit);
-        }
+      if (TryCaptureFixedArrayRefOutTarget(design, state, target, locals, now, rec_depth, cap)) {
         return;
       }
       if (target.kind == ir::HvlKind::kString) {

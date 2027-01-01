@@ -702,17 +702,26 @@ std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
     }
     if (const auto chain = TryResolveStructMemberChain(*base, sidx, fb);
         chain.has_value() && chain->leaf_field != nullptr &&
-        chain->leaf_field->unpacked_dims.size() == depth &&
+        depth <= chain->leaf_field->unpacked_dims.size() &&
         chain->leaf_field->packed_elem_width > 0u &&
         (!chain->leaf_field->sub_fields.empty() ||
          (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
-      return make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
+      lang::ResolvedType rt = make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
+      if (depth < chain->leaf_field->unpacked_dims.size()) {
+        rt.unpacked_dims.assign(
+            chain->leaf_field->unpacked_dims.begin() + static_cast<std::ptrdiff_t>(depth),
+            chain->leaf_field->unpacked_dims.end());
+      }
+      return rt;
     }
     if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
         base_rt != nullptr && !base_rt->struct_fields.empty()) {
       const size_t urank = ComputeExprUnpackedRank(*base, sidx, fb);
-      if (depth < urank || depth > urank + base_rt->packed_dims.size()) {
+      if (depth > urank + base_rt->packed_dims.size()) {
         return std::nullopt;
+      }
+      if (depth < urank) {
+        return BuildPartialUnpackedStructType(*base, *base_rt, depth, urank, sidx, fb);
       }
       if (depth == urank) {
         lang::ResolvedType elem_rt = *base_rt;

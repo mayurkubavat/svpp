@@ -271,14 +271,14 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
                  (dkind == lang::RangeDim::Kind::kSize || dkind == lang::RangeDim::Kind::kRange)) {
         const auto& d0 = rt.unpacked_dims[0];
         hk = ir::HvlKind::kDynArray;
-        fixed_arr_sz = std::min<uint32_t>(d0.count, 1'048'576u);
+        fixed_arr_sz = std::min<uint32_t>(d0.count, 67'108'864u);
         fixed_arr_lo = std::min(d0.left, d0.right);
         fixed_arr_desc = (d0.left > d0.right);
       } else if (!is_unit && !use_rt_udim && dkind == lang::RangeDim::Kind::kSize &&
                  eff_udims[0].msb != nullptr) {
         hk = ir::HvlKind::kDynArray;
         const auto n = EvalStaticI64(*eff_udims[0].msb, scopes_.size()).value_or(0);
-        fixed_arr_sz = static_cast<uint32_t>(std::clamp<int64_t>(n, 0, 1'048'576));
+        fixed_arr_sz = static_cast<uint32_t>(std::clamp<int64_t>(n, 0, 67'108'864));
       } else if (!is_unit && !use_rt_udim && dkind == lang::RangeDim::Kind::kRange &&
                  eff_udims[0].msb != nullptr && eff_udims[0].lsb != nullptr) {
         hk = ir::HvlKind::kDynArray;
@@ -286,7 +286,7 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
         const int64_t r = EvalStaticI64(*eff_udims[0].lsb, scopes_.size()).value_or(0);
         const uint64_t diff = (l >= r) ? (static_cast<uint64_t>(l) - static_cast<uint64_t>(r))
                                        : (static_cast<uint64_t>(r) - static_cast<uint64_t>(l));
-        fixed_arr_sz = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
+        fixed_arr_sz = static_cast<uint32_t>(std::min<uint64_t>(diff, 67'108'863u) + 1u);
         fixed_arr_lo = std::min(l, r);
         fixed_arr_desc = (l > r);
       }
@@ -325,7 +325,7 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
                   rt.unpacked_dims[1].kind == lang::RangeDim::Kind::kRange)) {
         const auto& d1 = rt.unpacked_dims[1];
         elem_hk = ir::HvlKind::kDynArray;
-        fixed_arr_sz = std::min<uint32_t>(d1.count, 1'048'576u);
+        fixed_arr_sz = std::min<uint32_t>(d1.count, 67'108'864u);
         fixed_arr_lo = std::min(d1.left, d1.right), fixed_arr_desc = (d1.left > d1.right);
       }
     }
@@ -631,11 +631,10 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
 
   const lang::Expr* base_e = chain.root_expr;
   while (const auto* ix = std::get_if<lang::IndexExpr>(&base_e->node)) {
-    if (!ix->base) {
-      break;
-    }
+    if (!ix->base) break;
     base_e = ix->base.get();
   }
+  UnwindChainedStructLeafRoot(base_e, field_names, sidx, fb);
   const lang::DataType* root_dt = nullptr;
   lang::DataType root_probe;
   std::string cur_pkg = current_pkg_ctx_;

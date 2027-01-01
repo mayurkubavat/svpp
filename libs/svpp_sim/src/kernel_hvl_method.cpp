@@ -422,11 +422,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalObjFieldRead(const ir::SimDesign& design
                                       preponed_state.SignalCount() == state.SignalCount())
                                          ? preponed_state
                                          : state;
-        return val_of(ReadEffectiveSignal(src_buf, sid).value_or(Logic4::AllX(1)), smeta.hvl_kind);
+        Logic4 lv = ReadEffectiveSignal(src_buf, sid).value_or(Logic4::AllX(1));
+        if (smeta.is_real) {
+          const auto rv = std::bit_cast<double>(lv.Resize(64, false).ToU64().value_or(0));
+          return MakeRealEvalVal<EvalVal>(rv, std::move(lv), smeta.hvl_kind);
+        }
+        return val_of(std::move(lv), smeta.hvl_kind);
       }
       if (const ScopeId cid = LookupScopeChild(target_scope, rd.field_name); cid.IsValid()) {
         return val_of(Logic4::FromU64(64, static_cast<uint64_t>(cid.raw) + 1u, false),
                       ir::HvlKind::kVirtualInterface);
+      }
+      if (auto arr_ev = TryEvalClockingOrVifArrayRead(design, state, target_scope, rd, now);
+          arr_ev.has_value()) {
+        return std::move(*arr_ev);
       }
     }
     return val_of(Logic4::AllX(1));

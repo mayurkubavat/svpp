@@ -1683,4 +1683,141 @@ TEST(SvppClockingEventsFmtIeeeTest, MultiDimVifClockingAndRefFixedArrayReads) {
   ExpectScalarParallelParity(kSv, expected);
 }
 
+TEST(SvppClockingEventsFmtIeeeTest, ClockingAndVifPortCollapsedAliasSignals) {
+  static constexpr const char* kSv = R"sv(
+    interface leaf_if(input logic clk, input logic [7:0] din, output logic [7:0] dout);
+      clocking cb @(posedge clk);
+        default input #1step output #0;
+        input din;
+        output dout;
+      endclocking
+    endinterface
+
+    module wrap(input logic clk, input logic [7:0] din, output logic [7:0] dout);
+      leaf_if u_leaf(.clk(clk), .din(din), .dout(dout));
+    endmodule
+
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] top_in = 8'h3A;
+      logic [7:0] top_out = 8'h00;
+
+      always #5 clk = ~clk;
+
+      leaf_if u_direct(.clk(clk), .din(top_in), .dout(top_out));
+      wrap u_wrap(.clk(clk), .din(top_in), .dout());
+
+      virtual leaf_if v_direct;
+      virtual leaf_if v_nested;
+
+      initial begin
+        v_direct = u_direct;
+        v_nested = u_wrap.u_leaf;
+        #1;
+        $display("INIT direct=%02h nested=%02h", v_direct.din, v_nested.din);
+
+        @(posedge clk);
+        // Active-region update at posedge clk: #1step clocking sample must still see 3a.
+        top_in = 8'h7C;
+        #1;
+        $display("EDGE1 cb_d=%02h cb_n=%02h live_d=%02h live_n=%02h",
+                 v_direct.cb.din, v_nested.cb.din, v_direct.din, v_nested.din);
+
+        @(v_direct.cb);
+        v_direct.cb.dout <= 8'hE5;
+        #1;
+        $display("EDGE2 cb_d=%02h cb_n=%02h top_out=%02h vif_out=%02h",
+                 v_direct.cb.din, v_nested.cb.din, top_out, v_direct.dout);
+
+        v_direct.dout = 8'h5B;
+        #1;
+        $display("DIRECT_WR top_out=%02h vif_out=%02h", top_out, v_direct.dout);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "INIT direct=3a nested=3a\n"
+      "EDGE1 cb_d=3a cb_n=3a live_d=7c live_n=7c\n"
+      "EDGE2 cb_d=7c cb_n=7c top_out=e5 vif_out=e5\n"
+      "DIRECT_WR top_out=5b vif_out=5b\n";
+  ExpectScalarParallelParity(kSv, expected);
+}
+
+TEST(SvppClockingEventsFmtIeeeTest, ArrayLvalContainerIntraCycleDelayWholeAndSubArray) {
+  static constexpr const char* kSv = R"sv(
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+
+      default clocking cb @(posedge clk);
+      endclocking
+
+      int arr[0:2];
+      int mat[0:1][0:2];
+
+      initial begin
+        int q[$];
+        int row_q[$];
+        int idx;
+
+        arr[0] = 1; arr[1] = 2; arr[2] = 3;
+        mat[0][0] = 10; mat[0][1] = 11; mat[0][2] = 12;
+        mat[1][0] = 20; mat[1][1] = 21; mat[1][2] = 22;
+
+        // 1. Non-blocking whole-array and sub-array `<= ##2` with immediate mutation of q/idx.
+        q = '{100, 200, 300};
+        row_q = '{40, 50, 60};
+        idx = 1;
+        arr <= ##2 q;
+        mat[idx] <= ##2 row_q;
+        q[0] = 999;
+        row_q[0] = 888;
+        idx = 0;
+
+        // Before 2nd posedge clk (t=5 -> edge 1, t=15 -> edge 2): must still hold old values!
+        @(posedge clk);
+        #1;
+        $display("E1 arr=%0d,%0d,%0d mat1=%0d,%0d,%0d",
+                 arr[0], arr[1], arr[2], mat[1][0], mat[1][1], mat[1][2]);
+
+        @(posedge clk);
+        #1;
+        $display("E2 arr=%0d,%0d,%0d mat0=%0d,%0d,%0d mat1=%0d,%0d,%0d",
+                 arr[0], arr[1], arr[2],
+                 mat[0][0], mat[0][1], mat[0][2],
+                 mat[1][0], mat[1][1], mat[1][2]);
+
+        // 2. Blocking sub-array `= ##2` snapshots idx and row_q before suspending.
+        row_q = '{71, 72, 73};
+        idx = 0;
+        fork
+          begin
+            mat[idx] = ##2 row_q;
+          end
+          begin
+            @(posedge clk);
+            idx = 1;
+            row_q[0] = 777;
+            #1;
+            $display("BLK_MID mat0=%0d,%0d,%0d", mat[0][0], mat[0][1], mat[0][2]);
+          end
+        join
+        $display("BLK_DONE mat0=%0d,%0d,%0d mat1=%0d,%0d,%0d",
+                 mat[0][0], mat[0][1], mat[0][2],
+                 mat[1][0], mat[1][1], mat[1][2]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "E1 arr=1,2,3 mat1=20,21,22\n"
+      "E2 arr=100,200,300 mat0=10,11,12 mat1=40,50,60\n"
+      "BLK_MID mat0=10,11,12\n"
+      "BLK_DONE mat0=71,72,73 mat1=40,50,60\n";
+  ExpectScalarParallelParity(kSv, expected);
+}
+
 }  // namespace

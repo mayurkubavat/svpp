@@ -57,6 +57,8 @@ bool ExprMentionsName(const lang::Expr* e, std::string_view name) noexcept {
       e->node);
 }
 
+}  // namespace
+
 bool ClockingDrivesName(const lang::ElaboratedInstance& inst, std::string_view name) noexcept {
   for (const lang::ClockingDecl* cb : inst.Clockings()) {
     if (cb == nullptr) {
@@ -73,8 +75,6 @@ bool ClockingDrivesName(const lang::ElaboratedInstance& inst, std::string_view n
   }
   return false;
 }
-
-}  // namespace
 
 bool ClockingRefsName(const lang::ElaboratedInstance& inst, std::string_view name) noexcept {
   for (const lang::ClockingDecl* cb : inst.Clockings()) {
@@ -96,7 +96,37 @@ bool ClockingRefsName(const lang::ElaboratedInstance& inst, std::string_view nam
 }
 
 void PropagateClockingPortRefs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis) {
+  auto record_direct_drives = [&](const lang::ElaboratedInstance& inst) {
+    for (const lang::ClockingDecl* cb : inst.Clockings()) {
+      if (cb == nullptr) {
+        continue;
+      }
+      for (const lang::ClockingSignalDecl& cs : cb->signals) {
+        if (cs.dir != lang::PortDir::kOutput && cs.dir != lang::PortDir::kInout) {
+          continue;
+        }
+        auto& dst = analysis.clocking_driven_inst_signals[&inst];
+        if (!cs.name.empty()) {
+          dst.insert(cs.name);
+        }
+        if (cs.target_expr != nullptr) {
+          std::unordered_set<std::string> touched;
+          CollectAllPlainIdents(cs.target_expr.get(), touched);
+          for (const std::string& id : touched) {
+            dst.insert(id);
+          }
+        }
+      }
+    }
+    for (const lang::ElaboratedSignal& p : inst.Ports()) {
+      if (HasKeyName(analysis.clocking_inst_signals, &inst, p.name) &&
+          HasKeyName(analysis.xmr_written_inst_signals, &inst, p.name)) {
+        analysis.clocking_driven_inst_signals[&inst].insert(p.name);
+      }
+    }
+  };
   auto walk = [&](auto&& self, const lang::ElaboratedInstance& parent) -> void {
+    record_direct_drives(parent);
     for (const lang::ElaboratedInstance& child : parent.children) {
       self(self, child);
       if (child.inst_ast == nullptr) {
@@ -104,7 +134,11 @@ void PropagateClockingPortRefs(const lang::ElaboratedDesign& elab, PortCollapseA
       }
       const auto pmap = BuildPortConnMap(*child.inst_ast, child.Ports());
       for (const lang::ElaboratedSignal& cport : child.Ports()) {
-        const bool port_in_clk = HasKeyName(analysis.clocking_inst_signals, &child, cport.name) ||
+        const bool port_clk_driven =
+            ClockingDrivesName(child, cport.name) ||
+            HasKeyName(analysis.clocking_driven_inst_signals, &child, cport.name);
+        const bool port_in_clk = port_clk_driven ||
+                                 HasKeyName(analysis.clocking_inst_signals, &child, cport.name) ||
                                  HasKeyName(analysis.clocking_local_names, child.decl, cport.name) ||
                                  ClockingRefsName(child, cport.name);
         if (!port_in_clk) {
@@ -113,7 +147,7 @@ void PropagateClockingPortRefs(const lang::ElaboratedDesign& elab, PortCollapseA
         const bool propagates_up =
             (cport.port_dir == lang::PortDir::kInout || cport.port_dir == lang::PortDir::kRef ||
              cport.port_dir == lang::PortDir::kOutput ||
-             (cport.port_dir == lang::PortDir::kInput && ClockingDrivesName(child, cport.name)));
+             (cport.port_dir == lang::PortDir::kInput && port_clk_driven));
         if (!propagates_up) {
           continue;
         }
@@ -124,11 +158,17 @@ void PropagateClockingPortRefs(const lang::ElaboratedDesign& elab, PortCollapseA
         auto& parent_clk = analysis.clocking_inst_signals[&parent];
         if (pit->second.expr == nullptr) {
           parent_clk.insert(cport.name);
+          if (port_clk_driven) {
+            analysis.clocking_driven_inst_signals[&parent].insert(cport.name);
+          }
         } else {
           std::unordered_set<std::string> touched;
           CollectAllPlainIdents(pit->second.expr, touched);
           for (const std::string& id : touched) {
             parent_clk.insert(id);
+            if (port_clk_driven) {
+              analysis.clocking_driven_inst_signals[&parent].insert(id);
+            }
           }
         }
       }

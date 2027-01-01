@@ -689,7 +689,10 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
       }
     }
     const std::optional<uint32_t> ctx_w =
-        (am != nullptr) ? std::optional<uint32_t>(am->width) : std::nullopt;
+        (am != nullptr)
+            ? std::optional<uint32_t>(
+                  (lm != nullptr && lm->hvl_kind != ir::HvlKind::kNone) ? 64u : am->width)
+            : std::nullopt;
     const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1u, ctx_w);
     const ir::HvlKind arg_hk = ResolveReceiverHvlKind(design, av, *a);
     current_this_ = saved_this;

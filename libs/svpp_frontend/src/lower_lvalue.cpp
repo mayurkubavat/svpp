@@ -143,6 +143,10 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
     if (auto xmr_lv = TryLowerHierarchicalXmrLvalue(*mem, sidx, fb, expr.loc); xmr_lv.has_value()) {
       return std::move(*xmr_lv);
     }
+    if (auto if_arr_lv = TryLowerIfaceMemberArrayWholeLval(*mem, sidx, fb, expr.loc);
+        if_arr_lv.has_value()) {
+      return std::move(*if_arr_lv);
+    }
     if (auto hier_lv = TryLowerHierarchicalSignalLvalue(*mem, sidx, fb); hier_lv.has_value()) {
       return std::move(*hier_lv);
     }
@@ -583,6 +587,11 @@ Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<
             al != nullptr && al->indices.empty() && al->array.IsValid() &&
             al->array.Index() < design_.arrays.size()) {
           arr_id = al->array;
+        }
+      }
+      if (!arr_id.has_value()) {
+        if (auto if_lv = TryLowerIfaceMemberArrayIndexLval(*bmem, idx_exprs, sidx, fb, expr.loc)) {
+          return std::move(*if_lv);
         }
       }
     }

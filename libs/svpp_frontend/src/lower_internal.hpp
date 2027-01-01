@@ -548,8 +548,14 @@ class Lowerer {
       const LocalFrameBuilder* fb = nullptr) const;
   [[nodiscard]] ir::IrExprPtr TryLowerAggregateParamMember(const lang::Expr& expr,
                                                            std::optional<size_t> sidx,
-                                                           const LocalFrameBuilder* fb,
-                                                           SourceLoc loc) const;
+                                                           LocalFrameBuilder* fb,
+                                                           const std::string& pkg_ctx,
+                                                           SourceLoc loc);
+  [[nodiscard]] ir::IrExprPtr TryLowerDynamicAggregateParamMember(const lang::Expr& expr,
+                                                                  std::optional<size_t> sidx,
+                                                                  LocalFrameBuilder* fb,
+                                                                  const std::string& pkg_ctx,
+                                                                  SourceLoc loc);
   void PopulateClassArrayParamFromAggregate(ClassParamEnv& penv, const std::string& name,
                                             const lang::ResolvedType& elem_rt,
                                             const lang::AggregateConstValue& agg) const;
@@ -1089,9 +1095,29 @@ class Lowerer {
   [[nodiscard]] std::optional<ClassId> ResolveArrayElemClassId(ArrayId aid,
                                                                const lang::ResolvedType* elem,
                                                                std::optional<size_t> sidx) const;
+  struct StructContainerLazyGuard {
+    Lowerer* self = nullptr;
+    std::vector<const lang::Expr*> hoisted_keys;
+    std::vector<ir::IrStmtPtr> pre_stmts;
+    explicit StructContainerLazyGuard(Lowerer* s) noexcept : self(s) {}
+    ~StructContainerLazyGuard() {
+      if (self != nullptr) {
+        for (const lang::Expr* k : hoisted_keys) {
+          self->hoisted_expr_slots_.erase(k);
+        }
+      }
+    }
+    StructContainerLazyGuard(const StructContainerLazyGuard&) = delete;
+    StructContainerLazyGuard& operator=(const StructContainerLazyGuard&) = delete;
+  };
   void PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lang::Expr& lhs_ast,
                                        std::optional<size_t> sidx, const LocalFrameBuilder* fb,
                                        ir::HvlNewIrExpr& hn) const;
+  Status PrepareStructContainerLazyInit(const lang::Expr& lhs_expr, StructContainerLazyGuard& guard,
+                                        std::optional<size_t> sidx, LocalFrameBuilder* fb,
+                                        const std::string& pkg_ctx, SourceLoc loc);
+  ir::IrStmtPtr WrapStructContainerLazyInit(std::vector<ir::IrStmtPtr> pre_stmts,
+                                            ir::AssignIrStmt asgn, SourceLoc loc) const;
   [[nodiscard]] StructLeafHandleInfo ResolveStructChainLeafHandle(
       const lang::Expr& expr, const StructFieldChain& chain, std::optional<size_t> sidx,
       const LocalFrameBuilder* fb) const;
@@ -1556,6 +1582,39 @@ class Lowerer {
   [[nodiscard]] std::optional<Result<Logic4>> TryEvalConstArrayElem(
       const lang::IdentExpr& bid, const lang::Expr& idx_expr, size_t sidx,
       const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<Result<Logic4>> TryEvalConstArrayElemNd(
+      const lang::Expr& root_expr, std::span<const lang::Expr* const> idx_exprs, size_t sidx,
+      const LocalFrameBuilder* fb) const;
+  [[nodiscard]] uint32_t InferMemberExprWidth(const lang::MemberExpr& mem, const lang::Expr& e,
+                                              size_t sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerIfaceMemberArrayIndexExpr(
+      const lang::MemberExpr& bmem, std::span<const lang::Expr* const> idxs,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLowerIfaceMemberArrayIndexLval(
+      const lang::MemberExpr& bmem, std::span<const lang::Expr* const> idxs,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLowerIfaceMemberArrayWholeLval(
+      const lang::MemberExpr& mem, std::optional<size_t> sidx, LocalFrameBuilder* fb,
+      SourceLoc loc);
+  [[nodiscard]] bool TryBindClockingDrivenInputWire(
+      size_t ctx_idx, size_t parent_ctx_idx, const lang::ElaboratedInstance& inst,
+      const lang::ElaboratedSignal& port, NetKind eff_net_kind,
+      const std::unordered_map<std::string, PortConnEntry>& port_conn_map);
+  [[nodiscard]] std::optional<Result<ir::BlockIrStmt>> TryLowerArrayFromStructFieldAssign(
+      const ir::ArrayLval& dst_arr, const lang::Expr& rhs_expr, bool non_blocking,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerStructFieldFromArrayAssign(
+      const lang::Expr& lhs_expr, const lang::Expr& rhs_expr, std::optional<size_t> sidx,
+      LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  [[nodiscard]] std::optional<Result<ir::IrExprPtr>> TryLowerHvlFromStructFieldAssign(
+      const lang::Expr& lhs_expr, const ir::IrLvalue& lhs, const lang::Expr& rhs_expr,
+      std::optional<size_t> sidx, LocalFrameBuilder* fb, const std::string& pkg_ctx, SourceLoc loc);
+  void UnwindChainedStructLeafRoot(const lang::Expr*& base_e,
+                                   std::vector<std::string_view>& field_names,
+                                   std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
+  [[nodiscard]] lang::ResolvedType BuildPartialUnpackedStructType(
+      const lang::Expr& base, const lang::ResolvedType& base_rt, size_t depth, size_t urank,
+      std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
   [[nodiscard]] const ClassConstArrayParam* LookupClassConstArrayParam(
       const lang::IdentExpr& id, std::optional<size_t> sidx,
       const LocalFrameBuilder* fb = nullptr) const;
@@ -1927,6 +1986,7 @@ class Lowerer {
     expr_resolve_memo_.ClearAll();
   }
   mutable ExprResolveMemo expr_resolve_memo_;
+  std::unordered_map<const lang::Expr*, uint32_t> hoisted_expr_slots_;
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

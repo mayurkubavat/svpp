@@ -782,6 +782,14 @@ Result<double> Lowerer::EvalStaticReal(const lang::Expr& e, size_t sidx,
       return std::round(v);
     }
   }
+  if (std::holds_alternative<lang::MemberExpr>(e.node)) {
+    const auto opt_sidx = (sidx < scopes_.size()) ? std::optional<size_t>{sidx} : std::nullopt;
+    if (const auto agg = TryEvalAggregateMember(e, opt_sidx, fb); agg.has_value()) {
+      if (const auto* dv = agg->AsDouble(); dv != nullptr) return *dv;
+      if (const auto* lv = agg->AsLogic(); lv != nullptr)
+        if (auto d = logic_to_double(*lv)) return *d;
+    }
+  }
   if (auto lv = EvalStaticLogic(e, sidx, fb))
     if (auto dv = logic_to_double(*lv))
       return *dv;

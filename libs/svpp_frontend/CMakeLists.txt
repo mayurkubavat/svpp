@@ -59,6 +59,9 @@ add_library(
   src/lower_lvalue.cpp
   src/lower_lvalue_struct.cpp
   src/lower_struct_array.cpp
+  src/lower_struct_array_copy.cpp
+  src/lower_member_array_helpers.cpp
+  src/lower_agg_param_eval.cpp
   src/lower_struct_handle.cpp
   src/lower_io_format.cpp
   src/directive_check.cpp

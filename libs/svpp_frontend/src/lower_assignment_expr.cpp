@@ -68,11 +68,11 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignmentExpr(const lang::AssignExpr& node,
   }
   const auto* hint = InferLhsStructType(*node.lhs, sidx, fb);
   std::optional<lang::ResolvedType> owned_hint;
-  if (hint == nullptr || ((!hint->packed_dims.empty() || !hint->unpacked_dims.empty()) &&
-                          !hint->struct_fields.empty() &&
-                          std::holds_alternative<lang::IndexExpr>(node.lhs->node))) {
+  if (hint == nullptr || std::holds_alternative<lang::IndexExpr>(node.lhs->node)) {
     owned_hint = InferLhsStructTypeOwned(*node.lhs, sidx, fb);
-    hint = owned_hint.has_value() ? &(*owned_hint) : nullptr;
+    if (owned_hint.has_value()) {
+      hint = &(*owned_hint);
+    }
   }
   SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr rhs,
                         LowerAssignRhsExpr(*node.lhs, lhs, *node.rhs, hint, sidx, fb, pkg_ctx));
@@ -165,14 +165,39 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignRhsExpr(const lang::Expr& lhs_expr,
         return std::move(*sf);
       }
     }
+    if (auto sf_copy =
+            TryLowerStructFieldFromArrayAssign(lhs_expr, rhs_expr, sidx, fb, pkg_ctx, rhs_expr.loc)) {
+      return std::move(*sf_copy);
+    }
+    if (const auto* alv = ir::GetBoxedIf<ir::ArrayLval>(lhs.target);
+        alv != nullptr && !alv->slice.has_value() && alv->array.IsValid() &&
+        alv->array.Index() < design_.arrays.size() &&
+        alv->indices.size() < design_.arrays[alv->array.Index()].dims.size()) {
+      if (auto arr_sf = TryLowerHvlFromStructFieldAssign(lhs_expr, lhs, rhs_expr, sidx, fb, pkg_ctx,
+                                                         rhs_expr.loc)) {
+        return std::move(*arr_sf);
+      }
+    }
     lang::ResolvedType elem_hint;
     if (struct_hint != nullptr && !struct_hint->unpacked_dims.empty() &&
         std::holds_alternative<lang::IndexExpr>(lhs_expr.node)) {
-      elem_hint = *struct_hint;
-      elem_hint.unpacked_dims.clear();
-      struct_hint = &elem_hint;
+      size_t depth = 0u;
+      const lang::Expr* base = &lhs_expr;
+      while (const auto* ix = std::get_if<lang::IndexExpr>(&base->node)) {
+        ++depth;
+        base = ix->base.get();
+      }
+      if (depth >= ComputeExprUnpackedRank(*base, sidx, fb)) {
+        elem_hint = *struct_hint;
+        elem_hint.unpacked_dims.clear();
+        struct_hint = &elem_hint;
+      }
     }
     return LowerExpr(rhs_expr, sidx, fb, struct_hint, pkg_ctx);
+  }
+  if (auto hvl_sf = TryLowerHvlFromStructFieldAssign(lhs_expr, lhs, rhs_expr, sidx, fb, pkg_ctx,
+                                                     rhs_expr.loc)) {
+    return std::move(*hvl_sf);
   }
   std::optional<lang::ResolvedType> hvl_hint = InferHvlCollectionHint(lhs_expr, lhs, sidx, fb);
   return LowerExpr(rhs_expr, sidx, fb, hvl_hint.has_value() ? &(*hvl_hint) : nullptr, pkg_ctx);
@@ -471,6 +496,7 @@ void Lowerer::CollectStructFieldSubHandleOffsets(const lang::Expr& lhs_ast,
     if (ix == nullptr || !ix->base) break;
     base_e = ix->base.get();
   }
+  UnwindChainedStructLeafRoot(base_e, field_names, sidx, fb);
 
   const lang::DataType* root_dt = nullptr;
   lang::DataType root_probe;

@@ -73,6 +73,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     }
   }
   uint32_t h = 0u;
+  std::optional<ir::HvlKind> handle_hk;
   std::optional<EvalVal> pre_kv;
   if (rd.handle_expr != nullptr) {
     const auto* prd =
@@ -88,13 +89,19 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       const EvalVal hv =
           EvalHvlIndexRead(design, state, *prd, locals, now, rec_depth + 1, true, pkey_str, true);
       h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+      handle_hk = hv.runtime_hvl_kind;
     } else {
       const EvalVal hv = EvalExpr(design, state, *rd.handle_expr, locals, now, rec_depth + 1);
       h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+      handle_hk = hv.runtime_hvl_kind;
     }
   } else if (rd.handle_sig.IsValid()) {
+    const SignalId rs = ResolveActiveSignal(rd.handle_sig);
     h = static_cast<uint32_t>(
-        ReadEffectiveSignal(state, rd.handle_sig).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+        ReadEffectiveSignal(state, rs).value_or(Logic4::Zero(64)).ToU64().value_or(0));
+    if (rs.Index() < design.signals.size()) {
+      handle_hk = design.signals[rs.Index()].hvl_kind;
+    }
   } else if (rd.local_slot.has_value()) {
     const uint32_t slot = *rd.local_slot;
     if (active_ref_bindings_ != nullptr && slot < active_ref_bindings_->size() &&
@@ -103,25 +110,31 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
       if (rb_opt.has_value()) {
         const EvalVal hv = ReadRefBinding(design, state, *rb_opt, now, rec_depth + 1);
         h = static_cast<uint32_t>(hv.logic.ToU64().value_or(0));
+        handle_hk = hv.runtime_hvl_kind;
       }
     } else if (slot < locals.size()) {
       h = static_cast<uint32_t>(ReadLocalSlot(slot, locals).ToU64().value_or(0));
     }
   }
+  const ir::HvlKind eff_kind =
+      (rd.kind == ir::HvlKind::kFixedArrayRef && handle_hk.has_value() &&
+       (*handle_hk == ir::HvlKind::kQueue || *handle_hk == ir::HvlKind::kAssocArray))
+          ? *handle_hk
+          : rd.kind;
   const bool is_auto_local = rd.local_slot.has_value() ? !IsStaticRefSlot(*rd.local_slot)
                                                        : IsAutoLocalExpr(rd.handle_expr.get());
   const bool allow_prep = !create_queue && !is_auto_local;
   const EvalVal kv =
       pre_kv.has_value()
           ? std::move(*pre_kv)
-          : (rd.kind == ir::HvlKind::kQueue
+          : (eff_kind == ir::HvlKind::kQueue
                  ? EvalQueueIndex(design, state, h, *rd.key_expr, locals, now, rec_depth,
                                   allow_prep)
                  : EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth));
 
   // An X/Z index must not alias an already populated queue at index zero.
   if (rd.elem_kind == ir::HvlKind::kQueue && !kv.logic.IsKnown() &&
-      (rd.kind == ir::HvlKind::kDynArray || rd.kind == ir::HvlKind::kQueue)) {
+      (eff_kind == ir::HvlKind::kDynArray || eff_kind == ir::HvlKind::kQueue)) {
     return EvalVal{.is_string = false, .logic = Logic4::Zero(64)};
   }
   const LazyInnerMeta meta =
@@ -226,7 +239,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
                    .runtime_hvl_kind = is_s ? std::optional<ir::HvlKind>(ir::HvlKind::kString)
                                             : rhk};
   };
-  if (rd.kind == ir::HvlKind::kQueue) {
+  if (eff_kind == ir::HvlKind::kQueue) {
     if (const QueueSlot* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
       const size_t pos = kv.logic.ToU64().value_or(q->Size());
       if (pos < q->Size()) {
@@ -245,7 +258,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     }
     return null_elem();
   }
-  if (rd.kind == ir::HvlKind::kDynArray || rd.kind == ir::HvlKind::kFixedArrayRef) {
+  if (eff_kind == ir::HvlKind::kDynArray || eff_kind == ir::HvlKind::kFixedArrayRef) {
     if (const DynArraySlot* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
       if (kv.logic.IsKnown()) {
         const auto raw_idx =
@@ -267,7 +280,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     }
     return null_elem();
   }
-  if (rd.kind == ir::HvlKind::kAssocArray) {
+  if (eff_kind == ir::HvlKind::kAssocArray) {
     if (const AssocArraySlot* aa = LookupPreponedAssocArray(state, h, allow_prep); aa != nullptr) {
       const auto read_key = [&](const auto& entries, const auto& key) -> EvalVal {
         const auto it = entries.find(key);
@@ -716,7 +729,10 @@ Kernel::Impl::MarshaledSubprogramCall Kernel::Impl::BuildMarshaledSubprogramCall
       }
     }
     const std::optional<uint32_t> ctx_w =
-        (am != nullptr) ? std::optional<uint32_t>(am->width) : std::nullopt;
+        (am != nullptr)
+            ? std::optional<uint32_t>(
+                  (lm != nullptr && lm->hvl_kind != ir::HvlKind::kNone) ? 64u : am->width)
+            : std::nullopt;
     const EvalVal av = EvalExpr(design, state, *a, caller_locals, now, rec_depth + 1u, ctx_w);
     if (ShouldHaltExecution()) {
       break;

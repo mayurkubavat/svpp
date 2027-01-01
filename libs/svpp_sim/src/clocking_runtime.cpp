@@ -6,6 +6,7 @@
 /// @brief IEEE 1800-2023 §14 clocking block sampling, skew history, and interface-array runtime.
 
 #include <algorithm>
+#include <bit>
 #include <limits>
 #include <optional>
 #include <ranges>
@@ -39,29 +40,10 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
   sim_array_view_handles_.clear();
   sim_array_aux_view_handles_.clear();
 
-  for (size_t si = 0; si < design.scopes.size(); ++si) {
-    const ir::SimScope& sc = design.scopes[si];
-    if (!sc.signals.empty()) {
-      auto& smap = scope_signal_by_name[si];
-      smap.reserve(sc.signals.size());
-      for (SignalId sid : sc.signals) {
-        if (sid.IsValid() && sid.Index() < design.signals.size()) {
-          smap.try_emplace(design.signals[sid.Index()].name, sid);
-        }
-      }
-    }
-    if (!sc.children.empty()) {
-      auto& cmap = scope_child_by_name[si];
-      cmap.reserve(sc.children.size());
-      for (ScopeId cid : sc.children) {
-        if (cid.IsValid() && cid.Index() < design.scopes.size()) {
-          cmap.try_emplace(design.scopes[cid.Index()].name, cid);
-        }
-      }
-    }
-  }
+  IndexScopeSignalsAndChildren(design);
 
   auto register_skew_sig = [&](SignalId sig, uint64_t skew) {
+    sig = ResolveCanonicalSignalAlias(design, sig);
     if (!sig.IsValid() || skew == 0u || sig.Index() >= design.signals.size()) {
       return;
     }
@@ -85,8 +67,9 @@ void Kernel::Impl::InitClockingRuntime(const ir::SimDesign& design) {
     if (cb.owner_scope.IsValid() && cb.owner_scope.Index() < scope_clocking_by_name.size()) {
       scope_clocking_by_name[cb.owner_scope.Index()].try_emplace(cb.name, i);
     }
-    if (cb.clock_sig.IsValid() && cb.clock_sig.Index() < clockings_by_signal.size()) {
-      clockings_by_signal[cb.clock_sig.Index()].push_back(i);
+    const SignalId clk_sig = ResolveCanonicalSignalAlias(design, cb.clock_sig);
+    if (clk_sig.IsValid() && clk_sig.Index() < clockings_by_signal.size()) {
+      clockings_by_signal[clk_sig.Index()].push_back(i);
     }
     for (const auto& [sn, sk] : cb.input_skews) {
       if (sk > 0u) {
@@ -115,6 +98,9 @@ std::optional<Logic4> Kernel::Impl::LookupClockingHistory(SignalId sig, uint64_t
                                                           uint64_t skew) const {
   if (!track_clocking_history || skew == 0u || !sig.IsValid()) {
     return std::nullopt;
+  }
+  if (owner_kernel_ != nullptr) {
+    sig = ResolveCanonicalSignalAlias(owner_kernel_->design_, sig);
   }
   const auto it = sig_to_clocking_history.find(sig.raw);
   if (it == sig_to_clocking_history.end()) {
@@ -274,7 +260,7 @@ void Kernel::Impl::OnClockingEventsForSignal(const ir::SimDesign& design, StateB
         if (sit == cb.signals.end()) {
           continue;
         }
-        const SignalId csig = sit->second;
+        const SignalId csig = ResolveCanonicalSignalAlias(design, sit->second);
         const bool is_zero =
             cb.input_is_zero_skew.contains(sname) && cb.input_is_zero_skew.at(sname);
         if (is_zero) {
@@ -499,9 +485,17 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalClockingOrVifFieldRead(const ir::SimDesi
                      .str = ReadStringSignal(state, sid),
                      .runtime_hvl_kind = ir::HvlKind::kString};
     }
+    Logic4 lv = ReadEffectiveSignal(state, sid).value_or(Logic4::AllX(1));
+    if (smeta.is_real) {
+      return EvalVal{.is_string = false,
+                     .is_real = true,
+                     .real_val = std::bit_cast<double>(lv.Resize(64, false).ToU64().value_or(0)),
+                     .logic = std::move(lv),
+                     .runtime_hvl_kind = smeta.hvl_kind};
+    }
     return EvalVal{
         .is_string = false,
-        .logic = ReadEffectiveSignal(state, sid).value_or(Logic4::AllX(1)),
+        .logic = std::move(lv),
         .runtime_hvl_kind = smeta.hvl_kind,
     };
   }
@@ -634,19 +628,20 @@ bool Kernel::Impl::CommitClockingObjFieldWrite(const ir::SimDesign& design, Stat
         ndrv = nit->second.second;
       }
       // IEEE 1800-2023 §14.16.2: off-edge clocking drives defer to the next clocking event.
-      if (is_nba && delay_ticks == 0u && !IsAtClockingEvent(cb_idx, now) &&
-          cb.clock_sig.IsValid()) {
+      const SignalId cb_clk = ResolveCanonicalSignalAlias(design, cb.clock_sig);
+      const SignalId cb_tgt = ResolveCanonicalSignalAlias(design, sit->second);
+      if (is_nba && delay_ticks == 0u && !IsAtClockingEvent(cb_idx, now) && cb_clk.IsValid()) {
         std::optional<ClockingSlice> slice;
         Logic4 write_val = rhs;
-        if (ResolveClockingSliceWrite(design, state, sit->second, target.slice, rhs, locals, now,
-                                      slice, write_val)) {
-          EnqueuePendingCycleSignalDrive(cb.clock_sig, cb.clock_edge, cb.iff_expr.get(), 1u,
-                                         sit->second, oskew, slice, std::move(write_val), driver,
-                                         nid, ndrv, /*is_cb_drive=*/true);
+        if (ResolveClockingSliceWrite(design, state, cb_tgt, target.slice, rhs, locals, now, slice,
+                                      write_val)) {
+          EnqueuePendingCycleSignalDrive(cb_clk, cb.clock_edge, cb.iff_expr.get(), 1u, cb_tgt,
+                                         oskew, slice, std::move(write_val), driver, nid, ndrv,
+                                         /*is_cb_drive=*/true);
         }
         return true;
       }
-      commit_sliced(sit->second, oskew, /*force_re_nba=*/true, nid, ndrv);
+      commit_sliced(cb_tgt, oskew, /*force_re_nba=*/true, nid, ndrv);
       return true;
     }
     return true;
@@ -737,6 +732,8 @@ void Kernel::Impl::ScheduleIntraCycleDrive(const ir::SimDesign& design, StateBuf
     }
   }
 
+  target_sig = ResolveCanonicalSignalAlias(design, target_sig);
+  clk_sig = ResolveCanonicalSignalAlias(design, clk_sig);
   if (!target_sig.IsValid()) return;
   std::optional<ClockingSlice> slice;
   Logic4 write_val = rhs;
@@ -787,7 +784,8 @@ bool Kernel::Impl::RegisterDynamicClockingWaiter(const ir::SimDesign& design,
   if (const auto cb_opt = LookupScopeClocking(target_scope, dev.clocking_name);
       cb_opt.has_value()) {
     const ir::SimClockingBlock& cb = design.clockings[*cb_opt];
-    RegisterDynamicWaiter(pid, cb.clock_sig, cb.clock_edge, dev.iff_expr.get(), cb.iff_expr.get(),
+    const SignalId cb_clk = ResolveCanonicalSignalAlias(design, cb.clock_sig);
+    RegisterDynamicWaiter(pid, cb_clk, cb.clock_edge, dev.iff_expr.get(), cb.iff_expr.get(),
                           /*wake_in_observed=*/true);
   }
   return true;

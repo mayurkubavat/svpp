@@ -41,9 +41,11 @@ add_library(
   src/kernel_out_lval.cpp
   src/clocking_runtime.cpp
   src/kernel_clocking_arrays.cpp
+  src/kernel_fixed_array_ref.cpp
   src/kernel_expr_event_waiters.cpp
   src/kernel_expr.cpp
   src/kernel_expr_4state.cpp
+  src/kernel_expr_type_infer.cpp
   src/kernel_expr_inside_container.cpp
   src/kernel_expr_sysfunc.cpp
   src/kernel_rnm.cpp

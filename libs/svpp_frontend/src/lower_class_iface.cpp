@@ -572,23 +572,28 @@ void Lowerer::LowerSubprogramSignature(const PendingSubprogram& ps, ir::SimSubpr
       ad = ir::ArgDir::kInout;
     else if (arg.dir == lang::PortDir::kRef)
       ad = ir::ArgDir::kRef;
-    const bool hvl_handle_w =
-        IsScalarHandleHvlKind(sm.hvl_kind) || sm.hvl_kind == ir::HvlKind::kString ||
-        (ad == ir::ArgDir::kRef && sm.hvl_kind != ir::HvlKind::kNone);
     ir::SubprogramArgMeta arg_meta{
         .name = arg.name,
         .dir = ad,
         .is_const = arg.is_const,
         .local_slot = slot,
-        .width = hvl_handle_w ? 64u : art.width,
-        .is_signed = hvl_handle_w ? false : art.is_signed,
-        .four_state = hvl_handle_w ? false : art.four_state,
+        .width = art.width,
+        .is_signed = art.is_signed,
+        .four_state = art.four_state,
         .is_real = is_real_arg,
         .is_shortreal = is_real_arg && (arg.type.is_shortreal || art.is_shortreal),
     };
     PopulateDpiArgMeta(
         arg, art, LookupTypedefUnpackedDims(arg.type, ps.scope_idx),
         [&](const lang::Expr& e) { return EvalStaticI64(e, eval_sidx, &fb); }, arg_meta);
+    const bool hvl_handle_w = (sm.hvl_kind != ir::HvlKind::kNone) &&
+                              (ad == ir::ArgDir::kRef ||
+                               (arg_meta.dpi_fixed_dims.empty() && !arg_meta.is_open_array));
+    if (hvl_handle_w) {
+      arg_meta.width = 64u;
+      arg_meta.is_signed = false;
+      arg_meta.four_state = false;
+    }
     ir_sub.args.push_back(std::move(arg_meta));
   }
 }

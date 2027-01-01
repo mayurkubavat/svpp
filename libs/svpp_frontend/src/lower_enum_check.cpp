@@ -118,7 +118,7 @@ Status Lowerer::BindBlockLocalTypedefs(std::span<const std::unique_ptr<lang::Typ
               lang::ResolvedUnpackedDim{.kind = ud.kind, .assoc_key_type = ud.assoc_key_type});
         } else if (ud.kind == lang::RangeDim::Kind::kSize && ud.msb != nullptr) {
           if (const auto n = EvalStaticI64(*ud.msb, eval_sidx, fb); n.has_value() && *n > 0) {
-            const auto cnt = static_cast<uint32_t>(std::min<int64_t>(*n, 1'048'576));
+            const auto cnt = static_cast<uint32_t>(std::min<int64_t>(*n, 67'108'864));
             td_udims.push_back(lang::ResolvedUnpackedDim{
                 .kind = ud.kind, .left = 0, .right = static_cast<int32_t>(cnt - 1u), .count = cnt});
           }
@@ -130,7 +130,7 @@ Status Lowerer::BindBlockLocalTypedefs(std::span<const std::unique_ptr<lang::Typ
             const uint64_t diff = (*l >= *r)
                                       ? (static_cast<uint64_t>(*l) - static_cast<uint64_t>(*r))
                                       : (static_cast<uint64_t>(*r) - static_cast<uint64_t>(*l));
-            const auto cnt = static_cast<uint32_t>(std::min<uint64_t>(diff, 1'048'575u) + 1u);
+            const auto cnt = static_cast<uint32_t>(std::min<uint64_t>(diff, 67'108'863u) + 1u);
             td_udims.push_back(lang::ResolvedUnpackedDim{.kind = ud.kind,
                                                          .left = static_cast<int32_t>(*l),
                                                          .right = static_cast<int32_t>(*r),

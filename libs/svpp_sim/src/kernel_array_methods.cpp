@@ -638,6 +638,12 @@ void Kernel::Impl::WriteContainerHandleToSimArray(const ir::SimDesign& design, S
         (raw_ek == ir::HvlKind::kQueue || raw_ek == ir::HvlKind::kDynArray)
             ? raw_ek
             : ir::HvlKind::kDynArray;
+    const std::vector<uint32_t> src_offs =
+        (q != nullptr) ? q->elem_handle_offsets
+                       : (da != nullptr ? da->elem_handle_offsets : std::vector<uint32_t>{});
+    const std::vector<ir::HvlKind> src_kinds =
+        (q != nullptr) ? q->elem_handle_kinds
+                       : (da != nullptr ? da->elem_handle_kinds : std::vector<ir::HvlKind>{});
     // Snapshot elements before any `CloneContainerIfNeeded` that may grow `hvl_heap`.
     std::vector<HvlValue> snap;
     snap.reserve(count);
@@ -647,11 +653,19 @@ void Kernel::Impl::WriteContainerHandleToSimArray(const ir::SimDesign& design, S
     for (uint32_t i = 0u; i < count; ++i) {
       const uint32_t lin = lin_prefix * arr.dims[d].count + i;
       if (is_leaf) {
-        Logic4 val = leaf_is_container
-                         ? CloneContainerIfNeeded(arr.hvl_elem_kind, raw_ek, snap[i].bits)
-                         : ResizeForAssign(snap[i].bits, arr.elem_width, arr.elem_signed);
-        if (!leaf_is_container && !arr.elem_four_state) {
-          val = val.ToTwoState();
+        Logic4 val;
+        if (arr.hvl_elem_kind == ir::HvlKind::kString && snap[i].is_string) {
+          val = Logic4::FromU64(64u, InternLocalString(snap[i].str), false);
+        } else if (leaf_is_container) {
+          val = CloneContainerIfNeeded(arr.hvl_elem_kind, raw_ek, snap[i].bits);
+        } else {
+          val = ResizeForAssign(snap[i].bits, arr.elem_width, arr.elem_signed);
+          if (!arr.elem_four_state) {
+            val = val.ToTwoState();
+          }
+          if (arr.hvl_elem_kind == ir::HvlKind::kNone && !src_kinds.empty() && !src_offs.empty()) {
+            val = CloneEmbeddedStructContainers(val, src_offs, src_kinds);
+          }
         }
         CommitArrayWrite(state, ra, lin, val);
       } else {
@@ -724,6 +738,12 @@ void Kernel::Impl::ScheduleNbaContainerToSimArray(const ir::SimDesign& design,
         (raw_ek == ir::HvlKind::kQueue || raw_ek == ir::HvlKind::kDynArray)
             ? raw_ek
             : ir::HvlKind::kDynArray;
+    const std::vector<uint32_t> src_offs =
+        (q != nullptr) ? q->elem_handle_offsets
+                       : (da != nullptr ? da->elem_handle_offsets : std::vector<uint32_t>{});
+    const std::vector<ir::HvlKind> src_kinds =
+        (q != nullptr) ? q->elem_handle_kinds
+                       : (da != nullptr ? da->elem_handle_kinds : std::vector<ir::HvlKind>{});
     std::vector<HvlValue> snap;
     snap.reserve(count);
     for (uint32_t i = 0u; i < count; ++i) {
@@ -732,11 +752,19 @@ void Kernel::Impl::ScheduleNbaContainerToSimArray(const ir::SimDesign& design,
     for (uint32_t i = 0u; i < count; ++i) {
       const uint32_t lin = lin_prefix * arr.dims[d].count + i;
       if (is_leaf) {
-        Logic4 val = leaf_is_container
-                         ? CloneContainerIfNeeded(arr.hvl_elem_kind, raw_ek, snap[i].bits)
-                         : ResizeForAssign(snap[i].bits, arr.elem_width, arr.elem_signed);
-        if (!leaf_is_container && !arr.elem_four_state) {
-          val = val.ToTwoState();
+        Logic4 val;
+        if (arr.hvl_elem_kind == ir::HvlKind::kString && snap[i].is_string) {
+          val = Logic4::FromU64(64u, InternLocalString(snap[i].str), false);
+        } else if (leaf_is_container) {
+          val = CloneContainerIfNeeded(arr.hvl_elem_kind, raw_ek, snap[i].bits);
+        } else {
+          val = ResizeForAssign(snap[i].bits, arr.elem_width, arr.elem_signed);
+          if (!arr.elem_four_state) {
+            val = val.ToTwoState();
+          }
+          if (arr.hvl_elem_kind == ir::HvlKind::kNone && !src_kinds.empty() && !src_offs.empty()) {
+            val = CloneEmbeddedStructContainers(val, src_offs, src_kinds);
+          }
         }
         if (xprop_overlay_ != nullptr) {
           RecordXPropOverlayArrWrite(design, state, ra, lin, val, std::nullopt, 0u, true);

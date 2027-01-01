@@ -533,14 +533,53 @@ Result<ir::IrStmtPtr> Lowerer::LowerExprAsStmt(const lang::Expr& expr, std::opti
               res_cls(*bcdef, rm->member);
             else if (const auto ts = ResolveHierarchicalScopeTarget(*rm->base, sidx, fb))
               res_scope(*ts, rm->member);
+            if (!resolved) {
+              if (const auto chain = TryResolveStructMemberChain(*root_e, sidx, fb);
+                  chain.has_value() && chain->leaf_field != nullptr) {
+                resolved = true;
+                const lang::ResolvedStructField& lf = *chain->leaf_field;
+                total_udims = lf.unpacked_dims.size();
+                if (total_udims >= idx_depth + 1u &&
+                    (!lf.sub_fields.empty() || (lf.is_packed && !lf.packed_dims.empty()) ||
+                     total_udims > idx_depth + 1u)) {
+                  lang::ResolvedType elem_rt;
+                  elem_rt.kind =
+                      lf.is_string
+                          ? lang::BaseTypeKind::kString
+                          : (lf.is_real
+                                 ? lang::BaseTypeKind::kReal
+                                 : (lf.is_union
+                                        ? lang::BaseTypeKind::kUnionPacked
+                                        : (!lf.sub_fields.empty() ? lang::BaseTypeKind::kStructPacked
+                                                                  : lang::BaseTypeKind::kLogic)));
+                  elem_rt.width = (lf.packed_elem_width > 0u) ? lf.packed_elem_width : lf.width;
+                  elem_rt.is_signed = lf.is_signed;
+                  elem_rt.is_packed = lf.is_packed;
+                  elem_rt.four_state = lf.four_state;
+                  elem_rt.is_union = lf.is_union;
+                  elem_rt.packed_elem_width = lf.packed_elem_width;
+                  elem_rt.packed_dims = lf.packed_dims;
+                  elem_rt.struct_fields = lf.sub_fields;
+                  if (total_udims > idx_depth + 1u) {
+                    elem_rt.unpacked_dims.assign(
+                        lf.unpacked_dims.begin() + static_cast<std::ptrdiff_t>(idx_depth + 1u),
+                        lf.unpacked_dims.end());
+                  }
+                  owned_q_hint = std::move(elem_rt);
+                  q_elem_hint = &(*owned_q_hint);
+                }
+              }
+            }
           }
-          if (const lang::ResolvedType* rh =
-                  resolved ? ((struct_rt && total_udims == idx_depth + 1u) ? struct_rt : nullptr)
-                           : InferBaseStructType(*mem->base, sidx, fb)) {
-            if (!owned_q_hint || rh != &(*owned_q_hint))
-              owned_q_hint = *rh;
-            owned_q_hint->unpacked_dims.clear();
-            q_elem_hint = &(*owned_q_hint);
+          if (q_elem_hint == nullptr) {
+            if (const lang::ResolvedType* rh =
+                    resolved ? ((struct_rt && total_udims == idx_depth + 1u) ? struct_rt : nullptr)
+                             : InferBaseStructType(*mem->base, sidx, fb)) {
+              if (!owned_q_hint || rh != &(*owned_q_hint))
+                owned_q_hint = *rh;
+              owned_q_hint->unpacked_dims.clear();
+              q_elem_hint = &(*owned_q_hint);
+            }
           }
         }
         SVPP_RETURN_IF_ERROR(method_sub_id && *method_sub_id < design_.subprograms.size()

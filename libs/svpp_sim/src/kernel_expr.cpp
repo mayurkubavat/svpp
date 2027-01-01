@@ -329,19 +329,20 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                       : sg;
             return scalar(EvalBinary(node.op, l.logic.Resize(eff_w, eff_sg), r.logic));
           }
-          const bool any_dyn =
-              ExprHasDynamicTypedLeaf(*node.lhs) || ExprHasDynamicTypedLeaf(*node.rhs);
+          const bool dyn_l = ExprHasDynamicTypedLeaf(*node.lhs), dyn_r = ExprHasDynamicTypedLeaf(*node.rhs);
+          const bool any_dyn = dyn_l || dyn_r;
           const ExprTypeInfo li = InferExprTypeInfo(design, *node.lhs, locals);
           const ExprTypeInfo ri = InferExprTypeInfo(design, *node.rhs, locals);
           const uint32_t w = is_cmp ? std::max(li.width, ri.width)
                                     : std::max({ctx_width.value_or(0u), li.width, ri.width});
           const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
                                  : ctx_signed.value_or(li.is_signed && ri.is_signed);
-          const std::optional<bool> prop_sg =
-              (any_dyn && sg) ? std::nullopt : std::optional<bool>(sg);
-          const EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth, w, prop_sg);
-          const EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth, w, prop_sg);
-          const uint32_t eff_w_dyn = std::max({w, l.logic.Width(), r.logic.Width()});
+          const std::optional<bool> prop_sg = (any_dyn && sg) ? std::nullopt : std::optional<bool>(sg);
+          EvalVal l = EvalExpr(design, state, *node.lhs, locals, now, rec_depth, w, prop_sg);
+          EvalVal r = EvalExpr(design, state, *node.rhs, locals, now, rec_depth, w, prop_sg);
+          uint32_t eff_w_dyn = std::max({w, l.logic.Width(), r.logic.Width()});
+          if (any_dyn) AdjustDynamicUnsizedFillPair(*node.lhs, *node.rhs, dyn_l, dyn_r,
+                                                    is_cmp ? 0u : ctx_width.value_or(0u), l, r, eff_w_dyn);
           const bool eff_sg_dyn =
               any_dyn ? (is_cmp ? (l.logic.IsSigned() && r.logic.IsSigned())
                                 : ((ctx_signed.has_value() && !*ctx_signed)
@@ -423,14 +424,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
                                    r.logic.Resize(eff_w_dyn, eff_sg_dyn)));
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
           const EvalVal c = EvalExpr(design, state, *node.cond, locals, now, rec_depth);
-          const bool any_dyn =
-              ExprHasDynamicTypedLeaf(*node.then_expr) || ExprHasDynamicTypedLeaf(*node.else_expr);
+          const bool dyn_t = ExprHasDynamicTypedLeaf(*node.then_expr), dyn_e = ExprHasDynamicTypedLeaf(*node.else_expr);
+          const bool any_dyn = dyn_t || dyn_e;
           const ExprTypeInfo ti = InferExprTypeInfo(design, *node.then_expr, locals);
           const ExprTypeInfo ei = InferExprTypeInfo(design, *node.else_expr, locals);
           const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
           const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
-          const std::optional<bool> prop_sg =
-              (any_dyn && sg) ? std::nullopt : std::optional<bool>(sg);
+          const std::optional<bool> prop_sg = (any_dyn && sg) ? std::nullopt : std::optional<bool>(sg);
           if (c.logic.IsTrue() || c.logic.IsKnown()) {
             const bool cond_true = c.logic.IsTrue();
             if (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr) {
@@ -452,15 +452,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
             }
             return res;
           }
-          const EvalVal tv =
-              EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, w, prop_sg);
-          const EvalVal ev =
-              EvalExpr(design, state, *node.else_expr, locals, now, rec_depth, w, prop_sg);
+          EvalVal tv = EvalExpr(design, state, *node.then_expr, locals, now, rec_depth, w, prop_sg);
+          EvalVal ev = EvalExpr(design, state, *node.else_expr, locals, now, rec_depth, w, prop_sg);
           const std::optional<ir::HvlKind> merged_hk =
               (tv.runtime_hvl_kind.has_value() && tv.runtime_hvl_kind == ev.runtime_hvl_kind)
-                  ? tv.runtime_hvl_kind
-                  : std::nullopt;
-          const uint32_t eff_w = std::max({w, tv.logic.Width(), ev.logic.Width()});
+                  ? tv.runtime_hvl_kind : std::nullopt;
+          uint32_t eff_w = std::max({w, tv.logic.Width(), ev.logic.Width()});
+          if (any_dyn) AdjustDynamicUnsizedFillPair(*node.then_expr, *node.else_expr, dyn_t, dyn_e,
+                                                    ctx_width.value_or(0u), tv, ev, eff_w);
           const bool eff_sg = any_dyn ? ((ctx_signed.has_value() && !*ctx_signed)
                                              ? false
                                              : (tv.logic.IsSigned() && ev.logic.IsSigned()))

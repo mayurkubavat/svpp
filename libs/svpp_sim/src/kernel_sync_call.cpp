@@ -74,8 +74,9 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
         }
       }
     }
+    const uint32_t arg_ctx_w = (shk != ir::HvlKind::kNone) ? 64u : am.width;
     const auto av =
-        self.EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1u, am.width);
+        self.EvalExpr(design, state, *args[i], caller_locals, now, rec_depth + 1u, arg_ctx_w);
     if (self.ShouldHaltExecution())
       return false;
     if (slot >= flocs.size())

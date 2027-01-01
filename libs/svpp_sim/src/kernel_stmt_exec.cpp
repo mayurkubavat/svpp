@@ -402,8 +402,12 @@ Status Kernel::Impl::StepProceduralStmt(const ir::SimDesign& design, StateBuffer
                       }
                     }
                   }
+                  const uint32_t arg_ctx_w =
+                      (slot < sub.locals.size() && sub.locals[slot].hvl_kind != ir::HvlKind::kNone)
+                          ? 64u
+                          : sub.args[i].width;
                   const EvalVal av = EvalExpr(design, state, *node.args[i],
-                                              procs[pid.Index()].locals, now, 0, sub.args[i].width);
+                                              procs[pid.Index()].locals, now, 0, arg_ctx_w);
                   if (slot < sub.locals.size() &&
                       sub.locals[slot].hvl_kind == ir::HvlKind::kString) {
                     callee_locals[slot] = Logic4::FromU64(64, InternLocalString(av.str), false);

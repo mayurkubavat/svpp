@@ -747,21 +747,26 @@ Result<Logic4> Lowerer::EvalStaticLogicRealIp(const lang::Expr& e, size_t sidx,
   }
   if (const auto* ix = std::get_if<lang::IndexExpr>(&e.node);
       ix != nullptr && ix->base != nullptr && ix->index != nullptr) {
-    if (const auto* bid = std::get_if<lang::IdentExpr>(&ix->base->node); bid != nullptr) {
-      struct IdxCtx {
-        const Lowerer* self;
-        size_t sidx;
-        const LocalFrameBuilder* fb;
-      };
-      const IdxCtx ictx{this, sidx, fb};
-      auto cb = +[](const void* p, const lang::Expr& ex) {
-        const auto* c = static_cast<const IdxCtx*>(p);
-        return c->self->EvalStaticI64(ex, c->sidx, c->fb);
-      };
-      if (auto lelem = TryEvalLocalArrayParamElem(fb, *bid, *ix->index, &ictx, cb))
-        return std::move(*lelem);
-      if (auto elem = TryEvalConstArrayElem(*bid, *ix->index, sidx, fb))
-        return std::move(*elem);
+    std::vector<const lang::Expr*> cidxs;
+    const lang::Expr* croot = &e;
+    while (const auto* nix = std::get_if<lang::IndexExpr>(&croot->node)) {
+      if (!nix->base || !nix->index) { cidxs.clear(); break; }
+      cidxs.push_back(nix->index.get()), croot = nix->base.get();
+    }
+    std::ranges::reverse(cidxs);
+    if (const auto* bid = !cidxs.empty() ? std::get_if<lang::IdentExpr>(&croot->node) : nullptr) {
+      if (cidxs.size() == 1u) {
+        struct IdxCtx { const Lowerer* self; size_t sidx; const LocalFrameBuilder* fb; };
+        const IdxCtx ictx{this, sidx, fb};
+        auto cb = +[](const void* p, const lang::Expr& ex) {
+          const auto* c = static_cast<const IdxCtx*>(p);
+          return c->self->EvalStaticI64(ex, c->sidx, c->fb);
+        };
+        if (auto lelem = TryEvalLocalArrayParamElem(fb, *bid, *cidxs[0], &ictx, cb)) return std::move(*lelem);
+        if (auto elem = TryEvalConstArrayElem(*bid, *cidxs[0], sidx, fb)) return std::move(*elem);
+      } else if (auto nd_elem = TryEvalConstArrayElemNd(*croot, cidxs, sidx, fb)) {
+        return std::move(*nd_elem);
+      }
     }
     if (auto base_lv = EvalStaticLogic(*ix->base, sidx, fb); base_lv.has_value()) {
       if (auto idx_v = EvalStaticI64(*ix->index, sidx, fb); idx_v.has_value()) {
