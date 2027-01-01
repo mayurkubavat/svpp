@@ -562,6 +562,9 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
       dst = updated;
       if (&dst != &locals[cap.slot]) {
         locals[cap.slot] = std::move(updated);
+        if (!expr_waiters_by_obj_field_.empty()) {
+          NotifyLocalCellChanged((*current_shared_cells_)[cap.slot]);
+        }
       }
       return;
     }
@@ -601,6 +604,9 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
             dst = nv;
             if (&dst != &locals[slot]) {
               locals[slot] = std::move(nv);
+              if (!expr_waiters_by_obj_field_.empty()) {
+                NotifyLocalCellChanged((*current_shared_cells_)[slot]);
+              }
             }
           }
         }
@@ -617,8 +623,10 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
           if (auto* obj = hvl_heap.GetObject(ObjectId(cap.handle)); obj) {
             const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
             if (const auto fit = cdef.field_index.find(of->field_name);
-                fit != cdef.field_index.end() && pos < obj->fields[fit->second].str.size())
+                fit != cdef.field_index.end() && pos < obj->fields[fit->second].str.size()) {
               obj->fields[fit->second].str[pos] = static_cast<char>(ch);
+              NotifyObjFieldChanged(cap.handle, static_cast<uint32_t>(fit->second));
+            }
           }
         }
       }
@@ -692,7 +700,8 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
             if (!fm.four_state) {
               updated = updated.ToTwoState();
             }
-            obj->fields[fit->second] = HvlValue::FromLogic(updated);
+            SetObjFieldAndNotify(cap.handle, static_cast<uint32_t>(fit->second),
+                                 HvlValue::FromLogic(std::move(updated)));
           } else {
             Logic4 fval =
                 rhs_str.has_value()
@@ -708,11 +717,9 @@ void Kernel::Impl::CommitCapturedOutTarget(const ir::SimDesign& design, StateBuf
               fval = CloneEmbeddedStructContainers(fval, fm.embedded_handle_offsets,
                                                    fm.embedded_handle_kinds);
             }
-            if (auto* obj2 = hvl_heap.GetObject(ObjectId(cap.handle)); obj2 != nullptr) {
-              obj2->fields[fit->second] = rhs_str.has_value()
-                                              ? HvlValue::FromString(std::string(*rhs_str))
-                                              : HvlValue::FromLogic(fval);
-            }
+            SetObjFieldAndNotify(cap.handle, static_cast<uint32_t>(fit->second),
+                                 rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                                     : HvlValue::FromLogic(std::move(fval)));
           }
         } else if (const auto sfit = cdef.static_fields.find(target->field_name);
                    sfit != cdef.static_fields.end()) {

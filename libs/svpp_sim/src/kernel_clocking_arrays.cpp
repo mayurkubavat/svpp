@@ -109,6 +109,8 @@ void Kernel::Impl::InitClockingArrayRuntime(const ir::SimDesign& design) {
   expr_waiters_by_sig_.assign(design.signals.size(), {});
   expr_waiters_by_arr_.assign(design.arrays.size(), {});
   expr_waiters_by_clocking_.assign(design.clockings.size(), {});
+  expr_waiters_by_obj_field_.clear();
+  proc_waiting_obj_field_keys_.clear();
   expr_event_waiters_always_poll_.clear();
 
   for (size_t si = 0u; si < design.scopes.size(); ++si) {
@@ -149,6 +151,8 @@ void Kernel::Impl::ResetClockingArrayRuntimeOnRestore() {
   for (auto& v : expr_waiters_by_sig_) v.clear();
   for (auto& v : expr_waiters_by_arr_) v.clear();
   for (auto& v : expr_waiters_by_clocking_) v.clear();
+  expr_waiters_by_obj_field_.clear();
+  proc_waiting_obj_field_keys_.clear();
   expr_event_waiters_always_poll_.clear();
   for (ClockingArrHistory& entry : tracked_clocking_arr_history) entry.entries.clear();
 }
@@ -576,217 +580,6 @@ bool Kernel::Impl::TryScheduleIntraCycleVifArrayDrive(
       .clk_sig = cb.clock_sig, .clk_edge = cb.clock_edge, .clk_iff = cb.iff_expr.get(),
       .remaining_cycles = cycles, .output_skew = oskew, .writes = std::move(writes)});
   return true;
-}
-
-// =============================================================================
-// General Expression & Bit-Select Event Waiters (IEEE 1800-2023 §9.4.2)
-// =============================================================================
-
-void Kernel::Impl::IndexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
-                                        std::shared_ptr<ExprEventWaiter> w,
-                                        const std::vector<Logic4>& locals, uint64_t now) {
-  if (!w || !w->proc.IsValid() || w->proc.Index() >= procs.size() || w->expr == nullptr) return;
-  const ProcessId pid = w->proc;
-  std::vector<SignalId> dep_sigs;
-  std::vector<ArrayId> dep_arrs;
-  std::vector<uint32_t> dep_cbs;
-  bool need_always_poll = false;
-  auto add_sig = [&](SignalId s) {
-    const SignalId rs = ResolveActiveSignal(s);
-    if (rs.IsValid() && rs.Index() < expr_waiters_by_sig_.size() &&
-        std::ranges::find(dep_sigs, rs) == dep_sigs.end())
-      dep_sigs.push_back(rs);
-  };
-  auto add_arr = [&](ArrayId a) {
-    const ArrayId ra = ResolveActiveArray(a);
-    if (ra.IsValid() && ra.Index() < expr_waiters_by_arr_.size() &&
-        std::ranges::find(dep_arrs, ra) == dep_arrs.end())
-      dep_arrs.push_back(ra);
-  };
-  auto add_cb = [&](uint32_t ci) {
-    if (ci < expr_waiters_by_clocking_.size() && std::ranges::find(dep_cbs, ci) == dep_cbs.end())
-      dep_cbs.push_back(ci);
-  };
-  auto collect = [&](auto&& self, const ir::IrExpr* e) -> void {
-    if (e == nullptr) return;
-    std::visit(
-        [&](const auto& nd) {
-          using T = std::decay_t<decltype(nd)>;
-          if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-            add_sig(nd.signal);
-          } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
-            add_arr(nd.array);
-            for (const auto& ix : nd.indices) self(self, ix.get());
-          } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-            self(self, nd.base.get());
-            self(self, nd.lsb_expr.get());
-          } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr> ||
-                               std::is_same_v<T, ir::CastIrExpr>) {
-            self(self, nd.operand.get());
-          } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
-            self(self, nd.lhs.get());
-            self(self, nd.rhs.get());
-          } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-            self(self, nd.cond.get());
-            self(self, nd.then_expr.get());
-            self(self, nd.else_expr.get());
-          } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
-            for (const auto& p : nd.parts) self(self, p.get());
-          } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
-            self(self, nd.dyn_count.get());
-            for (const auto& p : nd.parts) self(self, p.get());
-          } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
-            self(self, nd.value.get());
-            for (const auto& r : nd.ranges) { self(self, r.low.get()); self(self, r.high.get()); }
-          } else if constexpr (std::is_same_v<T, ir::ObjFieldReadIrExpr>) {
-            self(self, nd.obj_expr.get());
-            if (!nd.clocking_name.empty() && nd.clocking_name != "$vif_arr") {
-              bool bound_cb = false;
-              if (nd.obj_expr != nullptr) {
-                if (const auto* sh = std::get_if<ir::ScopeHandleIrExpr>(&nd.obj_expr->node)) {
-                  if (const auto cb_opt = LookupScopeClocking(sh->interface_scope, nd.clocking_name)) {
-                    add_cb(*cb_opt);
-                    bound_cb = true;
-                  }
-                }
-              }
-              if (!bound_cb) {
-                for (uint32_t ci = 0u; ci < design.clockings.size(); ++ci) {
-                  if (design.clockings[ci].name == nd.clocking_name) {
-                    add_cb(ci);
-                    bound_cb = true;
-                  }
-                }
-              }
-              if (!bound_cb) need_always_poll = true;
-            } else if (nd.obj_expr != nullptr) {
-              const EvalVal b = EvalExpr(design, state, *nd.obj_expr, locals, now, 0);
-              const auto rh = static_cast<uint32_t>(b.logic.ToU64().value_or(0));
-              const ir::HvlKind rk = ResolveReceiverHvlKind(design, b, *nd.obj_expr);
-              if ((std::holds_alternative<ir::ScopeHandleIrExpr>(nd.obj_expr->node) ||
-                   rk == ir::HvlKind::kVirtualInterface) &&
-                  rh > 0u && (rh - 1u) < design.scopes.size()) {
-                const ScopeId sc(rh - 1u);
-                if (const SignalId sid = LookupScopeSignal(sc, nd.field_name); sid.IsValid())
-                  add_sig(sid);
-                else if (const ArrayId aid = LookupScopeArray(sc, nd.field_name); aid.IsValid())
-                  add_arr(aid);
-                else
-                  need_always_poll = true;
-              } else {
-                need_always_poll = true;
-              }
-            }
-          } else if constexpr (std::is_same_v<T, ir::HvlIndexReadIrExpr>) {
-            if (nd.handle_sig.IsValid()) add_sig(nd.handle_sig);
-            self(self, nd.handle_expr.get());
-            self(self, nd.key_expr.get());
-            const ir::IrExpr* root = nd.handle_expr.get();
-            while (root != nullptr) {
-              if (const auto* hi = std::get_if<ir::HvlIndexReadIrExpr>(&root->node))
-                root = hi->handle_expr.get();
-              else
-                break;
-            }
-            const auto* rof = root ? std::get_if<ir::ObjFieldReadIrExpr>(&root->node) : nullptr;
-            if (nd.kind != ir::HvlKind::kFixedArrayRef &&
-                !(rof != nullptr && !rof->clocking_name.empty()))
-              need_always_poll = true;
-          } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
-            if (!procs[pid.Index()].shared_local_cells.empty() ||
-                ActiveRefBindingsForProc(pid) != nullptr)
-              need_always_poll = true;
-          } else if constexpr (std::is_same_v<T, ir::ConstExpr> ||
-                               std::is_same_v<T, ir::StringConstExpr> ||
-                               std::is_same_v<T, ir::ScopeHandleIrExpr>) {
-          } else {
-            need_always_poll = true;
-          }
-        },
-        e->node);
-  };
-  collect(collect, w->expr);
-
-  auto push_waiter = [&](std::vector<std::shared_ptr<ExprEventWaiter>>& vec) {
-    if (vec.size() >= 8u && vec.size() == vec.capacity()) {
-      std::erase_if(vec, [&](const std::shared_ptr<ExprEventWaiter>& ew) {
-        return !ew || !ew->proc.IsValid() || ew->proc.Index() >= procs.size() ||
-               procs[ew->proc.Index()].wait_gen != ew->wait_gen ||
-               !procs[ew->proc.Index()].IsBlockedOn(ProcWaitKind::kEvent);
-      });
-    }
-    vec.push_back(w);
-  };
-  for (SignalId s : dep_sigs) {
-    push_waiter(expr_waiters_by_sig_[s.Index()]);
-    SetSignalHookFlag(s, kHookDynamicWaiterOrAssignForce);
-  }
-  for (ArrayId a : dep_arrs) push_waiter(expr_waiters_by_arr_[a.Index()]);
-  for (uint32_t ci : dep_cbs) push_waiter(expr_waiters_by_clocking_[ci]);
-  if (need_always_poll || (dep_sigs.empty() && dep_arrs.empty() && dep_cbs.empty())) {
-    expr_event_waiters_always_poll_.push_back(std::move(w));
-  }
-}
-
-void Kernel::Impl::RegisterExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
-                                           ProcessId pid, const ir::DynamicSensitivity& dev,
-                                           const std::vector<Logic4>& locals, uint64_t now) {
-  if (!pid.IsValid() || pid.Index() >= procs.size() || dev.target_expr == nullptr) return;
-  const EvalVal init = EvalExpr(design, state, *dev.target_expr, locals, now, 0);
-  auto w = std::make_shared<ExprEventWaiter>(ExprEventWaiter{
-      .proc = pid, .wait_gen = procs[pid.Index()].wait_gen, .expr = dev.target_expr.get(),
-      .edge = dev.edge, .iff_expr = dev.iff_expr.get(), .prev_val = init.logic,
-      .prev_str = init.str, .prev_is_string = init.is_string});
-  IndexExprEventWaiter(design, state, std::move(w), locals, now);
-}
-
-bool Kernel::Impl::CheckExprEventWaiterVec(const ir::SimDesign& design, const StateBuffer& state,
-                                           uint64_t now,
-                                           std::vector<std::shared_ptr<ExprEventWaiter>>& vec) {
-  if (vec.empty()) return false;
-  auto snap = std::move(vec);
-  vec.clear();
-  std::vector<std::shared_ptr<ExprEventWaiter>> rem;
-  rem.reserve(snap.size());
-  bool any_woke = false;
-  for (auto& w : snap) {
-    if (!w || !w->proc.IsValid() || w->proc.Index() >= procs.size() ||
-        procs[w->proc.Index()].wait_gen != w->wait_gen ||
-        !procs[w->proc.Index()].IsBlockedOn(ProcWaitKind::kEvent)) continue;
-    if (EvalOneExprEventWaiter(design, state, *w, now)) {
-      any_woke = true;
-    } else if (w->proc.Index() < procs.size() && procs[w->proc.Index()].wait_gen == w->wait_gen &&
-               procs[w->proc.Index()].IsBlockedOn(ProcWaitKind::kEvent)) {
-      rem.push_back(std::move(w));
-    }
-  }
-  for (auto& added : vec) rem.push_back(std::move(added));
-  vec = std::move(rem);
-  return any_woke;
-}
-
-void Kernel::Impl::CheckExprEventWaitersForSignal(SignalId sig) {
-  if (owner_kernel_ && sig.IsValid() && sig.Index() < expr_waiters_by_sig_.size())
-    (void)CheckExprEventWaiterVec(owner_kernel_->design_, owner_kernel_->state_,
-                                  owner_kernel_->now_, expr_waiters_by_sig_[sig.Index()]);
-}
-
-void Kernel::Impl::CheckExprEventWaitersForArray(ArrayId arr) {
-  if (owner_kernel_ && arr.IsValid() && arr.Index() < expr_waiters_by_arr_.size())
-    (void)CheckExprEventWaiterVec(owner_kernel_->design_, owner_kernel_->state_,
-                                  owner_kernel_->now_, expr_waiters_by_arr_[arr.Index()]);
-}
-
-void Kernel::Impl::CheckExprEventWaitersForClocking(uint32_t cb_idx) {
-  if (owner_kernel_ && cb_idx < expr_waiters_by_clocking_.size() &&
-      !expr_waiters_by_clocking_[cb_idx].empty())
-    (void)CheckExprEventWaiterVec(owner_kernel_->design_, owner_kernel_->state_,
-                                  owner_kernel_->now_, expr_waiters_by_clocking_[cb_idx]);
-}
-
-bool Kernel::Impl::PollAlwaysExprEventWaiters(const ir::SimDesign& design, const StateBuffer& state,
-                                              uint64_t now) {
-  return CheckExprEventWaiterVec(design, state, now, expr_event_waiters_always_poll_);
 }
 
 }  // namespace svpp::sim

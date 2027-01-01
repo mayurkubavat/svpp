@@ -1269,11 +1269,39 @@ endmodule
   ASSERT_EQ(compat_rand_seed_cfg.exit_code, 0) << compat_rand_seed_cfg.output;
   EXPECT_EQ(compat_rand_seed_cfg.output, cli_run.output);
 
-  // Numeric seed alone activates deterministic random init with that seed.
-  const auto compat_seed_only =
-      RunSvpp({"+vcs+initreg+42", "+vcs+initreg+config+" + cfg_path.string(), sv_path.string()});
+  // Numeric seed alone (without a config file) activates deterministic random init with that seed.
+  const auto cli_rand_no_cfg =
+      RunSvpp({"--initreg", "random", "--initreg-seed", "42", sv_path.string()});
+  ASSERT_EQ(cli_rand_no_cfg.exit_code, 0) << cli_rand_no_cfg.output;
+  const auto compat_seed_only = RunSvpp({"+vcs+initreg+42", sv_path.string()});
   ASSERT_EQ(compat_seed_only.exit_code, 0) << compat_seed_only.output;
-  EXPECT_EQ(compat_seed_only.output, cli_run.output);
+  EXPECT_EQ(compat_seed_only.output, cli_rand_no_cfg.output);
+
+  // Numeric seed paired with `+vcs+initreg+config+<file>` in EITHER order leaves unmentioned
+  // scopes at `kNone` (X) while initializing mentioned scopes with that seed.
+  const auto scoped_cfg = dir / "scoped_dut_random.cfg";
+  {
+    std::ofstream out(scoped_cfg);
+    out << "module dut_blk random\n";
+  }
+  const auto compat_seed_then_cfg = RunSvpp(
+      {"+vcs+initreg+42", "+vcs+initreg+config+" + scoped_cfg.string(), sv_path.string()});
+  ASSERT_EQ(compat_seed_then_cfg.exit_code, 0) << compat_seed_then_cfg.output;
+  EXPECT_EQ(compat_seed_then_cfg.output, cli_run.output);
+
+  const auto compat_cfg_then_seed = RunSvpp(
+      {"+vcs+initreg+config+" + scoped_cfg.string(), "+vcs+initreg+42", sv_path.string()});
+  ASSERT_EQ(compat_cfg_then_seed.exit_code, 0) << compat_cfg_then_seed.output;
+  EXPECT_EQ(compat_cfg_then_seed.output, cli_run.output);
+
+  // With `cfg_path` (which only excludes `tb_probe` and has no `default` rule), pairing a numeric
+  // seed + config without an explicit mode leaves unmentioned `dut_blk` at X (`kNone`).
+  const auto compat_unmentioned_x =
+      RunSvpp({"+vcs+initreg+42", "+vcs+initreg+config+" + cfg_path.string(), sv_path.string()});
+  ASSERT_EQ(compat_unmentioned_x.exit_code, 0) << compat_unmentioned_x.output;
+  EXPECT_NE(compat_unmentioned_x.output.find("UNK=1,1,1,1 KEEP=a5|zzzzzzzz PROBE_UNK=1\n"),
+            std::string::npos)
+      << compat_unmentioned_x.output;
 
   // Compat aliases inside `-f` filelist work identically.
   const auto fl_path = dir / "initreg.f";

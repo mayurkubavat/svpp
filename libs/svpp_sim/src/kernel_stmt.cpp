@@ -722,6 +722,9 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
     dst = v;
     if (&dst != &locals[lv.slot]) {
       locals[lv.slot] = std::move(v);
+      if (!expr_waiters_by_obj_field_.empty()) {
+        NotifyLocalCellChanged((*current_shared_cells_)[lv.slot]);
+      }
     }
   };
   if (!lv.slice.has_value()) {

@@ -412,11 +412,24 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     Logic4 prev_val = Logic4::Zero(1);
     std::string prev_str;
     bool prev_is_string = false;
+    uint64_t direct_obj_field_key = 0;
+    bool needs_reindex_on_base_change = false;
+    std::vector<uint64_t> registered_obj_fields;
   };
+  [[nodiscard]] static constexpr uint64_t MakeObjFieldWaitKey(uint32_t obj_handle,
+                                                              uint32_t field_idx) noexcept {
+    return (static_cast<uint64_t>(obj_handle) << 32u) | static_cast<uint64_t>(field_idx);
+  }
+  [[nodiscard]] static constexpr uint64_t MakeLocalCellWaitKey(uint32_t cell_id) noexcept {
+    return static_cast<uint64_t>(cell_id);
+  }
   std::vector<std::vector<DynamicWaiter>> dynamic_waiters;
   std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_sig_;
   std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_arr_;
   std::vector<std::vector<std::shared_ptr<ExprEventWaiter>>> expr_waiters_by_clocking_;
+  std::unordered_map<uint64_t, std::vector<std::shared_ptr<ExprEventWaiter>>>
+      expr_waiters_by_obj_field_;
+  std::unordered_map<uint32_t, std::vector<uint64_t>> proc_waiting_obj_field_keys_;
   std::vector<std::shared_ptr<ExprEventWaiter>> expr_event_waiters_always_poll_;
   std::vector<ProcessId> cond_waiters;  ///< Suspended `wait (expr)` processes (IEEE §9.4.3).
   std::vector<std::vector<CondWaiterSub>> cond_waiters_by_sig_;
@@ -1388,6 +1401,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     if (!pr.waiting_signals.empty()) {
       ClearProcessDynamicWaitsAfterWake(pid);
     }
+    if (!proc_waiting_obj_field_keys_.empty()) {
+      UnregisterObjFieldEventWaitersForProc(pid);
+    }
     pr.lifecycle = ProcLifecycle::kReady;
     pr.wait_kind = ProcWaitKind::kNone;
     assert(pr.CheckInvariant());
@@ -1689,11 +1705,33 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   void IndexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
                             std::shared_ptr<ExprEventWaiter> w, const std::vector<Logic4>& locals,
                             uint64_t now);
+  void CollectAndIndexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                                      std::shared_ptr<ExprEventWaiter> w,
+                                      const std::vector<Logic4>& locals, uint64_t now,
+                                      bool reindex_obj_only);
   void ReindexExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state,
                               std::shared_ptr<ExprEventWaiter> w, uint64_t now);
+  void ReindexObjFieldDepsForWaiter(const ir::SimDesign& design, const StateBuffer& state,
+                                    std::shared_ptr<ExprEventWaiter> w, uint64_t now);
   void RegisterExprEventWaiter(const ir::SimDesign& design, const StateBuffer& state, ProcessId pid,
                                const ir::DynamicSensitivity& dev,
                                const std::vector<Logic4>& locals, uint64_t now);
+  void UnregisterObjFieldEventWaitersForProc(ProcessId pid);
+  void NotifyObjFieldKeyChanged(uint64_t key, uint32_t obj_handle, uint32_t field_idx);
+  void NotifyObjFieldChanged(uint32_t obj_handle, uint32_t field_idx);
+  void NotifyLocalCellChanged(uint32_t cell_id);
+  void NotifyObjFieldsChangedAll(ObjectId oid);
+  void SetObjFieldAndNotify(uint32_t obj_handle, uint32_t field_idx, HvlValue val);
+  void SetLocalSlotAndNotify(uint32_t slot, std::vector<Logic4>& locals, Logic4 val) {
+    Logic4& dst = MutLocalSlot(slot, locals);
+    dst = val;
+    if (&dst != &locals[slot]) {
+      locals[slot] = std::move(val);
+      if (!expr_waiters_by_obj_field_.empty()) {
+        NotifyLocalCellChanged((*current_shared_cells_)[slot]);
+      }
+    }
+  }
   void CheckExprEventWaitersForSignal(SignalId sig);
   void CheckExprEventWaitersForArray(ArrayId arr);
   void CheckExprEventWaitersForClocking(uint32_t cb_idx);

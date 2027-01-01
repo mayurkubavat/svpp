@@ -1025,4 +1025,378 @@ TEST(SvppClockingEventsFmtIeeeTest, AliasedAndHierarchicalClockingArrayTargetsAn
   std::filesystem::remove_all(tmp_dir, ec);
 }
 
+// =============================================================================
+// 12. Push-Based `@(obj.field)` & `uvm_event::wait_on()` Event Waiters
+// =============================================================================
+
+TEST(SvppClockingEventsFmtIeeeTest, ObjFieldEventWaiterIntraDeltaGlitchAndUvmEventWaitOn) {
+  constexpr std::string_view kSv = R"sv(
+    class mini_event;
+      bit is_on;
+      int val;
+      function new();
+        is_on = 0;
+        val = 0;
+      endfunction
+      task wait_on();
+        if (is_on) return;
+        @(is_on);
+      endtask
+      function void pulse_glitch(int v);
+        val = v;
+        is_on = 1;
+        is_on = 0;  // Intra-delta 0 -> 1 -> 0 toggle!
+      endfunction
+    endclass
+
+    module top;
+      mini_event ev;
+      int woke_wait_on = 0;
+      int woke_direct = 0;
+      int woke_posedge = 0;
+      int observed_val = 0;
+
+      initial begin
+        ev = new();
+        fork
+          begin
+            ev.wait_on();
+            woke_wait_on = 1;
+            observed_val = ev.val;
+          end
+          begin
+            @(ev.is_on);
+            woke_direct = 1;
+          end
+          begin
+            @(posedge ev.is_on);
+            woke_posedge = 1;
+          end
+        join_none
+
+        #5;
+        ev.pulse_glitch(77);
+        #5;
+        $display("WOKE=%0d,%0d,%0d VAL=%0d FINAL_IS_ON=%0d",
+                 woke_wait_on, woke_direct, woke_posedge, observed_val, ev.is_on);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "WOKE=1,1,1 VAL=77 FINAL_IS_ON=0\n");
+}
+
+TEST(SvppClockingEventsFmtIeeeTest, ObjFieldEventWaiterManyWaitersZeroAlwaysPollAndDisableFork) {
+  constexpr std::string_view kSv = R"sv(
+    class ev_box;
+      bit is_on;
+      function new();
+        is_on = 0;
+      endfunction
+      task wait_on();
+        if (is_on) return;
+        @(is_on);
+      endtask
+    endclass
+
+    module top;
+      ev_box ev;
+      int cnt = 0;
+      int delta_tick = 0;
+
+      initial begin
+        ev = new();
+        for (int i = 0; i < 64; i++) begin
+          fork
+            begin
+              ev.wait_on();
+              cnt++;
+            end
+          join_none
+        end
+
+        // Advance across 200 deltas while all 64 waiters remain blocked.
+        for (int d = 0; d < 200; d++) begin
+          #1;
+          delta_tick++;
+        end
+
+        // At t=200 all 64 waiters are still blocked; trigger at t=210.
+        #10;
+        ev.is_on = 1;
+        #1;
+        $display("AFTER_WAKE cnt=%0d ticks=%0d", cnt, delta_tick);
+
+        // Spawn 16 more waiters and kill them via `disable fork`.
+        ev.is_on = 0;
+        fork
+          begin
+            for (int j = 0; j < 16; j++) begin
+              fork
+                ev.wait_on();
+              join_none
+            end
+            #5;
+            disable fork;
+          end
+        join
+        #5;
+        $display("DONE cnt=%0d", cnt);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("obj_field_64_waiters.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  RunOptions opts;
+  opts.max_time = 500;
+  Kernel kernel(*design, opts);
+
+  // Run to t=100: all 64 waiters are blocked on `ev.is_on`.
+  ASSERT_TRUE(kernel.RunUntil(100).has_value());
+  {
+    const auto stats = kernel.HistoryStats();
+    EXPECT_EQ(stats.expr_event_always_poll_entries, 0u);
+    EXPECT_EQ(stats.obj_field_event_waiter_entries, 64u);
+  }
+
+  // Run to t=215: all 64 waiters woke up and unregistered cleanly, and 16 new waiters are blocked.
+  ASSERT_TRUE(kernel.RunUntil(215).has_value());
+  {
+    const auto stats = kernel.HistoryStats();
+    EXPECT_EQ(stats.expr_event_always_poll_entries, 0u);
+    EXPECT_EQ(stats.obj_field_event_waiter_entries, 16u);
+  }
+
+  // Run to completion: `disable fork` cleaned up all 16 remaining waiters.
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_NE(res->stdout_text.find("AFTER_WAKE cnt=64 ticks=200\n"), std::string::npos)
+      << res->stdout_text;
+  EXPECT_NE(res->stdout_text.find("DONE cnt=64\n"), std::string::npos) << res->stdout_text;
+  {
+    const auto stats = kernel.HistoryStats();
+    EXPECT_EQ(stats.expr_event_always_poll_entries, 0u);
+    EXPECT_EQ(stats.obj_field_event_waiter_entries, 0u);
+  }
+}
+
+TEST(SvppClockingEventsFmtIeeeTest, ObjFieldEventWaiterHandleRebindAndNestedChain) {
+  constexpr std::string_view kSv = R"sv(
+    class leaf_c;
+      int flag;
+      function new(int v);
+        flag = v;
+      endfunction
+    endclass
+
+    class holder_c;
+      leaf_c b;
+    endclass
+
+    module top;
+      leaf_c obj;
+      leaf_c obj2;
+      holder_c a;
+      leaf_c b2;
+      int w_sig_rebind = 0;
+      int w_nested_rebind = 0;
+      int w_local_rebind = 0;
+
+      initial begin
+        obj = new(0);
+        obj2 = new(0);
+        a = new();
+        a.b = new(0);
+        b2 = new(0);
+
+        begin
+          automatic leaf_c loc_ev = new(0);
+          automatic leaf_c loc_ev2 = new(0);
+          fork
+            begin
+              @(obj.flag);
+              w_sig_rebind = obj.flag;
+            end
+            begin
+              @(a.b.flag);
+              w_nested_rebind = a.b.flag;
+            end
+            begin
+              @(loc_ev.flag);
+              w_local_rebind = loc_ev.flag;
+            end
+            begin
+              #5;
+              // Rebind with identical flag value (0 == 0): must NOT wake yet, must re-index!
+              obj = obj2;
+              a.b = b2;
+              loc_ev = loc_ev2;
+              #5;
+              if (w_sig_rebind != 0 || w_nested_rebind != 0 || w_local_rebind != 0)
+                $display("SPURIOUS_WAKE");
+              // Now mutate the NEW objects' fields: must wake all three!
+              obj2.flag = 11;
+              b2.flag = 22;
+              loc_ev2.flag = 33;
+            end
+          join
+        end
+        $display("REBIND=%0d,%0d,%0d", w_sig_rebind, w_nested_rebind, w_local_rebind);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("obj_field_rebind.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+  RunOptions opts;
+  opts.max_time = 200;
+  Kernel kernel(*design, opts);
+  ASSERT_TRUE(kernel.RunUntil(7).has_value());
+  EXPECT_EQ(kernel.HistoryStats().expr_event_always_poll_entries, 0u);
+  const auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(res->stdout_text, "REBIND=11,22,33\n");
+  EXPECT_EQ(kernel.HistoryStats().obj_field_event_waiter_entries, 0u);
+}
+
+TEST(SvppClockingEventsFmtIeeeTest, ObjFieldEventWaiterCheckpointSaveAndLoad) {
+  constexpr std::string_view kSv = R"sv(
+    class ckpt_ev;
+      bit is_on;
+      int code;
+      function new();
+        is_on = 0;
+        code = 0;
+      endfunction
+      task wait_on();
+        if (is_on) return;
+        @(is_on);
+      endtask
+    endclass
+
+    module top;
+      ckpt_ev ev;
+      int woke = 0;
+
+      initial begin
+        ev = new();
+        fork
+          begin
+            ev.wait_on();
+            woke = ev.code;
+          end
+          begin
+            #20;
+            ev.code = 99;
+            ev.is_on = 1;
+            ev.is_on = 0;  // Intra-delta toggle after checkpoint restore!
+          end
+        join
+        $display("CKPT_WOKE=%0d", woke);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = CompileString("obj_field_ckpt.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "svpp_obj_field_event_ckpt_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto ckpt_path = tmp_dir / "blocked.svckpt";
+
+  RunOptions opts;
+  opts.max_time = 200;
+  {
+    Kernel k1(*design, opts);
+    ASSERT_TRUE(k1.RunUntil(10).has_value());
+    EXPECT_EQ(k1.HistoryStats().expr_event_always_poll_entries, 0u);
+    EXPECT_EQ(k1.HistoryStats().obj_field_event_waiter_entries, 1u);
+    const auto saved = k1.SaveCheckpoint(ckpt_path);
+    ASSERT_TRUE(saved.has_value()) << saved.error().message;
+  }
+
+  {
+    Kernel k2(*design, opts);
+    const auto loaded = k2.LoadCheckpoint(ckpt_path);
+    ASSERT_TRUE(loaded.has_value()) << loaded.error().message;
+    EXPECT_EQ(k2.HistoryStats().expr_event_always_poll_entries, 0u);
+    EXPECT_EQ(k2.HistoryStats().obj_field_event_waiter_entries, 1u);
+    const auto res = k2.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->stdout_text, "CKPT_WOKE=99\n");
+    EXPECT_EQ(k2.HistoryStats().obj_field_event_waiter_entries, 0u);
+  }
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+TEST(SvppClockingEventsFmtIeeeTest, ObjFieldEventWaiterQueueRebindNoFalseWakeAndSharedStringChar) {
+  constexpr std::string_view kSv = R"sv(
+    class item_c;
+      int flag;
+      function new(int v);
+        flag = v;
+      endfunction
+    endclass
+
+    module top;
+      item_c q[$];
+      item_c objA;
+      item_c objB;
+      int woke_q = 0;
+      int woke_q_time = -1;
+      int woke_str = 0;
+      string observed_str = "";
+
+      initial begin
+        objA = new(0);
+        objB = new(0);
+        q.push_back(objA);
+
+        begin
+          automatic string s = "abc";
+          fork
+            begin
+              @(q[0].flag);
+              woke_q = q[0].flag;
+              woke_q_time = $time;
+            end
+            begin
+              @(s);
+              woke_str = 1;
+              observed_str = s;
+            end
+            begin
+              #5;
+              // Rebind q[0] from objA to objB (both have flag==0), then mutate OLD objA.flag.
+              // Must NOT falsely wake `@(q[0].flag)`!
+              q[0] = objB;
+              objA.flag = 1;
+              #5;
+              if (woke_q != 0)
+                $display("FALSE_WAKE_Q time=%0d val=%0d", woke_q_time, woke_q);
+              // Mutate NEW objB.flag -> must wake at t=10!
+              objB.flag = 42;
+              // Mutate shared forked local string element `s[0]` -> must wake `@(s)`!
+              s[0] = "z";
+            end
+          join
+        end
+        $display("Q=%0d@%0d STR=%0d:%s", woke_q, woke_q_time, woke_str, observed_str);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  ExpectScalarParallelParity(kSv, "Q=42@10 STR=1:zbc\n");
+}
+
 }  // namespace

@@ -558,6 +558,10 @@ void Kernel::Impl::WriteExprEventWaitersSection(void* writer_ptr, const void* st
   for (const auto& v : expr_waiters_by_sig_) collect_vec(v);
   for (const auto& v : expr_waiters_by_arr_) collect_vec(v);
   for (const auto& v : expr_waiters_by_clocking_) collect_vec(v);
+  for (const auto& [k, v] : expr_waiters_by_obj_field_) {
+    (void)k;
+    collect_vec(v);
+  }
   collect_vec(expr_event_waiters_always_poll_);
 
   w.U32(static_cast<uint32_t>(live.size()));

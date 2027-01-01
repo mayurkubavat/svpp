@@ -396,10 +396,10 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                               Logic4::Zero(1), s, locals, now, driver);
             }
           } else if (slot < locals.size()) {
-            std::string s = LookupLocalString(locals[slot].ToU64().value_or(0));
+            std::string s = LookupLocalString(ReadLocalSlot(slot, locals).ToU64().value_or(0));
             if (pos < s.size()) {
               s[pos] = static_cast<char>(ch);
-              locals[slot] = Logic4::FromU64(64, InternLocalString(s), false);
+              SetLocalSlotAndNotify(slot, locals, Logic4::FromU64(64, InternLocalString(s), false));
             }
           }
         } else if (target.handle_sig.IsValid()) {
@@ -419,6 +419,7 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 if (const auto fit = cdef.field_index.find(of->field_name);
                     fit != cdef.field_index.end() && pos < obj->fields[fit->second].str.size()) {
                   obj->fields[fit->second].str[pos] = static_cast<char>(ch);
+                  NotifyObjFieldChanged(oh, static_cast<uint32_t>(fit->second));
                 }
               }
             }
@@ -572,9 +573,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                 const Logic4 cur = obj2->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
                 Logic4 updated =
                     ApplySliceWrite(cur, slice_rhs, r.lsb, r.width, r.clip_lo, r.clip_hi);
-                if (!fm.four_state)
-                  updated = updated.ToTwoState();
-                obj2->fields[fit->second] = HvlValue::FromLogic(updated);
+                if (!fm.four_state) updated = updated.ToTwoState();
+                SetObjFieldAndNotify(raw_h, static_cast<uint32_t>(fit->second),
+                                     HvlValue::FromLogic(std::move(updated)));
               }
             } else {
               Logic4 fval =
@@ -590,11 +591,9 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
                   !fm.embedded_handle_kinds.empty())
                 fval = CloneEmbeddedStructContainers(fval, fm.embedded_handle_offsets,
                                                      fm.embedded_handle_kinds);
-              // Re-fetch obj after CloneContainerIfNeeded (safe: only touches container arenas).
-              if (auto* obj2 = hvl_heap.GetObject(ObjectId(raw_h)); obj2 != nullptr)
-                obj2->fields[fit->second] = rhs_str.has_value()
-                                                ? HvlValue::FromString(std::string(*rhs_str))
-                                                : HvlValue::FromLogic(fval);
+              SetObjFieldAndNotify(raw_h, static_cast<uint32_t>(fit->second),
+                                   rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                                       : HvlValue::FromLogic(std::move(fval)));
             }
           } else if (const auto sfit = cdef.static_fields.find(target.field_name);
                      sfit != cdef.static_fields.end()) {

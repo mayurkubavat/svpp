@@ -471,8 +471,8 @@ void WriteAssocArrayValues(HvlHeap& heap, uint32_t dh, uint32_t elem_width, bool
                            const std::vector<Logic4>& vals);
 
 /// @brief Writes solved array/queue/associative-array values back to a class
-///        object field.
-void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
+///        object field; returns true if a new container handle was lazily stored in the field.
+bool WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
                         const ir::ClassFieldMeta& fm, const std::vector<Logic4>& vals);
 
 /// @brief Rewrites a constraint block to map sparse integer associative-array

@@ -451,11 +451,7 @@ void Kernel::Impl::MergeXPropOverlaysAndCommit(const ir::SimDesign& design, Stat
       target_locals[slot] = std::move(merged);
       RecordXPropOverlayLocalWrite(slot, w, std::nullopt, 0u);
     } else {
-      Logic4& dst = MutLocalSlot(slot, target_locals);
-      dst = merged;
-      if (&dst != &target_locals[slot]) {
-        target_locals[slot] = std::move(merged);
-      }
+      SetLocalSlotAndNotify(slot, target_locals, std::move(merged));
     }
   }
 }

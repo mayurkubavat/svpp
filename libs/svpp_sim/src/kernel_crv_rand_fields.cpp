@@ -579,17 +579,17 @@ std::vector<Logic4> SnapshotCrvArrayField(const HvlHeap& heap, uint32_t dh,
   return elems;
 }
 
-void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
+bool WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
                         const ir::ClassFieldMeta& fm, const std::vector<Logic4>& vals) {
   auto* target_obj = heap.GetObject(target_oid);
   if (target_obj == nullptr || field_idx >= target_obj->fields.size()) {
-    return;
+    return false;
   }
   const uint32_t ew = std::max<uint32_t>(1u, fm.elem_width);
   uint32_t dh = target_obj->fields[field_idx].AsHandle();
   if (fm.hvl_kind == ir::HvlKind::kAssocArray) {
     WriteAssocArrayValues(heap, dh, ew, fm.elem_signed, vals);
-    return;
+    return false;
   }
   if (IsCrvMultiFixedDims(fm)) {
     size_t cursor = 0u;
@@ -613,17 +613,19 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
       }
     };
     write_nested(write_nested, dh, 0u);
-    return;
+    return false;
   }
+  bool field_handle_written = false;
   if (fm.hvl_kind == ir::HvlKind::kQueue) {
     if (dh == 0u) {
       dh = heap.AllocQueue(ew, fm.elem_signed, false, fm.queue_capacity, false, {}, 0u,
                            ir::HvlKind::kNone, {}, fm.four_state);
       target_obj = heap.GetObject(target_oid);
       if (target_obj == nullptr) {
-        return;
+        return false;
       }
       target_obj->fields[field_idx] = HvlValue::FromHandle(dh);
+      field_handle_written = true;
     }
     if (auto* q = heap.GetQueue(dh); q != nullptr) {
       const uint64_t old_bytes = q->ElemBytes();
@@ -635,16 +637,17 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
       }
       (void)heap.AdjustSlotBytes(old_bytes, q->ElemBytes());
     }
-    return;
+    return field_handle_written;
   }
   if (dh == 0u) {
     dh = heap.AllocDynArray(ew, fm.elem_signed, false, 0u, fm.four_state, fm.fixed_array_lo,
                             fm.fixed_array_descending);
     target_obj = heap.GetObject(target_oid);
     if (target_obj == nullptr) {
-      return;
+      return false;
     }
     target_obj->fields[field_idx] = HvlValue::FromHandle(dh);
+    field_handle_written = true;
   }
   if (auto* da = heap.GetDynArray(dh); da != nullptr) {
     const uint64_t old_bytes = da->ElemBytes();
@@ -655,6 +658,7 @@ void WriteCrvArrayField(HvlHeap& heap, ObjectId target_oid, size_t field_idx,
     }
     (void)heap.AdjustSlotBytes(old_bytes, da->ElemBytes());
   }
+  return field_handle_written;
 }
 
 ir::ConstraintBlockIR RewriteSparseAssocConstraintBlock(const ir::ConstraintBlockIR& blk,

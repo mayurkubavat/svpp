@@ -459,7 +459,7 @@ uint32_t Kernel::Impl::EnsureWritableContainerForStmt(const ir::SimDesign& desig
         return static_cast<uint32_t>(
             ReadRefBinding(design, state, rb, now, 0).logic.ToU64().value_or(new_h));
       }
-      MutLocalSlot(lr->slot, locals) = hbits;
+      SetLocalSlotAndNotify(lr->slot, locals, hbits);
     } else if (const auto* of = std::get_if<ir::ObjFieldReadIrExpr>(&node.receiver->node);
                of != nullptr && of->obj_expr != nullptr) {
       const EvalVal base = EvalExpr(design, state, *of->obj_expr, locals, now, 0u);
@@ -470,7 +470,8 @@ uint32_t Kernel::Impl::EnsureWritableContainerForStmt(const ir::SimDesign& desig
           const ir::SimClassDef& cdef = design.classes[obj->class_id.Index()];
           if (const auto fit = cdef.field_index.find(of->field_name);
               fit != cdef.field_index.end()) {
-            obj->fields[fit->second] = HvlValue::FromHandle(new_h);
+            SetObjFieldAndNotify(oh, static_cast<uint32_t>(fit->second),
+                                 HvlValue::FromHandle(new_h));
           } else if (const auto sfit = cdef.static_fields.find(of->field_name);
                      sfit != cdef.static_fields.end()) {
             CommitSignalWrite(design, state, sfit->second, hbits, pid);
@@ -554,7 +555,7 @@ uint32_t Kernel::Impl::EnsureWritableContainerForIndexLval(const ir::SimDesign& 
       return static_cast<uint32_t>(
           ReadRefBinding(design, state, rb, now, 0).logic.ToU64().value_or(nh));
     }
-    MutLocalSlot(slot, locals) = hbits;
+    SetLocalSlotAndNotify(slot, locals, hbits);
     return nh;
   }
   if (target.handle_expr != nullptr) {
@@ -600,9 +601,8 @@ uint32_t Kernel::Impl::EnsureWritableContainerForIndexLval(const ir::SimDesign& 
                           fm.embedded_handle_kinds, kw, ksg, fm.four_state, std::nullopt, fsz, flo,
                           fdesc, fm.class_id.IsValid() || fm.hvl_elem_is_handle);
             if (nh != 0u) {
-              if (auto* obj2 = hvl_heap.GetObject(ObjectId(oh)); obj2 != nullptr) {
-                obj2->fields[fit->second] = HvlValue::FromHandle(nh);
-              }
+              SetObjFieldAndNotify(oh, static_cast<uint32_t>(fit->second),
+                                   HvlValue::FromHandle(nh));
             } else {
               ReportHeapLimitIfExceeded();
             }

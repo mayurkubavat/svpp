@@ -711,6 +711,11 @@ RuntimeHistoryStats Kernel::HistoryStats() const noexcept {
   for (const auto& slist : impl_->static_edge_fanout_) {
     st.static_edge_waiter_entries += slist.TotalSize();
   }
+  st.expr_event_always_poll_entries = impl_->expr_event_waiters_always_poll_.size();
+  for (const auto& [k, wlist] : impl_->expr_waiters_by_obj_field_) {
+    (void)k;
+    st.obj_field_event_waiter_entries += wlist.size();
+  }
   return st;
 }
 

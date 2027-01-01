@@ -572,24 +572,26 @@ void Kernel::Impl::ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& 
                 EvalExpr(design, state, *node.value, locals, now, rec_depth, sub.return_width);
             if (sub.return_slot < sub.locals.size() &&
                 sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kString) {
-              MutLocalSlot(sub.return_slot, locals) =
-                  Logic4::FromU64(64, InternLocalString(rv.str), false);
+              SetLocalSlotAndNotify(sub.return_slot, locals,
+                                    Logic4::FromU64(64, InternLocalString(rv.str), false));
             } else if (sub.return_slot < sub.locals.size() &&
                        (sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kDynArray ||
                         sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kQueue ||
                         sub.locals[sub.return_slot].hvl_kind == ir::HvlKind::kAssocArray)) {
               const ir::LocalSlotMeta& rm = sub.locals[sub.return_slot];
-              MutLocalSlot(sub.return_slot, locals) = CloneContainerIfNeeded(
-                  rm.hvl_kind, ResolveReceiverHvlKind(design, rv, *node.value), rv.logic,
-                  rm.queue_capacity, detail::FixedArrayBoundsOf(rm), 0u, rm.hvl_elem_four_state, {},
-                  rv.is_fresh_temp_container);
+              SetLocalSlotAndNotify(
+                  sub.return_slot, locals,
+                  CloneContainerIfNeeded(rm.hvl_kind, ResolveReceiverHvlKind(design, rv, *node.value),
+                                         rv.logic, rm.queue_capacity, detail::FixedArrayBoundsOf(rm),
+                                         0u, rm.hvl_elem_four_state, {},
+                                         rv.is_fresh_temp_container));
             } else if (sub.return_is_real) {
               const double dv = EvalValAsDouble(rv);
-              MutLocalSlot(sub.return_slot, locals) =
-                  Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false);
+              SetLocalSlotAndNotify(sub.return_slot, locals,
+                                    Logic4::FromU64(64, std::bit_cast<uint64_t>(dv), false));
             } else {
-              MutLocalSlot(sub.return_slot, locals) =
-                  rv.logic.Resize(sub.return_width, sub.return_signed);
+              SetLocalSlotAndNotify(sub.return_slot, locals,
+                                    rv.logic.Resize(sub.return_width, sub.return_signed));
             }
           }
           returned = true;

@@ -56,10 +56,7 @@ svpp::Status ApplyInitRegCompatPlusarg(std::string_view stripped, ParsedInputs& 
   if (auto parsed_seed = ParseCliU64("+vcs+initreg+", rest); parsed_seed.has_value()) {
     in.initreg.seed = *parsed_seed;
     in.initreg.seed_explicit = true;
-    if (!in.initreg.mode_explicit) {
-      in.initreg.mode = svpp::sim::InitRegMode::kRandom;
-      in.initreg.mode_explicit = true;
-    }
+    in.initreg.implicit_random_from_seed = true;
     return svpp::OkStatus();
   }
   return std::unexpected(svpp::Error::Make(

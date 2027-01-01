@@ -473,11 +473,7 @@ void Kernel::Impl::ApplyXPropUnknownLocalSliceWrite(const ir::LocalLval& lv, con
     locals[lv.slot] = std::move(updated);
     RecordXPropOverlayLocalWrite(lv.slot, cur.Width(), std::nullopt, 0u);
   } else {
-    Logic4& dst = MutLocalSlot(lv.slot, locals);
-    dst = updated;
-    if (&dst != &locals[lv.slot]) {
-      locals[lv.slot] = std::move(updated);
-    }
+    SetLocalSlotAndNotify(lv.slot, locals, std::move(updated));
   }
 }
 

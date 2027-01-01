@@ -336,8 +336,8 @@ bool Kernel::Impl::TryWriteBackSliceHandle(const ir::SimDesign& design, StateBuf
     }
     const auto& fm = cdef.fields[fit->second];
     const Logic4 old = obj->fields[fit->second].bits.Resize(fm.width, fm.is_signed);
-    obj->fields[fit->second] =
-        HvlValue::FromLogic(detail::ApplySliceWrite(old, hbits, total_lsb, 64u));
+    SetObjFieldAndNotify(oh, static_cast<uint32_t>(fit->second),
+                         HvlValue::FromLogic(detail::ApplySliceWrite(old, hbits, total_lsb, 64u)));
     return true;
   }
   if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&cur->node)) {

@@ -77,6 +77,10 @@ struct RuntimeHistoryStats {
   size_t dynamic_waiter_entries = 0;  ///< Total queued entries across all `dynamic_waiters` lists.
   size_t static_edge_waiter_entries =
       0;  ///< Total registered entries across all `static_edge_fanout_` lists.
+  size_t expr_event_always_poll_entries =
+      0;  ///< Total entries currently tracked in `expr_event_waiters_always_poll_`.
+  size_t obj_field_event_waiter_entries =
+      0;  ///< Total entries currently tracked in push-based `expr_waiters_by_obj_field_` buckets.
 };
 
 /// @brief Complete copyable simulation state snapshot supporting speculative rollback.
@@ -217,7 +221,8 @@ struct InitRegRule {
   InitRegRuleKind kind = InitRegRuleKind::kInstance;  ///< Scope matching domain.
   std::string pattern;                                ///< Instance path, glob, or module name.
   InitRegMode mode = InitRegMode::kNone;              ///< Effective mode when rule matches.
-  uint32_t line = 0;                                  ///< 1-based source line number in config.
+  uint32_t max_depth = 0;  ///< Hierarchy depth limit for `kTree` (`0` = unlimited, `1` = root only).
+  uint32_t line = 0;       ///< 1-based source line number in config.
 };
 
 /// @brief Configuration for deterministic path-hashed 4-state register initialization at `t = 0`.
@@ -230,6 +235,9 @@ struct InitRegConfig {
   uint64_t seed = 1u;
   /// @brief True when `seed` was explicitly configured (taking precedence over `+initreg+seed+N`).
   bool seed_explicit = false;
+  /// @brief True when a numeric `+vcs+initreg+<seed>` supplied the seed and implies `kRandom`
+  ///        only when no explicit mode and no config file/rules are configured.
+  bool implicit_random_from_seed = false;
   /// @brief Optional path to a line-based scope configuration file (`--initreg-config`).
   std::optional<std::filesystem::path> config_path;
   /// @brief Ordered scope-filtering rules evaluated after file rules (last matching rule wins).
@@ -238,7 +246,8 @@ struct InitRegConfig {
   /// @brief Returns true if any initialization mode, config file, or scope rule is configured.
   /// @return True when register initialization may be active.
   [[nodiscard]] bool Active() const noexcept {
-    return mode != InitRegMode::kNone || config_path.has_value() || !rules.empty();
+    return mode != InitRegMode::kNone || implicit_random_from_seed || config_path.has_value() ||
+           !rules.empty();
   }
 };
 

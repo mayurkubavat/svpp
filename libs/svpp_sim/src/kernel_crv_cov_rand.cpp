@@ -493,13 +493,15 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
                                      : std::chrono::steady_clock::time_point{};
     const uint32_t seed = NextObjectSolveSeed(oid);
     FastRandomizeClassObject(design, hvl_heap, oid, cid, only_set, nested_objs, seed);
-    if (profiler_enabled) {
-      RecordConstraintProfile(
-          cdef.name, true,
-          static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
-                                    std::chrono::steady_clock::now() - t0)
-                                    .count()));
+    if (!expr_waiters_by_obj_field_.empty()) {
+      NotifyObjFieldsChangedAll(oid);
+      for (const auto& n : nested_objs) if (n.active_rand) NotifyObjFieldsChangedAll(n.oid);
     }
+    if (profiler_enabled)
+      RecordConstraintProfile(cdef.name, true,
+                              static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                                        std::chrono::steady_clock::now() - t0)
+                                                        .count()));
     if (!invoke_hook(oid, cdef, "post_randomize")) {
       return EvalVal{.is_string = false, .logic = Logic4::Zero(32, true)};
     }
@@ -756,7 +758,8 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
         if (IsCrvArrayLikeField(fm)) {
           if (const auto ait = res->array_assignments.find(key);
               ait != res->array_assignments.end()) {
-            WriteCrvArrayField(hvl_heap, target_oid, i, fm, ait->second);
+            if (WriteCrvArrayField(hvl_heap, target_oid, i, fm, ait->second))
+              NotifyObjFieldChanged(target_oid.raw, static_cast<uint32_t>(i));
             tobj = hvl_heap.GetObject(target_oid);
             if (tobj == nullptr) {
               break;
@@ -764,10 +767,9 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalRandomizeExpr(const ir::SimDesign& desig
           }
         } else if (const auto ait = res->assignments.find(key); ait != res->assignments.end()) {
           Logic4 v = ait->second.Resize(fm.width, fm.is_signed);
-          if (!fm.four_state) {
-            v = v.ToTwoState();
-          }
-          tobj->fields[i] = HvlValue::FromLogic(std::move(v));
+          if (!fm.four_state) v = v.ToTwoState();
+          SetObjFieldAndNotify(target_oid.raw, static_cast<uint32_t>(i),
+                               HvlValue::FromLogic(std::move(v)));
         }
       }
     };

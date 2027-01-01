@@ -1326,5 +1326,181 @@ endmodule
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(RuntimeSafetyTest, InitRegTreeDepthAndCompatPlusargSemantics) {
+  const auto design = frontend::CompileString("initreg_tree_depth.sv", R"sv(
+module leaf_blk;
+  logic [7:0] lf_reg;
+endmodule
+
+module child_blk;
+  logic [7:0] ch_reg;
+  leaf_blk u_leaf();
+endmodule
+
+module sub_blk;
+  logic [7:0] sub_reg;
+  child_blk u_child();
+endmodule
+
+module other_blk;
+  logic [7:0] oth_reg;
+endmodule
+
+module top;
+  sub_blk   u_sub();
+  other_blk u_other();
+
+  initial begin
+    #1;
+    $display("SUB=%02x(%0d) CH=%02x(%0d) LF=%02x(%0d) OTH=%02x(%0d)",
+             u_sub.sub_reg, $isunknown(u_sub.sub_reg),
+             u_sub.u_child.ch_reg, $isunknown(u_sub.u_child.ch_reg),
+             u_sub.u_child.u_leaf.lf_reg, $isunknown(u_sub.u_child.u_leaf.lf_reg),
+             u_other.oth_reg, $isunknown(u_other.oth_reg));
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / ("svpp_initreg_depth_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  // 1. `tree top.u_sub 0 0` -> unlimited depth under `top.u_sub`; `top.u_other` remains X.
+  const auto cfg_d0 = tmp_dir / "d0.cfg";
+  {
+    std::ofstream out(cfg_d0);
+    out << "tree top.u_sub 0 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_d0;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, "SUB=00(0) CH=00(0) LF=00(0) OTH=xx(1)\n");
+  }
+
+  // 2. `tree top.u_sub 1 0` -> ONLY `top.u_sub` itself, NOT `top.u_sub.u_child` or `u_leaf`.
+  const auto cfg_d1 = tmp_dir / "d1.cfg";
+  {
+    std::ofstream out(cfg_d1);
+    out << "tree top.u_sub 1 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_d1;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, "SUB=00(0) CH=xx(1) LF=xx(1) OTH=xx(1)\n");
+  }
+
+  // 3. `tree top.u_sub 2 1` -> `top.u_sub` and `top.u_sub.u_child`, NOT `u_leaf`.
+  const auto cfg_d2 = tmp_dir / "d2.cfg";
+  {
+    std::ofstream out(cfg_d2);
+    out << "tree top.u_sub 2 1\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_d2;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, "SUB=ff(0) CH=ff(0) LF=xx(1) OTH=xx(1)\n");
+  }
+
+  // 4. Invalid negative, non-numeric, or malformed tree path fails closed with kInvalidOption.
+  EXPECT_FALSE(ParseInitRegConfigString("tree top.u_sub -1 0\n", "neg.cfg").has_value());
+  EXPECT_FALSE(ParseInitRegConfigString("tree top.u_sub abc 0\n", "alpha.cfg").has_value());
+  EXPECT_FALSE(ParseInitRegConfigString("tree top.u_sub. 1 0\n", "trail.cfg").has_value());
+  EXPECT_FALSE(ParseInitRegConfigString("tree .top.u_sub 1 0\n", "lead.cfg").has_value());
+  EXPECT_FALSE(ParseInitRegConfigString("tree top..u_sub 1 0\n", "dbl.cfg").has_value());
+
+  // 4b. Wildcard depth enforcement: `*` must NOT cross `.` when `max_depth > 0`.
+  const auto cfg_wild_d1 = tmp_dir / "wild_d1.cfg";
+  {
+    std::ofstream out(cfg_wild_d1);
+    out << "tree top.* 1 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_wild_d1;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    // Matches `top.u_sub` and `top.u_other` ONLY (NOT `top.u_sub.u_child` or `u_leaf`).
+    EXPECT_EQ(res->stdout_text, "SUB=00(0) CH=xx(1) LF=xx(1) OTH=00(0)\n");
+  }
+
+  const auto cfg_wild_d2 = tmp_dir / "wild_d2.cfg";
+  {
+    std::ofstream out(cfg_wild_d2);
+    out << "tree top.u_sub* 2 1\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_wild_d2;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    // Matches `top.u_sub` and `top.u_sub.u_child` ONLY (NOT `u_leaf` or `u_other`).
+    EXPECT_EQ(res->stdout_text, "SUB=ff(0) CH=ff(0) LF=xx(1) OTH=xx(1)\n");
+  }
+
+  // 5. `+vcs+initreg+*` directly in `RunOptions::plusargs` (ResolveInitRegPlan):
+  //    (a) seed + config in BOTH orders initializes mentioned scope with seed 42 and keeps
+  //        unmentioned `u_other` as X (`kNone`).
+  const auto cfg_rand = tmp_dir / "sub_rand.cfg";
+  {
+    std::ofstream out(cfg_rand);
+    out << "tree top.u_sub 2 random\n";
+  }
+  std::string out_seed_first;
+  {
+    RunOptions opts;
+    opts.plusargs = {"vcs+initreg+42", "vcs+initreg+config+" + cfg_rand.string()};
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    out_seed_first = res->stdout_text;
+    EXPECT_NE(out_seed_first.find("(0) CH="), std::string::npos) << out_seed_first;
+    EXPECT_NE(out_seed_first.find("(0) LF=xx(1) OTH=xx(1)\n"), std::string::npos)
+        << out_seed_first;
+  }
+  {
+    RunOptions opts;
+    opts.plusargs = {"+vcs+initreg+config+" + cfg_rand.string(), "+vcs+initreg+42"};
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, out_seed_first);
+  }
+
+  //    (b) `+vcs+initreg+42` alone (no config) implies `kRandom` with seed 42 for all scopes.
+  {
+    RunOptions opts;
+    opts.plusargs = {"vcs+initreg+42"};
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text.find("(1)"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("OTH="), std::string::npos) << res->stdout_text;
+
+    RunOptions ref_opts;
+    ref_opts.initreg.mode = InitRegMode::kRandom;
+    ref_opts.initreg.seed = 42u;
+    Kernel k_ref(*design, ref_opts);
+    const auto ref_res = k_ref.Run();
+    ASSERT_TRUE(ref_res.has_value()) << ref_res.error().Format();
+    EXPECT_EQ(res->stdout_text, ref_res->stdout_text);
+  }
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace svpp::sim

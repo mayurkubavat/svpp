@@ -682,11 +682,11 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
       const Logic4 hval = Logic4::FromU64(64u, nh, false);
       if (caller_locals_for_calls_ != nullptr && &caller_locals == caller_locals_for_calls_ &&
           llv->slot < caller_locals_for_calls_->size()) {
-        MutLocalSlot(llv->slot, *caller_locals_for_calls_) = hval;
+        SetLocalSlotAndNotify(llv->slot, *caller_locals_for_calls_, hval);
       } else if (current_proc_.IsValid() && current_proc_.Index() < procs.size() &&
                  &caller_locals == &procs[current_proc_.Index()].locals &&
                  llv->slot < procs[current_proc_.Index()].locals.size()) {
-        MutLocalSlot(llv->slot, procs[current_proc_.Index()].locals) = hval;
+        SetLocalSlotAndNotify(llv->slot, procs[current_proc_.Index()].locals, hval);
       }
     });
     return;
@@ -712,10 +712,7 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
         const uint32_t fidx = fit->second;
         const uint32_t handle = obj->fields[fidx].AsHandle();
         write_or_lazy_alloc(handle, [&](uint32_t nh) {
-          if (auto* mut_obj = hvl_heap.GetObject(oid);
-              mut_obj != nullptr && fidx < mut_obj->fields.size()) {
-            mut_obj->fields[fidx] = HvlValue::FromHandle(nh);
-          }
+          SetObjFieldAndNotify(oid.raw, fidx, HvlValue::FromHandle(nh));
         });
       }
     }

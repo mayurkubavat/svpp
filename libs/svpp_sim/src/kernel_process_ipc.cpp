@@ -180,6 +180,9 @@ void Kernel::Impl::CancelAllProcessWaits(ProcessId pid, std::vector<uint32_t>* o
         std::erase(sva_monitors[pr.waiting_sva_mon].event_waiters, pid);
       }
       pr.waiting_sva_mon = UINT32_MAX;
+      if (!proc_waiting_obj_field_keys_.empty()) {
+        UnregisterObjFieldEventWaitersForProc(pid);
+      }
       break;
     case ProcWaitKind::kCycleDelay:
       for (SignalId sig : pr.waiting_signals) {
