@@ -53,6 +53,10 @@ class FstWriter {
     uint32_t width = 1;    ///< Signal bit width (`64` when `is_real` is `true`).
     bool is_wire = false;  ///< `true` for net/wire variables; `false` for reg/logic variables.
     bool is_real = false;  ///< `true` for IEEE-754 `real` variables.
+    std::optional<uint32_t>
+        enum_table_idx;  ///< Optional 0-based index into `enum_tables` passed to `OpenSignals()`.
+    std::vector<WaveStructField>
+        packed_struct_fields;  ///< Optional packed struct member descriptors for FST attributes.
   };
 
   /// @brief Constructs an unopened FST writer.
@@ -77,10 +81,12 @@ class FstWriter {
   /// @param path Output `.fst` filesystem path.
   /// @param signals Ordered signal specifications.
   /// @param filter Selective scope/depth/timescale/limit filter.
+  /// @param enum_tables Optional list of enum tables referenced by `SignalSpec::enum_table_idx`.
   /// @return `OkStatus()` on success, or `ErrorCode::kIo` on failure.
   [[nodiscard]] Status OpenSignals(const std::filesystem::path& path,
                                    const std::vector<SignalSpec>& signals,
-                                   const FstDumpFilter& filter = {});
+                                   const FstDumpFilter& filter = {},
+                                   const std::vector<WaveEnumTable>* enum_tables = nullptr);
 
   /// @brief Records t=0 initial values for all signals (indexed by `SignalId` or spec index).
   /// @param time Initial simulation timestamp.

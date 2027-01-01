@@ -60,12 +60,22 @@ struct HierNode {
     bool is_wire = false;
     bool is_real = false;
     uint32_t orig_index = 0;
+    std::optional<uint32_t> enum_handle;
+    std::vector<WaveStructField> packed_struct_fields;
   };
   std::vector<VarEntry> vars;
 };
 
 /// Inserts a dotted hierarchical signal path into a `HierNode` tree.
 void InsertSignalIntoTree(HierNode& root, std::string_view full_path, uint32_t width, bool is_wire,
-                          uint32_t orig_index, bool is_real = false);
+                          uint32_t orig_index, bool is_real = false,
+                          std::optional<uint32_t> enum_handle = std::nullopt,
+                          std::vector<WaveStructField> packed_struct_fields = {});
+
+/// Converts `SimDesign::enums` into `WaveEnumTable` descriptors for WaveDb and FST export.
+std::vector<WaveEnumTable> BuildWaveEnumTablesFromDesign(const ir::SimDesign& design);
+
+/// Converts a `SimSignal`'s packed struct fields into `WaveStructField` descriptors.
+std::vector<WaveStructField> BuildWaveStructFields(const ir::SimSignal& sig);
 
 }  // namespace svpp::wavedb::detail

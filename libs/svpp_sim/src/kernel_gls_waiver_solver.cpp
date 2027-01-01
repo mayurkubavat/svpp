@@ -361,11 +361,28 @@ void Kernel::Impl::InitGlsTiming(const ir::SimDesign& design) {
 }
 
 void Kernel::Impl::ApplyGlsHookFlags() {
-  if (gls_timing == nullptr || signal_hook_flags_.empty()) {
+  if (gls_timing == nullptr) {
     return;
   }
   std::vector<SignalId> hooked;
   gls_timing->CollectHookedSignals(hooked);
+  if (owner_kernel_ != nullptr) {
+    const ir::SimDesign& design = owner_kernel_->design_;
+    for (SignalId sid : hooked) {
+      if (gls_timing->IsTimedSignal(sid)) {
+        InvalidateNetDirectWrite(design, sid);
+        if (sid.IsValid() && sid.Index() < design.signals.size()) {
+          const NetId bn = design.signals[sid.Index()].backing_net;
+          if (bn.IsValid() && bn.Index() < net_disjoint_state_.size()) {
+            net_disjoint_state_[bn.Index()] = 0u;
+          }
+        }
+      }
+    }
+  }
+  if (signal_hook_flags_.empty()) {
+    return;
+  }
   std::vector<uint8_t> gls_mask;
   const bool check_batch = (owner_kernel_ != nullptr && !is_batch_ff_proc_.empty());
   if (check_batch) {

@@ -40,8 +40,12 @@ struct ProfilerRuntimeState {
 
   bool profiler_enabled = false;
   bool phase_profile_enabled_ = false;
+  bool mem_profile_enabled_ = false;
+  bool serial_top_enabled_ = false;
   double phase_heartbeat_sec_ = 0.0;
+  double extra_heartbeat_interval_sec_ = 1.0;
   std::chrono::steady_clock::time_point phase_last_heartbeat_{};
+  std::chrono::steady_clock::time_point extra_heartbeat_last_emit_{};
   std::optional<size_t> cached_static_edge_waiter_entries_;
   PhaseProfileStats phase_stats_{};
   std::optional<std::filesystem::path> profile_json_path;

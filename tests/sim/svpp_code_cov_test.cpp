@@ -662,6 +662,159 @@ endmodule
 
   std::filesystem::remove_all(tmp_dir);
 }
+
+TEST(SvppCodeCovTest, CliCovMergePreservesCodeFunctionalAndSvaCoverage) {
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_cli_cov_merge_unified_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto sv_file = tmp_dir / "dut.sv";
+  const auto xml_a = tmp_dir / "run_a.xml";
+  const auto xml_b = tmp_dir / "run_b.xml";
+  const auto xml_merged = tmp_dir / "merged.xml";
+
+  {
+    std::ofstream f(sv_file);
+    f << R"sv(
+module top;
+  logic clk = 0;
+  logic [1:0] mode = 2'd0;
+  logic req = 0, gnt = 0, out_flag = 0;
+  always #5 clk = ~clk;
+
+  always_comb begin
+    if (mode == 2'd1) out_flag = 1'b1;
+    else out_flag = 1'b0;
+  end
+
+  p_ack: assert property (@(posedge clk) req |-> gnt);
+  c_ack: cover property (@(posedge clk) req && gnt);
+
+  covergroup cg_mode @(posedge clk);
+    cp_mode: coverpoint mode {
+      bins m0 = {0};
+      bins m1 = {1};
+      bins m2 = {2};
+    }
+  endgroup
+  cg_mode cg;
+
+  initial begin
+    cg = new();
+    if ($test$plusargs("RUN_B")) begin
+      @(negedge clk); mode = 2'd1; req = 1; gnt = 1;
+      @(negedge clk); mode = 2'd2; req = 0; gnt = 0;
+    end else begin
+      @(negedge clk); mode = 2'd0; req = 1; gnt = 1;
+      @(negedge clk); mode = 2'd0; req = 0; gnt = 0;
+    end
+    @(negedge clk);
+    $finish;
+  end
+endmodule
+)sv";
+  }
+
+  ASSERT_EQ(std::system((std::string("\"") + SVPP_CLI_BIN_PATH + "\" --ucis \"" + xml_a.string() +
+                         "\" \"" + sv_file.string() + "\"")
+                            .c_str()),
+            0);
+  ASSERT_EQ(std::system((std::string("\"") + SVPP_CLI_BIN_PATH + "\" --ucis \"" + xml_b.string() +
+                         "\" +RUN_B \"" + sv_file.string() + "\"")
+                            .c_str()),
+            0);
+  ASSERT_EQ(std::system((std::string("\"") + SVPP_CLI_BIN_PATH + "\" cov-merge \"" +
+                         xml_a.string() + "\" \"" + xml_b.string() + "\" -o \"" +
+                         xml_merged.string() + "\"")
+                            .c_str()),
+            0);
+
+  auto db_a = svpp::sim::ReadUnifiedUcisXml(xml_a.string());
+  auto db_b = svpp::sim::ReadUnifiedUcisXml(xml_b.string());
+  auto db_m = svpp::sim::ReadUnifiedUcisXml(xml_merged.string());
+  ASSERT_TRUE(db_a.has_value()) << db_a.error().Format();
+  ASSERT_TRUE(db_b.has_value()) << db_b.error().Format();
+  ASSERT_TRUE(db_m.has_value()) << db_m.error().Format();
+
+  EXPECT_FALSE(db_m->code.lines.empty());
+  EXPECT_FALSE(db_m->code.branches.empty());
+  EXPECT_GE(db_m->code.branch_summary.covered, db_a->code.branch_summary.covered);
+  EXPECT_GE(db_m->code.branch_summary.covered, db_b->code.branch_summary.covered);
+  ASSERT_FALSE(db_m->assertions.empty());
+  EXPECT_EQ(db_m->assertion_summary.total_attempts,
+            db_a->assertion_summary.total_attempts + db_b->assertion_summary.total_attempts);
+  EXPECT_EQ(db_m->assertion_summary.total_passes,
+            db_a->assertion_summary.total_passes + db_b->assertion_summary.total_passes);
+#ifdef SVPP_HAS_FC4SC
+  ASSERT_EQ(db_m->functional.covergroups.size(), 1u);
+  EXPECT_NEAR(db_m->functional.covergroups[0].inst_coverage_pct, 100.0, 0.5);
+#endif
+
+  std::filesystem::remove_all(tmp_dir);
+}
+#endif
+
+#ifdef SVPP_HAS_FC4SC
+TEST(SvppCodeCovTest, SaveUnifiedUcisWritesSvaAssertionCoverage) {
+  constexpr const char* kSrc = R"sv(
+module top;
+  logic clk = 0;
+  logic [1:0] mode = 2'd0;
+  logic req = 0, gnt = 0;
+  always #5 clk = ~clk;
+
+  p_req: assert property (@(posedge clk) req |-> gnt);
+  c_req: cover property (@(posedge clk) req && gnt);
+
+  covergroup cg_m @(posedge clk);
+    cp_m: coverpoint mode { bins a = {0}; bins b = {1}; }
+  endgroup
+  cg_m cg;
+
+  initial begin
+    cg = new();
+    @(negedge clk); mode = 2'd0; req = 1; gnt = 1;
+    @(negedge clk); mode = 2'd1; req = 0; gnt = 0;
+    @(negedge clk); $finish;
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions copts;
+  copts.features.enable_coverage = true;
+  auto design = svpp::frontend::CompileString("unified_sva_ucis.sv", kSrc, copts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::CodeCoverageCollector code_cov(*design);
+  auto fc4sc_cov = svpp::fc4sc_adapter::CreateFc4scCollector();
+  ASSERT_NE(fc4sc_cov, nullptr);
+
+  svpp::sim::Kernel kernel(*design, svpp::sim::RunOptions{.max_time = 200});
+  kernel.SetCodeCoverageCollector(&code_cov);
+  kernel.SetCoverageCollector(fc4sc_cov.get());
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+
+  auto crep = code_cov.BuildReport();
+  crep.SetRunContext(*design, kernel.CurrentTime());
+  svpp::sim::UnifiedCoverageDb tmp_sva;
+  svpp::sim::PopulateAssertionCoverageFromStats(tmp_sva, kernel.GetAssertionStats());
+  ASSERT_GE(tmp_sva.assertions.size(), 2u);
+
+  const auto ucis_path = std::filesystem::temp_directory_path() / "svpp_save_unified_sva_test.xml";
+  auto st = svpp::fc4sc_adapter::SaveUnifiedUcis(fc4sc_cov.get(), &crep, ucis_path.string(),
+                                                 tmp_sva.assertions);
+  ASSERT_TRUE(st.has_value()) << st.error().Format();
+
+  auto loaded = svpp::sim::ReadUnifiedUcisXml(ucis_path.string());
+  std::filesystem::remove(ucis_path);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_FALSE(loaded->code.lines.empty());
+  ASSERT_EQ(loaded->functional.covergroups.size(), 1u);
+  EXPECT_NEAR(loaded->functional.covergroups[0].inst_coverage_pct, 100.0, 0.5);
+  ASSERT_EQ(loaded->assertions.size(), tmp_sva.assertions.size());
+  EXPECT_GT(loaded->assertion_summary.total_passes, 0u);
+  EXPECT_GT(loaded->assertion_summary.total_covers, 0u);
+}
 #endif
 
 }  // namespace

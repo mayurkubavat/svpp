@@ -9,6 +9,7 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
@@ -193,6 +194,10 @@ svpp::Status SaveSnapshotWithBinaryCache(const svpp::frontend::ElaboratedSnapsho
         *wrote_binary_cache_out = true;
       }
       return svpp::OkStatus();
+    } else {
+      fmt::print(stderr, "sv++: warning: failed to write binary IR cache '{}': {}\n",
+                 cache_path.string(), res.error().message);
+      std::fflush(stderr);
     }
   }
   std::error_code ec;

@@ -536,7 +536,7 @@ void Kernel::Impl::CheckMultiClkAsyncAborts(const ir::SimDesign& design,
       const bool wants_vac_hook = !is_fail && HookWantsVacuousAssertionEvents();
       const bool retain_vac =
           !is_fail && trace_vacuous_asserts_ &&
-          retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+          CanRetainNonFailAssertionEvent();
       if (is_fail || retain_vac || wants_vac_hook) {
         AssertionEvent ev{
             .time = now,
@@ -686,7 +686,7 @@ void Kernel::Impl::EvaluateMultiClkSvaTick(const ir::SimDesign& design, StateBuf
         const bool wants_vac_hook = !is_fail && HookWantsVacuousAssertionEvents();
         const bool retain_vac =
             !is_fail && trace_vacuous_asserts_ &&
-            retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+            CanRetainNonFailAssertionEvent();
         if (is_fail || retain_vac) {
           record_event(is_fail ? AssertionOutcome::kFail : AssertionOutcome::kVacuous,
                        is_fail ? fmt::format("multi-clock assertion '{}' failed at t={} "

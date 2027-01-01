@@ -111,6 +111,7 @@ svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInp
   if (bopts.fst_path.has_value()) {
     svpp::wavedb::FstDumpFilter filter = bopts.fst_filter;
     filter.timescale_exp = static_cast<int8_t>(design.timescale.precision_exp);
+    filter.max_array_elems = run_opts.wave_max_array_elems;
     SVPP_RETURN_IF_ERROR(out.fst_writer.Open(*bopts.fst_path, design, filter));
     if (bopts.attach_fst_recorder) {
       out.fst_rec = std::make_unique<svpp::wavedb::FstRecorder>(out.fst_writer, design);

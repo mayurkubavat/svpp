@@ -7,6 +7,9 @@
 //        `WaveDb::WriteFst()` offline binary FST exporter.
 // =============================================================================
 
+#include <fmt/format.h>
+
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -15,6 +18,96 @@
 #include "wavedb_internal.hpp"
 
 namespace svpp::wavedb {
+
+namespace detail {
+
+std::vector<WaveEnumTable> BuildWaveEnumTablesFromDesign(const ir::SimDesign& design) {
+  std::vector<WaveEnumTable> out;
+  out.reserve(design.enums.size());
+  for (const ir::SimEnumDef& edef : design.enums) {
+    WaveEnumTable tbl;
+    tbl.name = edef.name.empty() ? fmt::format("enum_{}", edef.id) : edef.name;
+    tbl.width = std::max<uint32_t>(1u, edef.width);
+    tbl.members.reserve(edef.members.size());
+    for (const auto& [mname, mval] : edef.members) {
+      const Logic4 resized = mval.Resize(tbl.width, edef.is_signed);
+      std::string bits(tbl.width, 'x');
+      for (uint32_t i = 0u; i < tbl.width; ++i) {
+        bits[i] = Bit4ToChar(resized.Bit(tbl.width - 1u - i));
+      }
+      tbl.members.emplace_back(mname, std::move(bits));
+    }
+    out.push_back(std::move(tbl));
+  }
+  return out;
+}
+
+std::vector<WaveStructField> BuildWaveStructFields(const ir::SimSignal& sig) {
+  std::vector<WaveStructField> out;
+  const auto fields = sig.StructFields();
+  out.reserve(fields.size());
+  for (const ir::StructFieldInfo& f : fields) {
+    out.push_back(WaveStructField{
+        .name = f.name,
+        .lsb_offset = f.lsb_offset,
+        .width = f.width,
+    });
+  }
+  return out;
+}
+
+size_t CountDots(std::string_view sv) noexcept {
+  size_t c = 0;
+  for (char ch : sv) {
+    if (ch == '.') {
+      ++c;
+    }
+  }
+  return c;
+}
+
+bool MatchesSingleDumpScope(std::string_view path, uint32_t depth,
+                            std::string_view scope) noexcept {
+  const size_t last_dot = path.rfind('.');
+  const std::string_view scope_path =
+      (last_dot == std::string_view::npos) ? std::string_view{} : path.substr(0, last_dot);
+
+  if (scope.empty()) {
+    if (depth == 0u || scope_path.empty()) {
+      return true;
+    }
+    const size_t scope_levels = CountDots(scope_path) + 1u;
+    return scope_levels <= depth;
+  }
+
+  if (path == scope || scope_path == scope) {
+    return true;
+  }
+  if (scope_path.size() > scope.size() && scope_path.starts_with(scope) &&
+      scope_path[scope.size()] == '.') {
+    if (depth == 0u) {
+      return true;
+    }
+    const std::string_view suffix = scope_path.substr(scope.size() + 1u);
+    const size_t rel_depth = 2u + CountDots(suffix);
+    return rel_depth <= depth;
+  }
+  return false;
+}
+
+}  // namespace detail
+
+bool MatchesDumpFilter(std::string_view path, const FstDumpFilter& filter) noexcept {
+  if (detail::MatchesSingleDumpScope(path, filter.depth, filter.scope)) {
+    return true;
+  }
+  for (const auto& [d, sc] : filter.extra_scopes) {
+    if (detail::MatchesSingleDumpScope(path, d, sc)) {
+      return true;
+    }
+  }
+  return false;
+}
 
 FstRecorder::FstRecorder(FstWriter& writer, const ir::SimDesign& design, sim::PhaseHook* chained)
     : writer_(writer), design_(design), chained_(chained) {}
@@ -125,11 +218,13 @@ Status WaveDb::WriteFst(const std::filesystem::path& path, const FstDumpFilter& 
         .width = rec.width,
         .is_wire = false,
         .is_real = rec.is_real,
+        .enum_table_idx = rec.enum_table_idx,
+        .packed_struct_fields = rec.packed_struct_fields,
     });
   }
 
   FstWriter writer;
-  SVPP_RETURN_IF_ERROR(writer.OpenSignals(path, specs, eff));
+  SVPP_RETURN_IF_ERROR(writer.OpenSignals(path, specs, eff, &enum_tables_));
 
   const std::vector<detail::TimedEvent> events = detail::CollectSortedTimedEvents(signals_, eff);
   if (!events.empty()) {

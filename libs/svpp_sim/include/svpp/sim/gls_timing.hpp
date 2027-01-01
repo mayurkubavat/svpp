@@ -331,6 +331,15 @@ class GlsTimingEngine {
   /// @param fn Callback notified after index rebuilds on dynamic annotation.
   void SetHookRefreshCallback(HookRefreshFn fn) { hook_refresh_fn_ = std::move(fn); }
 
+  /// @brief Returns true if @p sig has an active specify module-path or SDF
+  ///        interconnect/port delay annotation requiring timed write interception.
+  /// @param sig Target signal identifier.
+  /// @return True when @p sig is timed by an active path, interconnect, or port delay.
+  [[nodiscard]] bool IsTimedSignal(SignalId sig) const noexcept {
+    return !disable_specify_ && delay_mode_ != GlsDelayMode::kZero && sig.IsValid() &&
+           sig.Index() < is_timed_sig_.size() && is_timed_sig_[sig.Index()] != 0u;
+  }
+
   /// @brief Returns the effective min/typ/max timing corner after plusarg overrides.
   /// @return Active `ir::MtmCorner`.
   [[nodiscard]] ir::MtmCorner EffectiveCorner() const noexcept { return corner_; }
@@ -489,7 +498,7 @@ class GlsTimingEngine {
   std::vector<RuntimeSpecifyPath> specify_paths_;
   std::vector<std::vector<size_t>> paths_by_dst_sig_;
   std::unordered_map<uint32_t, RuntimePortDelay> port_delays_by_sig_;
-  std::vector<bool> is_timed_sig_;
+  std::vector<uint8_t> is_timed_sig_;
   std::vector<uint64_t> last_sig_change_time_;
   std::vector<Bit4> last_sig_old_bit_;
   std::vector<Bit4> last_sig_new_bit_;

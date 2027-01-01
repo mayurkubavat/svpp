@@ -28,6 +28,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <crave/ConstrainedRandom.hpp>
 #include <crave/RandomSeedManager.hpp>
 #include <crave/backend/FactoryMetaSMT.hpp>
@@ -140,6 +141,21 @@ void SvppCraveSolver::EmitCrvProfileSummaryIfEnabled() const noexcept {
       }
     }
     std::fwrite(summary.data(), 1u, summary.size(), stderr);
+    std::fflush(stderr);
+  } catch (...) {
+  }
+}
+
+void SvppCraveSolver::EmitUnsatProfileIfEnabled(const sim::SolveOutcome& out, size_t var_count,
+                                                size_t block_count, size_t item_count,
+                                                uint64_t elapsed_ns) const noexcept {
+  if (!crv_profile_enabled_ || out.sat) {
+    return;
+  }
+  try {
+    const std::string line = FormatCrvUnsatProfileLine(out, backend_name_, var_count, block_count,
+                                                       item_count, elapsed_ns);
+    std::fwrite(line.data(), 1u, line.size(), stderr);
     std::fflush(stderr);
   } catch (...) {
   }
@@ -377,6 +393,8 @@ Status SvppCraveSolver::MakeSafeError(ErrorCode code, std::string_view prefix,
 
 Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& req) {
   std::scoped_lock lock(CraveGlobalMutex());
+  const auto solve_t0 = crv_profile_enabled_ ? std::chrono::steady_clock::now()
+                                             : std::chrono::steady_clock::time_point{};
   if (crv_profile_enabled_) {
     ++crv_profile_.total_solves;
   }
@@ -442,12 +460,33 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& re
     blocks.push_back(&ic);
   }
 
+  auto emit_unsat_if_needed = [&](const sim::SolveOutcome& out) {
+    if (!crv_profile_enabled_ || out.sat) {
+      return;
+    }
+    size_t item_cnt = 0u;
+    for (const ir::ConstraintBlockIR* blk : blocks) {
+      if (blk != nullptr) {
+        item_cnt += blk->items.size();
+      }
+    }
+    const auto elapsed_ns = static_cast<uint64_t>(
+        std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() -
+                                                             solve_t0)
+            .count());
+    EmitUnsatProfileIfEnabled(out, fields.size(), blocks.size(), item_cnt, elapsed_ns);
+  };
+
   // Two-phase solve when dynamic array `.size()` constraints are present (IEEE 1800 §18.5.8).
   const std::unordered_set<std::string> dyn_arrays =
       CollectSizeConstrainedDynArrays(fields, blocks, req);
   if (dyn_arrays.empty()) {
-    return SolveFixedSizes(req, fields, blocks, {}, *active_rng, /*record_unsat=*/true,
-                           /*refine_unsat=*/true, /*consume_randc=*/true);
+    SVPP_ASSIGN_OR_RETURN(
+        sim::SolveOutcome out,
+        SolveFixedSizes(req, fields, blocks, {}, *active_rng, /*record_unsat=*/true,
+                        /*refine_unsat=*/true, /*consume_randc=*/true));
+    emit_unsat_if_needed(out);
+    return out;
   }
 
   auto run_two_phase =
@@ -522,6 +561,7 @@ Result<sim::SolveOutcome> SvppCraveSolver::SolveImpl(const sim::SolveRequest& re
   };
   RefineUnsatOutcome(final_unsat, backend_name_, fields, blocks, req, check_two_phase_sat);
   unsat_history_.push_back(final_unsat);
+  emit_unsat_if_needed(final_unsat);
   return final_unsat;
 }
 

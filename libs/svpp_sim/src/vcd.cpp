@@ -119,7 +119,7 @@ bool VcdWriter::WriteChecked(std::string_view chunk) {
 }
 
 Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& design,
-                       const std::vector<VcdDumpRule>& rules) {
+                       const std::vector<VcdDumpRule>& rules, uint32_t max_array_elems) {
   Close();
   has_error_ = false;
   file_.clear();
@@ -165,14 +165,15 @@ Status VcdWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
     }
   }
 
-  // Register multidimensional unpacked arrays (up to 4096 elements per array for bounded headers).
+  // Register multidimensional unpacked arrays up to `max_array_elems` (`0` = unlimited).
   array_elem_ids_.assign(design.arrays.size(), {});
   array_elem_widths_.assign(design.arrays.size(), 1u);
   if (include_memories_) {
     for (size_t i = 0; i < design.arrays.size(); ++i) {
       const ir::SimArray& a = design.arrays[i];
       array_elem_widths_[i] = a.elem_width;
-      if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u || a.total_elems > 4096u ||
+      if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u ||
+          (max_array_elems > 0u && a.total_elems > max_array_elems) ||
           !MatchesRules(a.full_path, rules)) {
         continue;
       }

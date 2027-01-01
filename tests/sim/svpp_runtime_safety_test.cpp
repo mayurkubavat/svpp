@@ -1502,5 +1502,155 @@ endmodule
   std::filesystem::remove_all(tmp_dir);
 }
 
+TEST(RuntimeSafetyTest, InitRegXAliasAndModtreeWithOptionalDepth) {
+  const auto design = frontend::CompileString("initreg_x_modtree.sv", R"sv(
+module leaf_unit;
+  logic [7:0] lf_reg;
+endmodule
+
+module mid_unit;
+  logic [7:0] mid_reg;
+  leaf_unit u_leaf();
+endmodule
+
+module sub_unit;
+  logic [7:0] sub_reg;
+  mid_unit u_mid();
+endmodule
+
+module side_unit;
+  logic [7:0] side_reg;
+  leaf_unit u_side_leaf();
+endmodule
+
+module top;
+  sub_unit  u_sub0();
+  sub_unit  u_sub1();
+  side_unit u_side();
+
+  initial begin
+    #1;
+    $display("S0=%02x(%0d) M0=%02x(%0d) L0=%02x(%0d) S1=%02x(%0d) M1=%02x(%0d) L1=%02x(%0d) SD=%02x(%0d) SL=%02x(%0d)",
+             u_sub0.sub_reg, $isunknown(u_sub0.sub_reg),
+             u_sub0.u_mid.mid_reg, $isunknown(u_sub0.u_mid.mid_reg),
+             u_sub0.u_mid.u_leaf.lf_reg, $isunknown(u_sub0.u_mid.u_leaf.lf_reg),
+             u_sub1.sub_reg, $isunknown(u_sub1.sub_reg),
+             u_sub1.u_mid.mid_reg, $isunknown(u_sub1.u_mid.mid_reg),
+             u_sub1.u_mid.u_leaf.lf_reg, $isunknown(u_sub1.u_mid.u_leaf.lf_reg),
+             u_side.side_reg, $isunknown(u_side.side_reg),
+             u_side.u_side_leaf.lf_reg, $isunknown(u_side.u_side_leaf.lf_reg));
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / ("svpp_initreg_modtree_" + std::to_string(::getpid()));
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+
+  // 1. `modtree sub_unit 0` initializes every instance of `sub_unit` and all descendants to 0,
+  //    while `u_side` (a different module tree) stays X.
+  const auto cfg_mt0 = tmp_dir / "mt0.cfg";
+  {
+    std::ofstream out(cfg_mt0);
+    out << "modtree sub_unit 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_mt0;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(
+        res->stdout_text,
+        "S0=00(0) M0=00(0) L0=00(0) S1=00(0) M1=00(0) L1=00(0) SD=xx(1) SL=xx(1)\n");
+  }
+
+  // 2. `modtree sub_unit 1 1` -> ONLY `sub_unit` instances themselves (depth 1), NOT children.
+  const auto cfg_mt1 = tmp_dir / "mt1.cfg";
+  {
+    std::ofstream out(cfg_mt1);
+    out << "modtree sub_unit 1 1\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_mt1;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(
+        res->stdout_text,
+        "S0=ff(0) M0=xx(1) L0=xx(1) S1=ff(0) M1=xx(1) L1=xx(1) SD=xx(1) SL=xx(1)\n");
+  }
+
+  // 3. `modtree sub_unit 2 0` -> `sub_unit` + direct child `mid_unit`, NOT grandchild `leaf_unit`.
+  const auto cfg_mt2 = tmp_dir / "mt2.cfg";
+  {
+    std::ofstream out(cfg_mt2);
+    out << "modtree sub_unit 2 0\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_mt2;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(
+        res->stdout_text,
+        "S0=00(0) M0=00(0) L0=xx(1) S1=00(0) M1=00(0) L1=xx(1) SD=xx(1) SL=xx(1)\n");
+  }
+
+  // 4. Scoped `"x"` / `"X"` override under a broader `random` / `1` rule restores IEEE X init.
+  const auto cfg_x = tmp_dir / "x_override.cfg";
+  {
+    std::ofstream out(cfg_x);
+    out << "default 1\n"
+        << "modtree sub_unit x\n"
+        << "instance top.u_sub0 0\n"
+        << "module side_unit X\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.config_path = cfg_x;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(
+        res->stdout_text,
+        "S0=00(0) M0=xx(1) L0=xx(1) S1=xx(1) M1=xx(1) L1=xx(1) SD=xx(1) SL=ff(0)\n");
+  }
+
+  // 5. Scoped `"x"` override under `default random` restores X on targeted subtree while others
+  //    remain deterministic non-X random values.
+  const auto cfg_rand_x = tmp_dir / "rand_x.cfg";
+  {
+    std::ofstream out(cfg_rand_x);
+    out << "default random\n"
+        << "modtree mid_unit X\n";
+  }
+  {
+    RunOptions opts;
+    opts.initreg.seed = 99u;
+    opts.initreg.config_path = cfg_rand_x;
+    Kernel k(*design, opts);
+    const auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_NE(res->stdout_text.find("M0=xx(1) L0=xx(1)"), std::string::npos) << res->stdout_text;
+    EXPECT_NE(res->stdout_text.find("M1=xx(1) L1=xx(1)"), std::string::npos) << res->stdout_text;
+    EXPECT_EQ(res->stdout_text.find("S0=xx(1)"), std::string::npos) << res->stdout_text;
+    EXPECT_EQ(res->stdout_text.find("SD=xx(1)"), std::string::npos) << res->stdout_text;
+    EXPECT_EQ(res->stdout_text.find("SL=xx(1)"), std::string::npos) << res->stdout_text;
+  }
+
+  // 6. Malformed `modtree` directives fail closed with kInvalidOption.
+  EXPECT_FALSE(ParseInitRegConfigString("modtree sub_unit -1 0\n", "mt_neg.cfg").has_value());
+  EXPECT_FALSE(ParseInitRegConfigString("modtree sub_unit bad 0\n", "mt_bad.cfg").has_value());
+  EXPECT_FALSE(ParseInitRegConfigString("modtree sub_unit\n", "mt_short.cfg").has_value());
+
+  std::filesystem::remove_all(tmp_dir);
+}
+
 }  // namespace
 }  // namespace svpp::sim

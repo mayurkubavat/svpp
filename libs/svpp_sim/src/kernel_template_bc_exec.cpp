@@ -603,6 +603,7 @@ void Kernel::Impl::CommitNarrow64Write(const ir::SimDesign& design, StateBuffer&
       (sidx < signal_hook_flags_.size()) ? signal_hook_flags_[sidx] : static_cast<uint8_t>(0xFFu);
   const bool need_slow_fallback =
       (!meta.four_state && w.xz != 0u) ||
+      (gls_timing != nullptr && !in_gls_commit_ && gls_timing->IsTimedSignal(w.sig)) ||
       ((gate_switch != nullptr || gls_timing != nullptr) &&
        (hflags & kHookGlsOrGateSwitch) != 0u);
   if (need_slow_fallback) [[unlikely]] {

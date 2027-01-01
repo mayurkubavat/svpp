@@ -91,6 +91,14 @@ inline constexpr uint64_t kGoldenRatio64 = 0x9e3779b97f4a7c15ULL;
   return out;
 }
 
+[[nodiscard]] std::optional<InitRegMode> ParseInitRegModeToken(
+    std::string_view s, bool allow_none = true) noexcept {
+  if (allow_none && (s == "x" || s == "X")) {
+    return InitRegMode::kNone;
+  }
+  return ParseInitRegMode(s, allow_none);
+}
+
 [[nodiscard]] std::optional<uint64_t> ParseStrictU64(std::string_view raw) noexcept {
   if (raw.empty()) {
     return std::nullopt;
@@ -218,6 +226,30 @@ inline constexpr uint64_t kGoldenRatio64 = 0x9e3779b97f4a7c15ULL;
   return {};
 }
 
+[[nodiscard]] bool MatchModuleTree(const ir::SimDesign& design, ScopeId scope,
+                                   std::string_view pattern, uint32_t max_depth) noexcept {
+  if (pattern.empty()) {
+    return false;
+  }
+  ScopeId cur = scope;
+  uint32_t mod_level = 0u;
+  for (uint32_t guard = 0u; guard < 256u && cur.IsValid() && cur.Index() < design.scopes.size();
+       ++guard) {
+    const ir::SimScope& sc = design.scopes[cur.Index()];
+    if (!sc.module_name.empty()) {
+      ++mod_level;
+      if (max_depth > 0u && mod_level > max_depth) {
+        return false;
+      }
+      if (ir::GlobMatchHier(pattern, sc.module_name)) {
+        return true;
+      }
+    }
+    cur = sc.parent;
+  }
+  return false;
+}
+
 /// Replaces only `Bit4::kX` bits (`~val & xz`) in `base` according to `mode`, preserving any
 /// explicit `0`, `1`, or `Z` bits and ensuring clean 2-state `0`/`1` output on initialized bits.
 [[nodiscard]] Logic4 ApplyInitRegToLogic4(const Logic4& base, uint32_t width, bool is_signed,
@@ -283,11 +315,11 @@ Result<InitRegConfig> ParseInitRegConfigString(std::string_view text,
               fmt::format("{}:{}: 'default' directive expects 1 mode argument", virtual_name,
                           line_no)));
         }
-        const auto m = ParseInitRegMode(toks[1], /*allow_none=*/true);
+        const auto m = ParseInitRegModeToken(toks[1], /*allow_none=*/true);
         if (!m.has_value()) {
           return std::unexpected(Error::Make(
               ErrorCode::kInvalidOption,
-              fmt::format("{}:{}: invalid initreg mode '{}' (expected 0|1|random|none|noinit)",
+              fmt::format("{}:{}: invalid initreg mode '{}' (expected 0|1|random|none|noinit|x)",
                           virtual_name, line_no, toks[1])));
         }
         cfg.mode = *m;
@@ -299,11 +331,11 @@ Result<InitRegConfig> ParseInitRegConfigString(std::string_view text,
               fmt::format("{}:{}: '{}' directive expects '<pattern> <mode>'", virtual_name, line_no,
                           kw)));
         }
-        const auto m = ParseInitRegMode(toks[2], /*allow_none=*/true);
+        const auto m = ParseInitRegModeToken(toks[2], /*allow_none=*/true);
         if (!m.has_value()) {
           return std::unexpected(Error::Make(
               ErrorCode::kInvalidOption,
-              fmt::format("{}:{}: invalid initreg mode '{}' (expected 0|1|random|none|noinit)",
+              fmt::format("{}:{}: invalid initreg mode '{}' (expected 0|1|random|none|noinit|x)",
                           virtual_name, line_no, toks[2])));
         }
         cfg.rules.push_back(InitRegRule{
@@ -313,16 +345,17 @@ Result<InitRegConfig> ParseInitRegConfigString(std::string_view text,
             .max_depth = 0u,
             .line = line_no,
         });
-      } else if (kw == "tree") {
+      } else if (kw == "tree" || kw == "modtree") {
+        const bool is_modtree = (kw == "modtree");
         if (toks.size() != 3u && toks.size() != 4u) {
           return std::unexpected(Error::Make(
               ErrorCode::kInvalidOption,
-              fmt::format("{}:{}: 'tree' directive expects '<pattern> [<depth>] <mode>'",
-                          virtual_name, line_no)));
+              fmt::format("{}:{}: '{}' directive expects '<pattern> [<depth>] <mode>'",
+                          virtual_name, line_no, kw)));
         }
         const std::string_view pat_tok = toks[1];
-        if (pat_tok.empty() || pat_tok.front() == '.' || pat_tok.back() == '.' ||
-            pat_tok.find("..") != std::string_view::npos) {
+        if (pat_tok.empty() || (!is_modtree && (pat_tok.front() == '.' || pat_tok.back() == '.' ||
+                                                pat_tok.find("..") != std::string_view::npos))) {
           return std::unexpected(Error::Make(
               ErrorCode::kInvalidOption,
               fmt::format("{}:{}: invalid tree path '{}' (empty hierarchy segment)", virtual_name,
@@ -336,20 +369,20 @@ Result<InitRegConfig> ParseInitRegConfigString(std::string_view text,
               *depth_u64 > static_cast<uint64_t>(std::numeric_limits<uint32_t>::max())) {
             return std::unexpected(Error::Make(
                 ErrorCode::kInvalidOption,
-                fmt::format("{}:{}: invalid tree depth '{}' (expected non-negative 32-bit integer)",
-                            virtual_name, line_no, toks[2])));
+                fmt::format("{}:{}: invalid {} depth '{}' (expected non-negative 32-bit integer)",
+                            virtual_name, line_no, kw, toks[2])));
           }
           max_depth = static_cast<uint32_t>(*depth_u64);
         }
-        const auto m = ParseInitRegMode(mode_tok, /*allow_none=*/true);
+        const auto m = ParseInitRegModeToken(mode_tok, /*allow_none=*/true);
         if (!m.has_value()) {
           return std::unexpected(Error::Make(
               ErrorCode::kInvalidOption,
-              fmt::format("{}:{}: invalid initreg mode '{}' (expected 0|1|random|none|noinit)",
+              fmt::format("{}:{}: invalid initreg mode '{}' (expected 0|1|random|none|noinit|x)",
                           virtual_name, line_no, mode_tok)));
         }
         cfg.rules.push_back(InitRegRule{
-            .kind = InitRegRuleKind::kTree,
+            .kind = is_modtree ? InitRegRuleKind::kModuleTree : InitRegRuleKind::kTree,
             .pattern = std::string(toks[1]),
             .mode = *m,
             .max_depth = max_depth,
@@ -359,7 +392,7 @@ Result<InitRegConfig> ParseInitRegConfigString(std::string_view text,
         return std::unexpected(Error::Make(
             ErrorCode::kInvalidOption,
             fmt::format("{}:{}: unknown initreg config directive '{}' "
-                        "(expected default|instance|module|tree)",
+                        "(expected default|instance|module|tree|modtree)",
                         virtual_name, line_no, kw)));
       }
     }
@@ -426,6 +459,9 @@ InitRegMode ResolvedInitRegPlan::ModeForScope(const ir::SimDesign& design, Scope
         break;
       case InitRegRuleKind::kModule:
         matched = !mod_name.empty() && ir::GlobMatchHier(rule.pattern, mod_name);
+        break;
+      case InitRegRuleKind::kModuleTree:
+        matched = MatchModuleTree(design, scope, rule.pattern, rule.max_depth);
         break;
     }
     if (matched) {
@@ -513,7 +549,7 @@ Result<ResolvedInitRegPlan> ResolveInitRegPlan(const RunOptions& options) {
                         is_compat ? "vcs+initreg+" : "initreg+")));
       }
       pa_config = std::filesystem::path(pval);
-    } else if (const auto m = ParseInitRegMode(rest, /*allow_none=*/true); m.has_value()) {
+    } else if (const auto m = ParseInitRegModeToken(rest, /*allow_none=*/true); m.has_value()) {
       pa_mode = *m;
     } else if (is_compat) {
       if (const auto parsed = ParseStrictU64(rest); parsed.has_value()) {

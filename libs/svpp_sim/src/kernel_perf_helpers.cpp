@@ -433,7 +433,7 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
                                  net_needs_gate_switch_[ni] != 0u));
   const bool sig_has_gls_or_gs_hook =
       (gls_timing != nullptr && !in_gls_commit_ &&
-       (net.signal.Index() >= signal_hook_flags_.size() ||
+       (gls_timing->IsTimedSignal(net.signal) || net.signal.Index() >= signal_hook_flags_.size() ||
         (signal_hook_flags_[net.signal.Index()] & kHookGlsOrGateSwitch) != 0u)) ||
       (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid() &&
        (net.signal.Index() >= signal_hook_flags_.size() ||

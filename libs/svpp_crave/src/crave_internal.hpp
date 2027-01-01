@@ -496,6 +496,9 @@ class SvppCraveSolver final : public sim::ConstraintSolver {
   void InvalidateObjectTemplates(uint32_t object_id_raw);
   void ClearAllTemplates();
   void EmitCrvProfileSummaryIfEnabled() const noexcept;
+  void EmitUnsatProfileIfEnabled(const sim::SolveOutcome& out, size_t var_count,
+                                 size_t block_count, size_t item_count,
+                                 uint64_t elapsed_ns) const noexcept;
 
   CraveBackend backend_ = CraveBackend::kZ3;
   std::string backend_name_;
@@ -593,6 +596,12 @@ struct ForeachIterRange {
   int64_t step = 1;
   size_t count = 0;
 };
+
+/// @brief Formats an opt-in `[svpp crv unsat]` diagnostic summary line for `SVPP_CRV_PROFILE`.
+[[nodiscard]] std::string FormatCrvUnsatProfileLine(const sim::SolveOutcome& out,
+                                                    std::string_view backend_name,
+                                                    size_t var_count, size_t block_count,
+                                                    size_t item_count, uint64_t elapsed_ns);
 
 /// @brief Resolves `foreach` bounds from either `"__fixed:<lo>:<size>:<desc>"` or `array_sizes`.
 [[nodiscard]] ForeachIterRange ResolveForeachRange(

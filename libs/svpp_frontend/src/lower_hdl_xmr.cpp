@@ -2,10 +2,13 @@
  * @file lower_hdl_xmr.cpp
  * @brief Lowering for native event-driven hierarchical HDL control system tasks
  *        (`$hdl_xmr_force`, `$hdl_xmr_release`, `$hdl_xmr_deposit`,
- *        `$hdl_xmr_mirror`, `$hdl_xmr_mirror_force`, `$hdl_xmr`).
+ *        `$hdl_xmr_mirror`, `$hdl_xmr_mirror_force`, `$hdl_xmr`,
+ *        `$xm_force`, `$xm_release`, `$xm_deposit`, `$xm_mirror`,
+ *        `$xm_mirror_force`).
  */
 #include <fmt/format.h>
 
+#include <charconv>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -20,20 +23,52 @@ namespace {
 
 std::optional<ir::HdlXmrOpIrStmt::Kind> HdlXmrTaskKind(std::string_view name) noexcept {
   using K = ir::HdlXmrOpIrStmt::Kind;
-  if (name == "$hdl_xmr_force") {
+  if (name == "$hdl_xmr_force" || name == "$xm_force") {
     return K::kForce;
   }
-  if (name == "$hdl_xmr_release") {
+  if (name == "$hdl_xmr_release" || name == "$xm_release") {
     return K::kRelease;
   }
-  if (name == "$hdl_xmr_deposit") {
+  if (name == "$hdl_xmr_deposit" || name == "$xm_deposit") {
     return K::kDeposit;
   }
-  if (name == "$hdl_xmr_mirror" || name == "$hdl_xmr") {
+  if (name == "$hdl_xmr_mirror" || name == "$hdl_xmr" || name == "$xm_mirror") {
     return K::kMirror;
   }
-  if (name == "$hdl_xmr_mirror_force") {
+  if (name == "$hdl_xmr_mirror_force" || name == "$xm_mirror_force") {
     return K::kMirrorForce;
+  }
+  return std::nullopt;
+}
+
+/// Parses a quoted numeric/SV literal value used with `$xm_force`/`$xm_deposit` (e.g. `"8'hAB"`,
+/// `"1'b1"`, `"1'bx"`, `"'hFF"`, `"42"`).
+std::optional<Logic4> TryParseXmStringValueLiteral(std::string_view raw) {
+  while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) {
+    raw.remove_prefix(1u);
+  }
+  while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) {
+    raw.remove_suffix(1u);
+  }
+  if (raw.empty()) {
+    return std::nullopt;
+  }
+  if (raw.find('\'') != std::string_view::npos) {
+    if (auto lv = Logic4::ParseSvLiteral(raw); lv.has_value()) {
+      return lv;
+    }
+    if (raw.front() == '\'') {
+      const std::string sized = fmt::format("64{}", raw);
+      if (auto lv = Logic4::ParseSvLiteral(sized); lv.has_value()) {
+        return lv;
+      }
+    }
+    return std::nullopt;
+  }
+  uint64_t val = 0u;
+  const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val, 10);
+  if (ec == std::errc{} && ptr == raw.data() + raw.size()) {
+    return Logic4::FromU64(64u, val, false);
   }
   return std::nullopt;
 }
@@ -317,12 +352,33 @@ std::optional<Result<ir::IrStmtPtr>> Lowerer::TryLowerHdlXmrStmt(
   if (sidx.has_value() && *sidx < scopes_.size()) {
     stmt.caller_scope = scopes_[*sidx].scope_id;
   }
-  SVPP_ASSIGN_OR_RETURN(stmt.arg0, lower_path_arg(*call.args[0]));
-  if (*kind == ir::HdlXmrOpIrStmt::Kind::kForce || *kind == ir::HdlXmrOpIrStmt::Kind::kDeposit) {
-    SVPP_ASSIGN_OR_RETURN(stmt.arg1, LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx));
-  } else if (*kind == ir::HdlXmrOpIrStmt::Kind::kMirror ||
-             *kind == ir::HdlXmrOpIrStmt::Kind::kMirrorForce) {
-    SVPP_ASSIGN_OR_RETURN(stmt.arg1, lower_path_arg(*call.args[1]));
+  const bool is_xm_alias = name.starts_with("$xm_");
+  if (*kind == ir::HdlXmrOpIrStmt::Kind::kMirror ||
+      *kind == ir::HdlXmrOpIrStmt::Kind::kMirrorForce) {
+    // `$xm_mirror(dst, src)` / `$xm_mirror_force(dst, src)` take destination first and source
+    // second, whereas `HdlXmrOpIrStmt` stores `arg0 = src` and `arg1 = dst`.
+    const lang::Expr& src_arg = is_xm_alias ? *call.args[1] : *call.args[0];
+    const lang::Expr& dst_arg = is_xm_alias ? *call.args[0] : *call.args[1];
+    SVPP_ASSIGN_OR_RETURN(stmt.arg0, lower_path_arg(src_arg));
+    SVPP_ASSIGN_OR_RETURN(stmt.arg1, lower_path_arg(dst_arg));
+  } else {
+    SVPP_ASSIGN_OR_RETURN(stmt.arg0, lower_path_arg(*call.args[0]));
+    if (*kind == ir::HdlXmrOpIrStmt::Kind::kForce || *kind == ir::HdlXmrOpIrStmt::Kind::kDeposit) {
+      if (is_xm_alias) {
+        if (const auto* sl = std::get_if<lang::StringLiteralExpr>(&call.args[1]->node);
+            sl != nullptr) {
+          if (auto parsed = TryParseXmStringValueLiteral(sl->value); parsed.has_value()) {
+            stmt.arg1 = std::make_unique<ir::IrExpr>(ir::IrExpr{
+                .node = ir::ConstExpr{.value = std::move(*parsed)},
+                .loc = call.args[1]->loc,
+            });
+          }
+        }
+      }
+      if (stmt.arg1 == nullptr) {
+        SVPP_ASSIGN_OR_RETURN(stmt.arg1, LowerExpr(*call.args[1], sidx, fb, nullptr, pkg_ctx));
+      }
+    }
   }
   return std::make_unique<ir::IrStmt>(ir::IrStmt{.node = std::move(stmt), .loc = loc});
 }

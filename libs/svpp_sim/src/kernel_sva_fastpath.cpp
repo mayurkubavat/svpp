@@ -384,7 +384,7 @@ void Kernel::Impl::CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer
         const bool wants_vac_hook = has_hook && owner_kernel_->hook_->WantsVacuousAssertionEvents();
         const bool retain_vac =
             trace_vacuous_asserts_ &&
-            retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+            CanRetainNonFailAssertionEvent();
         if (retain_vac || wants_vac_hook) {
           AssertionEvent ev{
               .time = now,

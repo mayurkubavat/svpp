@@ -1146,4 +1146,100 @@ TEST(SvppDebugForceTest, HdlXmrSupportsStringLocalparamsParametersAndImportedPac
       << r->stdout_text;
 }
 
+TEST(SvppDebugForceTest, XmForceReleaseDepositAndMirrorAliases) {
+  constexpr const char* kSv = R"sv(
+    module dut(
+      input  logic       clk,
+      input  logic [7:0] port_in,
+      output logic [7:0] port_out
+    );
+      logic [15:0] bus = 16'h1234;
+      logic [7:0]  mem [0:3];
+      wire  [7:0]  w_sig;
+      assign w_sig = 8'h22;
+      assign port_out = port_in;
+
+      always @(posedge clk) begin
+        bus[7:0] <= 8'h56;
+        mem[2]   <= 8'h99;
+      end
+    endmodule
+
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] top_in = 8'h33;
+      logic [7:0] top_out;
+      logic [7:0] src = 8'h10;
+      logic [7:0] mir_dst = 8'h00;
+      wire  [7:0] mir_force_dst;
+      assign mir_force_dst = 8'hEE;
+      always #5 clk = ~clk;
+
+      dut u_dut(.clk(clk), .port_in(top_in), .port_out(top_out));
+
+      initial begin
+        #1;
+        // Deposit with both quoted SV literal string and numeric expression.
+        $xm_deposit("top.u_dut.bus[15:8]", "8'hAB");
+        $xm_deposit("top.u_dut.mem[2]", 8'h44);
+        #1;
+        $display("XD1 bus=%04h mem2=%02h", u_dut.bus, u_dut.mem[2]);
+
+        // Force bit-slice, array element, wire, and DUT input port (must not be port-collapsed).
+        $xm_force("top.u_dut.bus[15:8]", "8'hCD");
+        $xm_force("top.u_dut.mem[2]", 8'hAA);
+        $xm_force("top.u_dut.w_sig", "8'hFF");
+        $xm_force("top.u_dut.port_in", "8'hE7");
+        #2;
+        $display("XB1 port_out=%02h top_in=%02h", top_out, top_in);
+        #2;  // posedge clk at t=5 ran
+        $display("XF1 bus=%04h mem2=%02h w=%02h", u_dut.bus, u_dut.mem[2], u_dut.w_sig);
+
+        // Release all forces.
+        $xm_release("top.u_dut.bus[15:8]");
+        $xm_release("top.u_dut.mem[2]");
+        $xm_release("top.u_dut.w_sig");
+        $xm_release("top.u_dut.port_in");
+        #1;
+        $display("XR1 bus=%04h mem2=%02h w=%02h port_out=%02h",
+                 u_dut.bus, u_dut.mem[2], u_dut.w_sig, top_out);
+
+        // `$xm_mirror(dst, src)` and `$xm_mirror_force(dst, src)` destination-first convention.
+        $xm_mirror("top.mir_dst", "top.src");
+        $xm_mirror_force("top.mir_force_dst", "top.src");
+        $display("XM0 src=%02h dst=%02h fdst=%02h", src, mir_dst, mir_force_dst);
+        src = 8'h7A;
+        #1;
+        $display("XM1 src=%02h dst=%02h fdst=%02h", src, mir_dst, mir_force_dst);
+        $xm_release("top.mir_dst");
+        $xm_release("top.mir_force_dst");
+        #1;
+        src = 8'h91;
+        #1;
+        $display("XM2 src=%02h dst=%02h fdst=%02h", src, mir_dst, mir_force_dst);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = frontend::CompileString("xm_force_aliases.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto r = Kernel(*design).Run();
+  ASSERT_TRUE(r.has_value()) << r.error().Format();
+  EXPECT_NE(r->stdout_text.find("XD1 bus=ab34 mem2=44\n"), std::string::npos) << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("XB1 port_out=e7 top_in=33\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("XF1 bus=cd56 mem2=aa w=ff\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("XR1 bus=ab56 mem2=99 w=22 port_out=33\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("XM0 src=10 dst=10 fdst=10\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("XM1 src=7a dst=7a fdst=7a\n"), std::string::npos)
+      << r->stdout_text;
+  EXPECT_NE(r->stdout_text.find("XM2 src=91 dst=7a fdst=ee\n"), std::string::npos)
+      << r->stdout_text;
+}
+
 }  // namespace

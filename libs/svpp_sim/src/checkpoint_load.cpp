@@ -37,7 +37,7 @@ namespace svpp::sim {
 
 Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   SVPP_ASSIGN_OR_RETURN(ckpt_detail::RawCheckpointFile f,
-                        ckpt_detail::ReadAndVerifyCheckpointFile(path));
+                        ckpt_detail::ReadAndVerifyCheckpointFile(path, options_.max_checkpoint_bytes));
 
   const uint64_t expected_hash = ckpt_detail::ComputeDesignFingerprint(design_);
   if (f.meta.design_hash != expected_hash) {
@@ -696,7 +696,7 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
   impl_->ClearPendingSvaTicks();
   impl_->fired_sva_clocks.clear();
   impl_->pending_sva_match_calls.clear();
-  impl_->pending_sample_clock_ticks.clear();
+  impl_->ClearPendingSampleClockTicks();
   impl_->clock_sva_history.clear();
   for (auto& site : impl_->gated_past_sites) {
     site.values.clear();
@@ -774,7 +774,8 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
 
   // Open VCD stream if requested on restarted kernel.
   if (options_.vcd_path.has_value() && !impl_->vcd.IsOpen()) {
-    SVPP_RETURN_IF_ERROR(impl_->vcd.Open(*options_.vcd_path, design_));
+    SVPP_RETURN_IF_ERROR(impl_->vcd.Open(*options_.vcd_path, design_, {},
+                                         options_.wave_max_array_elems));
     std::vector<Logic4> init_vals;
     init_vals.reserve(design_.signals.size());
     for (size_t i = 0; i < design_.signals.size(); ++i) {

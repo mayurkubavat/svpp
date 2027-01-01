@@ -82,10 +82,16 @@ struct CheckpointMetadata {
   std::string raw_json;              ///< Unmodified JSON metadata header string.
 };
 
+/// @brief Default maximum serialized binary checkpoint payload size in bytes (4 GiB).
+inline constexpr uint64_t kDefaultMaxCheckpointBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
+
 /// @brief Reads and validates the header and FNV-1a checksum of a checkpoint file without loading
 ///        its runtime payload into a kernel.
 /// @param path Filesystem path to the checkpoint file to inspect.
-/// @return Decoded `CheckpointMetadata` on success, or an I/O / integrity error.
-[[nodiscard]] Result<CheckpointMetadata> InspectCheckpoint(const std::filesystem::path& path);
+/// @param max_payload_bytes Maximum allowed binary payload size in bytes (`0` = unlimited).
+/// @return Decoded `CheckpointMetadata` on success, or an I/O / integrity / resource-limit error.
+[[nodiscard]] Result<CheckpointMetadata> InspectCheckpoint(
+    const std::filesystem::path& path,
+    uint64_t max_payload_bytes = kDefaultMaxCheckpointBytes);
 
 }  // namespace svpp::sim

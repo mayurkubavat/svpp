@@ -60,10 +60,7 @@ constexpr std::array<uint8_t, 16> kCkptMagic = {
 };
 constexpr uint32_t kCkptVersion = 10u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
-constexpr uint64_t kMaxCkptPayloadBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
-constexpr uint64_t kMaxCkptFileBytes =
-    kCkptFramingOverheadBytes + kMaxCkptHeaderJsonBytes + kMaxCkptPayloadBytes;
 
 uint64_t HashU64(uint64_t h, uint64_t v) noexcept {
   std::array<uint8_t, 8> buf{};
@@ -101,7 +98,8 @@ uint64_t ComputeDesignFingerprint(const ir::SimDesign& design) noexcept {
   return h;
 }
 
-Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::path& path) {
+Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::path& path,
+                                                      uint64_t max_payload_bytes) {
   std::ifstream in(path, std::ios::binary | std::ios::ate);
   if (!in.is_open()) {
     return std::unexpected(
@@ -114,10 +112,16 @@ Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::pat
   }
   // Enforce the file size cap before allocating the read buffer so oversized or crafted
   // files cannot cause an unbounded heap allocation.
-  if (std::cmp_greater(fsize, kMaxCkptFileBytes)) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo, fmt::format("checkpoint '{}' exceeds maximum allowed size ({} bytes)",
-                                    path.string(), kMaxCkptFileBytes)));
+  if (max_payload_bytes > 0u) {
+    const uint64_t overhead = kCkptFramingOverheadBytes + kMaxCkptHeaderJsonBytes;
+    const uint64_t max_file_bytes =
+        (max_payload_bytes > UINT64_MAX - overhead) ? UINT64_MAX : (overhead + max_payload_bytes);
+    if (std::cmp_greater(fsize, max_file_bytes)) {
+      return std::unexpected(Error::Make(
+          ErrorCode::kResourceLimit,
+          fmt::format("checkpoint '{}' exceeds maximum allowed size ({} bytes)", path.string(),
+                      max_file_bytes)));
+    }
   }
 
   std::vector<uint8_t> raw(static_cast<size_t>(fsize));
@@ -156,9 +160,14 @@ Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(const std::filesystem::pat
   hdr.pos += json_len;
 
   uint64_t payload_len = 0;
-  if (!hdr.U64(payload_len) || payload_len > kMaxCkptPayloadBytes ||
-      !hdr.Need(static_cast<size_t>(payload_len))) {
+  if (!hdr.U64(payload_len) || payload_len > static_cast<uint64_t>(hdr.buf.size() - hdr.pos)) {
     return std::unexpected(Error::Make(ErrorCode::kIo, "invalid checkpoint payload length"));
+  }
+  if (max_payload_bytes > 0u && payload_len > max_payload_bytes) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kResourceLimit,
+        fmt::format("checkpoint '{}' payload ({} bytes) exceeds max_checkpoint_bytes ({} bytes)",
+                    path.string(), payload_len, max_payload_bytes)));
   }
   const auto payload_len_sz = static_cast<size_t>(payload_len);
   std::vector<uint8_t> payload(
@@ -213,9 +222,10 @@ void WriteStateBufferSection(BinWriter& w, const ir::SimDesign& design, const St
 
 }  // namespace ckpt_detail
 
-Result<CheckpointMetadata> InspectCheckpoint(const std::filesystem::path& path) {
+Result<CheckpointMetadata> InspectCheckpoint(const std::filesystem::path& path,
+                                             uint64_t max_payload_bytes) {
   SVPP_ASSIGN_OR_RETURN(ckpt_detail::RawCheckpointFile f,
-                        ckpt_detail::ReadAndVerifyCheckpointFile(path));
+                        ckpt_detail::ReadAndVerifyCheckpointFile(path, max_payload_bytes));
   return f.meta;
 }
 
@@ -471,6 +481,13 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
   w.Bytes(upf_blob);
   w.Bytes(dpi_blob);
   w.Bytes(vpi_blob);
+  if (options_.max_checkpoint_bytes > 0u &&
+      static_cast<uint64_t>(w.buf.size()) > options_.max_checkpoint_bytes) {
+    return std::unexpected(Error::Make(
+        ErrorCode::kResourceLimit,
+        fmt::format("checkpoint payload ({} bytes) exceeds max_checkpoint_bytes ({} bytes)",
+                    w.buf.size(), options_.max_checkpoint_bytes)));
+  }
 
   // Assemble framed file with JSON metadata header + binary payload + FNV-1a checksum.
   const std::string json_hdr = fmt::format(

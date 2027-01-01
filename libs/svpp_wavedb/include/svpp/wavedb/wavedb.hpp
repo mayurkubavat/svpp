@@ -48,6 +48,8 @@ namespace svpp::wavedb {
 inline constexpr std::string_view kEvidenceSchemaV1 = "svpp.evidence/1";
 /// @brief Default byte budget for `EvidencePacket::ToJson()` 4-stage compaction.
 inline constexpr size_t kDefaultBudgetBytes = 8192;
+/// @brief Default maximum unpacked array elements captured per array (`0` = unlimited).
+inline constexpr uint32_t kDefaultWaveMaxArrayElems = 65536u;
 
 /// @brief Identifies which of the five `svpp.evidence/1` seams produced an `EvidencePacket`.
 enum class EvidenceKind : uint8_t {
@@ -86,6 +88,21 @@ struct DeltaTransitionEntry {
   std::string source_loc;  ///< Source location of the driving process (if known).
 };
 
+/// @brief Packed struct member bit-slice descriptor attached to a `WaveSignalRecord`.
+struct WaveStructField {
+  std::string name;         ///< Member field identifier.
+  uint32_t lsb_offset = 0;  ///< Zero-based bit LSB offset within the enclosing packed struct.
+  uint32_t width = 1;       ///< Member field bit width.
+};
+
+/// @brief Enumeration value-to-literal mapping table attached to a `WaveDb` / FST hierarchy.
+struct WaveEnumTable {
+  std::string name;    ///< Enum type name.
+  uint32_t width = 1;  ///< Bit width of each enumerator value.
+  /// @brief Ordered `(literal_name, msb_first_bitstring)` pairs for this enumeration.
+  std::vector<std::pair<std::string, std::string>> members;
+};
+
 /// @brief Per-signal metadata and time-ordered transition history stored in `WaveDb`.
 struct WaveSignalRecord {
   SignalId id = SignalId::Invalid();  ///< Stable signal ID within this `WaveDb`.
@@ -95,6 +112,10 @@ struct WaveSignalRecord {
   bool is_real = false;               ///< `true` for IEEE-754 `real` signals.
   bool ip_protected_hidden = false;   ///< `true` when IEEE 1735 rights forbid waveform visibility.
   bool ip_debug_hidden = false;       ///< `true` when IEEE 1735 rights forbid debug/driver trace.
+  std::optional<uint32_t>
+      enum_table_idx;  ///< Optional 0-based index into `WaveDb::EnumTables()` for enum signals.
+  std::vector<WaveStructField>
+      packed_struct_fields;  ///< Packed struct member layout (empty for non-struct signals).
   std::vector<WaveTransition> transitions;  ///< Non-decreasing `(time, delta)` transition stream.
 };
 
@@ -257,6 +278,8 @@ struct FstDumpFilter {
       4ULL * 1024ULL * 1024ULL;   ///< Max raw VC bytes before flushing a block.
   uint64_t dump_limit_bytes = 0;  ///< Optional `$dumplimit(bytes)` cap (`0` = unlimited).
   bool include_arrays = true;     ///< Include multidimensional unpacked array elements.
+  uint32_t max_array_elems =
+      kDefaultWaveMaxArrayElems;  ///< Max unpacked elements expanded per array (`0` = unlimited).
   /// @brief Optional additional `(depth, scope)` rules when multiple `$dumpvars` targets are
   /// active.
   std::vector<std::pair<uint32_t, std::string>> extra_scopes;
@@ -465,6 +488,48 @@ class WaveDb {
   /// @return Memory cap in bytes.
   [[nodiscard]] uint64_t MemoryCapBytes() const noexcept { return memory_cap_bytes_; }
 
+  /// @brief Sets the maximum number of unpacked array elements captured per array (`0` =
+  /// unlimited).
+  /// @param max_elems Maximum element count per unpacked array.
+  void SetMaxArrayElems(uint32_t max_elems) noexcept { max_array_elems_ = max_elems; }
+
+  /// @brief Returns the configured per-array unpacked element capture limit (`0` = unlimited).
+  /// @return Maximum unpacked elements captured per array.
+  [[nodiscard]] uint32_t MaxArrayElems() const noexcept { return max_array_elems_; }
+
+  /// @brief Registers an enumeration value-to-literal table and returns its 0-based table index.
+  /// @param table Enumeration definition table to append.
+  /// @return Zero-based index into `EnumTables()`.
+  [[nodiscard]] uint32_t AddEnumTable(WaveEnumTable table) {
+    const auto idx = static_cast<uint32_t>(enum_tables_.size());
+    enum_tables_.push_back(std::move(table));
+    return idx;
+  }
+
+  /// @brief Returns all registered enumeration tables associated with this waveform database.
+  /// @return Const reference to the enumeration table list.
+  [[nodiscard]] const std::vector<WaveEnumTable>& EnumTables() const noexcept {
+    return enum_tables_;
+  }
+
+  /// @brief Associates signal @p sig with enumeration table index @p enum_table_idx.
+  /// @param sig Target signal ID.
+  /// @param enum_table_idx Zero-based index into `EnumTables()`.
+  void SetSignalEnumTable(SignalId sig, uint32_t enum_table_idx) noexcept {
+    if (sig.IsValid() && sig.Index() < signals_.size() && enum_table_idx < enum_tables_.size()) {
+      signals_[sig.Index()].enum_table_idx = enum_table_idx;
+    }
+  }
+
+  /// @brief Attaches packed struct member bit-slice metadata onto signal @p sig.
+  /// @param sig Target signal ID.
+  /// @param fields Ordered packed struct field descriptors.
+  void SetSignalPackedStructFields(SignalId sig, std::vector<WaveStructField> fields) {
+    if (sig.IsValid() && sig.Index() < signals_.size()) {
+      signals_[sig.Index()].packed_struct_fields = std::move(fields);
+    }
+  }
+
   /// @brief Returns the estimated current in-memory footprint in bytes.
   /// @return Estimated bytes accounted by `WaveDb`.
   [[nodiscard]] uint64_t EstimatedBytes() const noexcept { return estimated_bytes_; }
@@ -586,8 +651,10 @@ class WaveDb {
   std::vector<sim::PowerDomainEvent> power_events_;
   std::vector<sim::PstTransitionEvent> pst_transitions_;
   std::vector<TransactionRecord> transactions_;
+  std::vector<WaveEnumTable> enum_tables_;
   uint64_t max_time_ = 0;
   uint64_t memory_cap_bytes_ = 0;  ///< `0` means unlimited.
+  uint32_t max_array_elems_ = kDefaultWaveMaxArrayElems;  ///< `0` means unlimited.
   uint64_t estimated_bytes_ = 0;
   bool truncated_ = false;
   uint64_t dropped_transitions_ = 0;

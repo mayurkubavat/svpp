@@ -191,7 +191,7 @@ void GlsTimingEngine::RebuildSignalIndexes() {
   checks_by_ref_sig_.assign(n_sigs, {});
   checks_by_data_sig_.assign(n_sigs, {});
   delayed_links_by_orig_.assign(n_sigs, {});
-  is_timed_sig_.assign(n_sigs, false);
+  is_timed_sig_.assign(n_sigs, 0u);
   if (last_sig_change_time_.size() != n_sigs) {
     last_sig_change_time_.assign(n_sigs, UINT64_MAX);
     last_sig_old_bit_.assign(n_sigs, Bit4::kX);
@@ -212,13 +212,13 @@ void GlsTimingEngine::RebuildSignalIndexes() {
     const SignalId dst = specify_paths_[pi].ir.dst_sig;
     if (dst.IsValid() && dst.Index() < n_sigs) {
       paths_by_dst_sig_[dst.Index()].push_back(pi);
-      is_timed_sig_[dst.Index()] = true;
+      is_timed_sig_[dst.Index()] = 1u;
     }
   }
 
   for (const auto& [raw_sig, pd] : port_delays_by_sig_) {
     if (raw_sig < n_sigs && (pd.has_interconnect || pd.has_port)) {
-      is_timed_sig_[raw_sig] = true;
+      is_timed_sig_[raw_sig] = 1u;
     }
   }
 

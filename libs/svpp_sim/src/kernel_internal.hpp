@@ -2609,8 +2609,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     return HookWantsAssertionEvents() && owner_kernel_->hook_->WantsVacuousAssertionEvents();
   }
   [[nodiscard]] bool NeedsNonFailAssertionEvent() const noexcept {
-    return retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents ||
-           HookWantsAssertionEvents();
+    return CanRetainNonFailAssertionEvent() || HookWantsAssertionEvents();
   }
   void RecordAssertionEvent(AssertionEvent ev);
   void ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
@@ -2927,9 +2926,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] Result<bool> CommitOrInterceptGls(const ir::SimDesign& design, StateBuffer& state,
                                                   SignalId sig, const Logic4& val, Logic4& prev,
                                                   Logic4& cur, ProcessId driver) {
-    if (gls_timing != nullptr && !in_gls_commit_ &&
-        (sig.Index() >= signal_hook_flags_.size() ||
-         (signal_hook_flags_[sig.Index()] & kHookGlsOrGateSwitch) != 0u) &&
+    if (gls_timing != nullptr && !in_gls_commit_ && gls_timing->IsTimedSignal(sig) &&
         InterceptGlsWrite(design, state, sig, val, driver)) {
       return false;
     }

@@ -40,21 +40,9 @@ namespace {
 
 using namespace fst_detail;
 
-// Safe FST unpacked-array expansion caps: allow up to 64K-entry RTL SRAM/cache memories while
-// guarding against OOM from huge multi-megabyte behavioral DRAM arrays.
-constexpr uint32_t kMaxFstArrayElems = 65536u;
+// Default FST unpacked-array expansion guards when `max_array_elems` is left at its 64K default.
 constexpr uint64_t kMaxFstArrayTotalBits = 64ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kMaxFstTotalArrayElems = 262144u;
-
-size_t CountDots(std::string_view sv) noexcept {
-  size_t c = 0;
-  for (char ch : sv) {
-    if (ch == '.') {
-      ++c;
-    }
-  }
-  return c;
-}
 
 std::string Logic4ToAsciiMsb(const Logic4& v, uint32_t width) {
   std::string out(width, 'x');
@@ -127,7 +115,20 @@ void SerializeHierTree(const detail::HierNode& node, bool is_root, std::vector<u
   }
   for (const auto& v : node.vars) {
     ++var_count;
-    hier_buf.push_back(v.is_real ? kFstVtVcdReal : (v.is_wire ? kFstVtVcdWire : kFstVtVcdReg));
+    const bool has_struct = !v.packed_struct_fields.empty();
+    if (has_struct) {
+      AppendFstAttrBegin(hier_buf, kFstAtPack, kFstPtPacked,
+                         FormatPackedStructAttr(v.packed_struct_fields),
+                         static_cast<uint64_t>(v.packed_struct_fields.size()));
+    }
+    if (v.enum_handle.has_value()) {
+      AppendFstAttrBegin(hier_buf, kFstAtMisc, kFstMtEnumTable, "", *v.enum_handle);
+    }
+    const uint8_t vtype = v.is_real ? kFstVtVcdReal
+                                    : (v.enum_handle.has_value()
+                                           ? kFstVtSvEnum
+                                           : (v.is_wire ? kFstVtVcdWire : kFstVtVcdReg));
+    hier_buf.push_back(vtype);
     hier_buf.push_back(0u);  // FST_VD_IMPLICIT
     hier_buf.insert(hier_buf.end(), v.leaf_name.begin(), v.leaf_name.end());
     hier_buf.push_back(0u);
@@ -142,6 +143,9 @@ void SerializeHierTree(const detail::HierNode& node, bool is_root, std::vector<u
       AppendUleb128(hier_buf, 0u);  // alias = 0 => assign next sequential handle
       handles.push_back(AssignedHandle{.orig_index = v.orig_index, .width = v.width});
     }
+    if (has_struct) {
+      AppendFstAttrEnd(hier_buf);
+    }
   }
   for (const auto& ch : node.children) {
     SerializeHierTree(*ch, false, hier_buf, handles, orig_to_handle, scope_count, var_count);
@@ -151,48 +155,7 @@ void SerializeHierTree(const detail::HierNode& node, bool is_root, std::vector<u
   }
 }
 
-bool MatchesSingleDumpScope(std::string_view path, uint32_t depth,
-                            std::string_view scope) noexcept {
-  const size_t last_dot = path.rfind('.');
-  const std::string_view scope_path =
-      (last_dot == std::string_view::npos) ? std::string_view{} : path.substr(0, last_dot);
-
-  if (scope.empty()) {
-    if (depth == 0u || scope_path.empty()) {
-      return true;
-    }
-    const size_t scope_levels = CountDots(scope_path) + 1u;
-    return scope_levels <= depth;
-  }
-
-  if (path == scope || scope_path == scope) {
-    return true;
-  }
-  if (scope_path.size() > scope.size() && scope_path.starts_with(scope) &&
-      scope_path[scope.size()] == '.') {
-    if (depth == 0u) {
-      return true;
-    }
-    const std::string_view suffix = scope_path.substr(scope.size() + 1u);
-    const size_t rel_depth = 2u + CountDots(suffix);
-    return rel_depth <= depth;
-  }
-  return false;
-}
-
 }  // namespace
-
-bool MatchesDumpFilter(std::string_view path, const FstDumpFilter& filter) noexcept {
-  if (MatchesSingleDumpScope(path, filter.depth, filter.scope)) {
-    return true;
-  }
-  for (const auto& [d, sc] : filter.extra_scopes) {
-    if (MatchesSingleDumpScope(path, d, sc)) {
-      return true;
-    }
-  }
-  return false;
-}
 
 struct FstWriter::Impl {
   std::ofstream file;
@@ -400,7 +363,8 @@ struct FstWriter::Impl {
 
   Status OpenWithAliases(const std::filesystem::path& out_path,
                          const std::vector<SignalSpec>& signals,
-                         const std::vector<AliasSignalSpec>& aliases, const FstDumpFilter& flt) {
+                         const std::vector<AliasSignalSpec>& aliases, const FstDumpFilter& flt,
+                         const std::vector<WaveEnumTable>* enum_tables = nullptr) {
     sticky_error.reset();
     path = out_path;
     filter = flt;
@@ -411,13 +375,39 @@ struct FstWriter::Impl {
           ErrorCode::kIo, fmt::format("failed to open FST output '{}'", out_path.string())));
     }
 
+    hier_uncompressed.clear();
+    std::vector<uint32_t> enum_idx_to_handle;
+    if (enum_tables != nullptr && !enum_tables->empty()) {
+      enum_idx_to_handle.assign(enum_tables->size(), 0u);
+      uint32_t next_enum_handle = 1u;
+      for (const SignalSpec& sp : signals) {
+        if (sp.path.empty() || !sp.enum_table_idx.has_value() ||
+            *sp.enum_table_idx >= enum_tables->size() || !MatchesDumpFilter(sp.path, flt)) {
+          continue;
+        }
+        const uint32_t eidx = *sp.enum_table_idx;
+        if (enum_idx_to_handle[eidx] == 0u && !(*enum_tables)[eidx].members.empty()) {
+          enum_idx_to_handle[eidx] = next_enum_handle++;
+          AppendFstAttrBegin(hier_uncompressed, kFstAtMisc, kFstMtEnumTable,
+                             FormatEnumTableAttr((*enum_tables)[eidx]), enum_idx_to_handle[eidx]);
+        }
+      }
+    }
+
     detail::HierNode root;
     for (size_t i = 0; i < signals.size(); ++i) {
       if (signals[i].path.empty() || !MatchesDumpFilter(signals[i].path, flt)) {
         continue;
       }
+      std::optional<uint32_t> ehandle;
+      if (signals[i].enum_table_idx.has_value() &&
+          *signals[i].enum_table_idx < enum_idx_to_handle.size() &&
+          enum_idx_to_handle[*signals[i].enum_table_idx] > 0u) {
+        ehandle = enum_idx_to_handle[*signals[i].enum_table_idx];
+      }
       detail::InsertSignalIntoTree(root, signals[i].path, signals[i].width, signals[i].is_wire,
-                                   static_cast<uint32_t>(i), signals[i].is_real);
+                                   static_cast<uint32_t>(i), signals[i].is_real, ehandle,
+                                   signals[i].packed_struct_fields);
     }
     for (const AliasSignalSpec& al : aliases) {
       if (al.path.empty() || al.target_orig_index >= signals.size() ||
@@ -428,7 +418,6 @@ struct FstWriter::Impl {
                                    al.is_real);
     }
 
-    hier_uncompressed.clear();
     num_scopes = 0;
     num_vars = 0;
     orig_to_handle.assign(signals.size(), -1);
@@ -530,27 +519,36 @@ Status FstWriter::Flush() {
 
 Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& design,
                        const FstDumpFilter& filter) {
+  const std::vector<WaveEnumTable> enum_tables = detail::BuildWaveEnumTablesFromDesign(design);
   std::vector<SignalSpec> specs;
   specs.reserve(design.signals.size());
   for (const ir::SimSignal& s : design.signals) {
     const bool allowed = design.IsSignalWaveformAllowed(s.id);
+    const std::optional<uint32_t> etbl =
+        (s.enum_id.has_value() && *s.enum_id < enum_tables.size()) ? s.enum_id : std::nullopt;
     specs.push_back(SignalSpec{
         .path = allowed ? s.full_path : std::string{},
         .width = s.width,
         .is_wire = (s.net_kind != NetKind::kVar),
         .is_real = s.is_real,
+        .enum_table_idx = etbl,
+        .packed_struct_fields = detail::BuildWaveStructFields(s),
     });
   }
   std::vector<std::vector<uint32_t>> arr_map(design.arrays.size());
   if (filter.include_arrays) {
     uint64_t total_expanded_elems = 0u;
+    const uint32_t max_arr = filter.max_array_elems;
+    const bool apply_default_guards = (max_arr == kDefaultWaveMaxArrayElems);
     for (size_t ai = 0; ai < design.arrays.size(); ++ai) {
       const ir::SimArray& a = design.arrays[ai];
       const uint64_t total_bits =
           static_cast<uint64_t>(a.total_elems) * static_cast<uint64_t>(a.elem_width);
       if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u ||
-          a.total_elems > kMaxFstArrayElems || total_bits > kMaxFstArrayTotalBits ||
-          total_expanded_elems + a.total_elems > kMaxFstTotalArrayElems) {
+          (max_arr > 0u && a.total_elems > max_arr) ||
+          (apply_default_guards &&
+           (total_bits > kMaxFstArrayTotalBits ||
+            total_expanded_elems + a.total_elems > kMaxFstTotalArrayElems))) {
         continue;
       }
       total_expanded_elems += a.total_elems;
@@ -590,17 +588,18 @@ Status FstWriter::Open(const std::filesystem::path& path, const ir::SimDesign& d
   if (impl_->is_open) {
     SVPP_RETURN_IF_ERROR(Close());
   }
-  SVPP_RETURN_IF_ERROR(impl_->OpenWithAliases(path, specs, aliases, eff));
+  SVPP_RETURN_IF_ERROR(impl_->OpenWithAliases(path, specs, aliases, eff, &enum_tables));
   impl_->array_elem_to_spec = std::move(arr_map);
   return OkStatus();
 }
 
 Status FstWriter::OpenSignals(const std::filesystem::path& path,
-                              const std::vector<SignalSpec>& signals, const FstDumpFilter& filter) {
+                              const std::vector<SignalSpec>& signals, const FstDumpFilter& filter,
+                              const std::vector<WaveEnumTable>* enum_tables) {
   if (impl_->is_open) {
     SVPP_RETURN_IF_ERROR(Close());
   }
-  return impl_->OpenWithAliases(path, signals, {}, filter);
+  return impl_->OpenWithAliases(path, signals, {}, filter, enum_tables);
 }
 
 void FstWriter::WriteInitial(uint64_t time, const std::vector<Logic4>& values) {

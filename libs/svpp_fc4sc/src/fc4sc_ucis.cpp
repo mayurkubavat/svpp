@@ -352,15 +352,28 @@ Result<sim::CoverageReport> ReadUcisCoverageReport(std::string_view path) noexce
 }
 
 Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
-                       const sim::CodeCoverageReport* code_cov, std::string_view path) noexcept {
+                       const sim::CodeCoverageReport* code_cov, std::string_view path,
+                       std::span<const sim::AssertionCovItem> assertions) noexcept {
   try {
     if (path.empty()) {
       return std::unexpected(
           detail::MakeSafeErrorObj(ErrorCode::kIo, "SaveUnifiedUcis: empty output path"));
     }
-    if (func_cov == nullptr && code_cov == nullptr) {
+    if (func_cov == nullptr && code_cov == nullptr && assertions.empty()) {
       return std::unexpected(detail::MakeSafeErrorObj(
           ErrorCode::kInvalidOption, "SaveUnifiedUcis: no coverage data to write"));
+    }
+    if (!assertions.empty()) {
+      sim::UnifiedCoverageDb db;
+      if (code_cov != nullptr) {
+        db.code = *code_cov;
+      }
+      if (func_cov != nullptr) {
+        db.functional = func_cov->BuildReport();
+      }
+      db.assertions.assign(assertions.begin(), assertions.end());
+      sim::RecomputeAssertionCoverageSummary(db);
+      return sim::WriteUnifiedUcisXml(db, path);
     }
     if (func_cov == nullptr) {
       return sim::WriteCodeCoverageUcisXml(*code_cov, path, nullptr);

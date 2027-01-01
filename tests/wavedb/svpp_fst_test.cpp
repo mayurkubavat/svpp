@@ -451,4 +451,195 @@ TEST(SvppFstTest, RejectsMalformedSlebInt64MinOverflowAndOversizedVarLen) {
   }
 }
 
+TEST(SvppFstTest, WaveMaxArrayElemsDefault65536AndOverride) {
+  TempDir tmp("array_elems_cap");
+  constexpr const char* kSv = R"sv(
+module top;
+  logic [7:0] big_mem [0:4999];
+  logic [7:0] small_mem [0:7];
+  initial begin
+    big_mem[0] = 8'h11;
+    big_mem[4999] = 8'hEE;
+    small_mem[3] = 8'h5A;
+    #5;
+    big_mem[4999] = 8'hCC;
+    small_mem[3] = 8'hA5;
+    #5 $finish;
+  end
+endmodule
+)sv";
+
+  auto design = frontend::CompileString("array_cap_default.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // 1. Default WaveDb cap is 65536 (> old 4096), so 5000-element array is captured by default.
+  WaveDb default_db;
+  EXPECT_EQ(default_db.MaxArrayElems(), 65536u);
+  {
+    WaveDbRecorder rec(default_db, *design);
+    sim::Kernel k(*design);
+    rec.CaptureInitial(k.State());
+    k.SetPhaseHook(&rec);
+    ASSERT_TRUE(k.Run().has_value());
+  }
+  EXPECT_TRUE(default_db.FindSignal("top.big_mem[4999]").has_value());
+  const auto v_end = default_db.ValueAtPath("top.big_mem[4999]", 10);
+  ASSERT_TRUE(v_end.has_value());
+  EXPECT_EQ(v_end->value.ToU64().value_or(0u), 0xCCu);
+
+  // 2. Explicit lower cap (4) skips both 5000-element and 8-element arrays in WaveDb & FstWriter.
+  WaveDb capped_db;
+  capped_db.SetMaxArrayElems(4u);
+  const auto fst_capped = tmp.dir / "capped.fst";
+  FstWriter writer_capped;
+  FstDumpFilter f_cap;
+  f_cap.max_array_elems = 4u;
+  ASSERT_TRUE(writer_capped.Open(fst_capped, *design, f_cap).has_value());
+  {
+    WaveDbRecorder db_rec(capped_db, *design);
+    FstRecorder fst_rec(writer_capped, *design, &db_rec);
+    sim::Kernel k(*design);
+    db_rec.CaptureInitial(k.State());
+    fst_rec.CaptureInitial(k.State());
+    k.SetPhaseHook(&fst_rec);
+    ASSERT_TRUE(k.Run().has_value());
+  }
+  ASSERT_TRUE(writer_capped.Close().has_value());
+  EXPECT_FALSE(capped_db.FindSignal("top.big_mem[0]").has_value());
+  EXPECT_FALSE(capped_db.FindSignal("top.small_mem[3]").has_value());
+
+  auto loaded_capped = WaveDb::LoadFst(fst_capped);
+  ASSERT_TRUE(loaded_capped.has_value()) << loaded_capped.error().Format();
+  EXPECT_FALSE(loaded_capped->FindSignal("top.big_mem[0]").has_value());
+  EXPECT_FALSE(loaded_capped->FindSignal("top.small_mem[3]").has_value());
+
+  // 3. Zero (0 = unlimited) captures all elements in FstWriter as well.
+  const auto fst_unlim = tmp.dir / "unlim.fst";
+  FstWriter writer_unlim;
+  FstDumpFilter f_unlim;
+  f_unlim.max_array_elems = 0u;
+  ASSERT_TRUE(writer_unlim.Open(fst_unlim, *design, f_unlim).has_value());
+  {
+    FstRecorder fst_rec(writer_unlim, *design);
+    sim::Kernel k(*design);
+    fst_rec.CaptureInitial(k.State());
+    k.SetPhaseHook(&fst_rec);
+    ASSERT_TRUE(k.Run().has_value());
+  }
+  ASSERT_TRUE(writer_unlim.Close().has_value());
+  auto loaded_unlim = WaveDb::LoadFst(fst_unlim);
+  ASSERT_TRUE(loaded_unlim.has_value()) << loaded_unlim.error().Format();
+  ASSERT_TRUE(loaded_unlim->FindSignal("top.big_mem[4999]").has_value());
+  const auto v_unlim = loaded_unlim->ValueAtPath("top.big_mem[4999]", 10);
+  ASSERT_TRUE(v_unlim.has_value());
+  EXPECT_EQ(v_unlim->value.ToU64().value_or(0u), 0xCCu);
+}
+
+TEST(SvppFstTest, FstEnumTableAndPackedStructAttributesRoundtrip) {
+  TempDir tmp("enum_struct_attrs");
+  constexpr const char* kSv = R"sv(
+module top;
+  typedef enum logic [1:0] {
+    ST_IDLE = 2'b00,
+    ST_BUSY = 2'b01,
+    ST_DONE = 2'b10
+  } fsm_state_e;
+
+  typedef struct packed {
+    logic [7:0] addr;
+    logic [3:0] tag;
+    logic       valid;
+  } req_pkt_t;
+
+  fsm_state_e st = ST_IDLE;
+  req_pkt_t pkt = '0;
+
+  initial begin
+    #5;
+    st = ST_BUSY;
+    pkt = '{addr: 8'hA5, tag: 4'hC, valid: 1'b1};
+    #5;
+    st = ST_DONE;
+    pkt.valid = 1'b0;
+    #5 $finish;
+  end
+endmodule
+)sv";
+
+  auto design = frontend::CompileString("enum_struct_fst.sv", kSv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto live_fst = tmp.dir / "live.fst";
+  const auto offline_fst = tmp.dir / "offline.fst";
+
+  FstWriter writer;
+  ASSERT_TRUE(writer.Open(live_fst, *design).has_value());
+  WaveDb live_db;
+  {
+    WaveDbRecorder db_rec(live_db, *design);
+    FstRecorder fst_rec(writer, *design, &db_rec);
+    sim::Kernel k(*design);
+    db_rec.CaptureInitial(k.State());
+    fst_rec.CaptureInitial(k.State());
+    k.SetPhaseHook(&fst_rec);
+    ASSERT_TRUE(k.Run().has_value());
+  }
+  ASSERT_TRUE(writer.Close().has_value());
+  ASSERT_TRUE(live_db.WriteFst(offline_fst).has_value());
+
+  auto verify_loaded = [](const WaveDb& db, const char* label) {
+    ASSERT_FALSE(db.EnumTables().empty()) << label;
+    const auto st_id = db.FindSignal("top.st");
+    ASSERT_TRUE(st_id.has_value()) << label;
+    const auto& st_rec = db.Signals()[st_id->Index()];
+    ASSERT_TRUE(st_rec.enum_table_idx.has_value()) << label;
+    ASSERT_LT(*st_rec.enum_table_idx, db.EnumTables().size()) << label;
+    const auto& etbl = db.EnumTables()[*st_rec.enum_table_idx];
+    ASSERT_EQ(etbl.members.size(), 3u) << label;
+    EXPECT_EQ(etbl.members[0].first, "ST_IDLE");
+    EXPECT_EQ(etbl.members[0].second, "00");
+    EXPECT_EQ(etbl.members[1].first, "ST_BUSY");
+    EXPECT_EQ(etbl.members[1].second, "01");
+    EXPECT_EQ(etbl.members[2].first, "ST_DONE");
+    EXPECT_EQ(etbl.members[2].second, "10");
+
+    const auto pkt_id = db.FindSignal("top.pkt");
+    ASSERT_TRUE(pkt_id.has_value()) << label;
+    const auto& pkt_rec = db.Signals()[pkt_id->Index()];
+    ASSERT_EQ(pkt_rec.packed_struct_fields.size(), 3u) << label;
+    EXPECT_EQ(pkt_rec.packed_struct_fields[0].name, "addr");
+    EXPECT_EQ(pkt_rec.packed_struct_fields[0].width, 8u);
+    EXPECT_EQ(pkt_rec.packed_struct_fields[1].name, "tag");
+    EXPECT_EQ(pkt_rec.packed_struct_fields[1].width, 4u);
+    EXPECT_EQ(pkt_rec.packed_struct_fields[2].name, "valid");
+    EXPECT_EQ(pkt_rec.packed_struct_fields[2].width, 1u);
+
+    const auto st_t10 = db.ValueAt(*st_id, 10);
+    ASSERT_TRUE(st_t10.has_value()) << label;
+    EXPECT_EQ(st_t10->value.ToU64().value_or(0u), 2u);
+    const auto pkt_t5 = db.ValueAt(*pkt_id, 5);
+    ASSERT_TRUE(pkt_t5.has_value()) << label;
+    EXPECT_EQ(pkt_t5->value.ToU64().value_or(0u), (0xA5u << 5u) | (0xCu << 1u) | 1u);
+  };
+
+  auto loaded_live = WaveDb::LoadFst(live_fst);
+  ASSERT_TRUE(loaded_live.has_value()) << loaded_live.error().Format();
+  verify_loaded(*loaded_live, "live_fst");
+
+  auto loaded_offline = WaveDb::LoadFst(offline_fst);
+  ASSERT_TRUE(loaded_offline.has_value()) << loaded_offline.error().Format();
+  verify_loaded(*loaded_offline, "offline_fst");
+
+  if (std::system("command -v fst2vcd >/dev/null 2>&1") == 0) {
+    const auto vcd_out = tmp.dir / "ext_enum_struct.vcd";
+    const std::string cmd =
+        "fst2vcd \"" + live_fst.string() + "\" > \"" + vcd_out.string() + "\" 2>/dev/null";
+    ASSERT_EQ(std::system(cmd.c_str()), 0);
+    auto via_ext = WaveDb::LoadVcd(vcd_out);
+    ASSERT_TRUE(via_ext.has_value()) << via_ext.error().Format();
+    const EvidencePacket diff = WaveDb::DiffTraces(*loaded_live, *via_ext, "*");
+    EXPECT_FALSE(diff.first_divergence_time.has_value()) << diff.summary;
+  }
+}
+
 }  // namespace

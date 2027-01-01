@@ -27,7 +27,9 @@ bool IsExternalBackdoorCallName(std::string_view name) noexcept {
          name == "uvm_hdl_force_time" || name == "uvm_hdl_release" ||
          name == "uvm_hdl_release_and_read" || name == "$hdl_xmr_force" ||
          name == "$hdl_xmr_release" || name == "$hdl_xmr_deposit" || name == "$hdl_xmr_mirror" ||
-         name == "$hdl_xmr_mirror_force" || name == "$hdl_xmr";
+         name == "$hdl_xmr_mirror_force" || name == "$hdl_xmr" || name == "$xm_force" ||
+         name == "$xm_release" || name == "$xm_deposit" || name == "$xm_mirror" ||
+         name == "$xm_mirror_force";
 }
 
 void InsertFallbackLeaf(std::string_view leaf, PortCollapseXmrKind kind,

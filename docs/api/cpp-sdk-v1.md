@@ -68,4 +68,4 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_sim` | 15 | `VpiCheckpointHook`, `CheckpointMetadata`, `CodeCoverageOptions`, `CodeCovMetricSummary`, `LineCovItem`, `BranchArmCov`, `BranchCovItem`, `ConditionAtomCov` ... |
 | `svpp_tcl` | 1 | `TclFlavor`, `TclOptions`, `TclEngine` |
 | `svpp_vpi` | 1 | `CocotbEnv`, `VpiSession` |
-| `svpp_wavedb` | 2 | `FstWriter`, `SignalSpec`, `FstRecorder`, `EvidenceKind`, `WaveTransition`, `DeltaTransitionEntry`, `WaveSignalRecord`, `InspectSignalEntry` ... |
+| `svpp_wavedb` | 2 | `FstWriter`, `SignalSpec`, `FstRecorder`, `EvidenceKind`, `WaveTransition`, `DeltaTransitionEntry`, `WaveStructField`, `WaveEnumTable` ... |

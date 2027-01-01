@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -231,6 +232,7 @@ endmodule
     RunOptions opts;
     opts.backend = backend;
     opts.threads = (backend == BackendKind::kCpuParallel) ? 2u : 1u;
+    opts.max_nonfail_assertion_events = 4096u;
     Kernel k(*design, opts);
     AssertionHookCounter hook;
     k.SetPhaseHook(&hook);
@@ -346,6 +348,7 @@ endmodule
     RunOptions opts;
     opts.backend = backend;
     opts.threads = (backend == BackendKind::kCpuParallel) ? 2u : 1u;
+    opts.max_nonfail_assertion_events = 4096u;
     Kernel k(*design, opts);
     auto res = k.Run();
     const auto sum_sid = design->FindSignal("top.rtl_sum");
@@ -1445,6 +1448,7 @@ endmodule
     RunOptions opts;
     opts.backend = backend;
     opts.threads = (backend == BackendKind::kCpuParallel) ? 2u : 1u;
+    opts.max_nonfail_assertion_events = 4096u;
     Kernel k(*design, opts);
     auto res = k.Run();
     auto rd = [&](std::string_view n) { return *k.State().ReadEffective(*design->FindSignal(n)); };
@@ -2128,6 +2132,234 @@ endmodule
             1u);
   EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_output"))->ToU64().value_or(0u),
             1u);
+}
+
+// =============================================================================
+// 22. GlsTimingEngine::IsTimedSignal & Timed Net Fast-Path Guard
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, GlsIsTimedSignalAndTimedNetFastPathGuard) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ps
+module buf_cell (input logic a, output wire y);
+  assign y = a;
+  specify
+    (a => y) = (4, 4);
+  endspecify
+endmodule
+
+module top;
+  logic src = 0;
+  logic [1:0] split_src = 2'b00;
+  wire timed_out;
+  wire untimed_w;
+  wire [1:0] split_net;
+  logic obs_before = 0;
+  logic obs_after = 0;
+  logic [1:0] split_before = 2'b00;
+  logic [1:0] split_after = 2'b00;
+
+  buf_cell u_buf (.a(src), .y(timed_out));
+  assign untimed_w = src;
+  assign split_net[0] = split_src[0];
+  assign split_net[1] = split_src[1];
+
+  initial begin
+    #10;
+    src = 1;
+    split_src = 2'b11;
+    #2;
+    obs_before = timed_out;
+    split_before = split_net;
+    #4;
+    obs_after = timed_out;
+    split_after = split_net;
+    #10;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("gls_timed_net_guard.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  const auto buf_y = design->FindSignal("top.u_buf.y");
+  const auto untimed_sig = design->FindSignal("top.untimed_w");
+  const auto split_sig = design->FindSignal("top.split_net");
+  ASSERT_TRUE(buf_y.has_value());
+  ASSERT_TRUE(untimed_sig.has_value());
+  ASSERT_TRUE(split_sig.has_value());
+
+  Kernel k(*design);
+  const auto* gls = k.GlsTiming();
+  ASSERT_NE(gls, nullptr);
+  EXPECT_TRUE(gls->IsTimedSignal(*buf_y));
+  EXPECT_FALSE(gls->IsTimedSignal(*untimed_sig));
+  EXPECT_FALSE(gls->IsTimedSignal(*split_sig));
+
+  // Dynamically attach a 4ns port/interconnect delay onto the disjoint multi-driver `split_net`
+  // and verify it immediately transitions to timed and never bypasses GLS scheduling.
+  auto* mut_gls = k.MutableGlsTiming();
+  ASSERT_NE(mut_gls, nullptr);
+  mut_gls->PutSignalPortDelay(
+      *split_sig, svpp::ir::DelayTuple{.values = {svpp::ir::DelayTriplet::Single(4.0)}}, 1000.0,
+      false);
+  EXPECT_TRUE(gls->IsTimedSignal(*split_sig));
+
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.obs_before"))->ToU64().value_or(2u),
+            0u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.obs_after"))->ToU64().value_or(2u),
+            1u);
+  EXPECT_EQ(
+      k.State().ReadEffective(*design->FindSignal("top.split_before"))->ToU64().value_or(9u), 0u);
+  EXPECT_EQ(
+      k.State().ReadEffective(*design->FindSignal("top.split_after"))->ToU64().value_or(9u), 3u);
+  EXPECT_GE(k.GlsStats().path_delays_scheduled, 2u);
+}
+
+// =============================================================================
+// 23. Configurable Non-Fail Assertion Event Cap & Sampled Clock Dedup Sync
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, ConfigurableMaxNonFailAssertionEventsCapAndUnlimited) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk = 0;
+  logic ok = 1;
+  int cyc = 0;
+
+  always #5 clk = ~clk;
+
+  always @(posedge clk) begin
+    cyc <= cyc + 1;
+    ok <= !((cyc == 3) || (cyc == 12) || (cyc == 20));
+    if (cyc >= 25) $finish;
+  end
+
+  p_cap: assert property (@(posedge clk) ok);
+endmodule
+)sv";
+
+  auto design = CompileString("sva_configurable_cap.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  // 1. Small custom cap (5): only 5 non-fail events retained, all 3 fails kept, exact counters.
+  {
+    RunOptions opts;
+    opts.max_nonfail_assertion_events = 5u;
+    Kernel k(*design, opts);
+    auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_GE(res->assertions_passed, 20u);
+    EXPECT_EQ(res->assertions_failed, 3u);
+    size_t nf = 0u;
+    size_t fails = 0u;
+    for (const AssertionEvent& ev : res->assertion_events) {
+      if (ev.outcome == AssertionOutcome::kFail) {
+        ++fails;
+      } else {
+        ++nf;
+      }
+    }
+    EXPECT_EQ(nf, 5u);
+    EXPECT_EQ(fails, 3u);
+  }
+
+  // 2. Unlimited (`0`): all pass and fail events retained.
+  {
+    RunOptions opts;
+    opts.max_nonfail_assertion_events = 0u;
+    Kernel k(*design, opts);
+    auto res = k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_GE(res->assertions_passed, 20u);
+    EXPECT_EQ(res->assertions_failed, 3u);
+    size_t nf = 0u;
+    size_t fails = 0u;
+    for (const AssertionEvent& ev : res->assertion_events) {
+      if (ev.outcome == AssertionOutcome::kFail) {
+        ++fails;
+      } else {
+        ++nf;
+      }
+    }
+    EXPECT_EQ(nf, res->assertions_passed);
+    EXPECT_EQ(fails, 3u);
+  }
+}
+
+TEST(SvppSimPerfMemoryTest, SampledClockDedupAcrossMultiEdgeDrainAndCheckpointRestore) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk_a = 0;
+  logic clk_b = 0;
+  logic [7:0] d_a = 8'd10;
+  logic [7:0] d_b = 8'd100;
+  logic [7:0] past_a = 8'd0;
+  logic [7:0] past_b = 8'd0;
+  int cyc = 0;
+
+  always #5 begin
+    clk_a = ~clk_a;
+    clk_b = ~clk_b;
+  end
+
+  always @(posedge clk_a) begin
+    cyc <= cyc + 1;
+    d_a <= d_a + 8'd1;
+    d_b <= d_b + 8'd2;
+    past_a <= $past(d_a, 1, 1, @(posedge clk_a));
+    past_b <= $past(d_b, 1, 1, @(posedge clk_b));
+    if (cyc >= 12) $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("sampled_clock_dedup_ckpt.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  const auto tmp_dir = std::filesystem::temp_directory_path() / "svpp_sampled_clk_dedup_test";
+  std::filesystem::remove_all(tmp_dir);
+  std::filesystem::create_directories(tmp_dir);
+  const auto ckpt_path = tmp_dir / "mid.ckpt";
+
+  // Run uninterrupted baseline.
+  uint64_t ref_pa = 0u;
+  uint64_t ref_pb = 0u;
+  {
+    Kernel k_ref(*design);
+    auto r = k_ref.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().message;
+    ref_pa = k_ref.State().ReadEffective(*design->FindSignal("top.past_a"))->ToU64().value_or(0u);
+    ref_pb = k_ref.State().ReadEffective(*design->FindSignal("top.past_b"))->ToU64().value_or(0u);
+    EXPECT_GT(ref_pa, 10u);
+    EXPECT_GT(ref_pb, 100u);
+  }
+
+  // Save checkpoint mid-run, restore into a fresh Kernel, and verify subsequent sampled clock
+  // ticks continue to deduplicate and advance `$past` cleanly without stale mask bits.
+  {
+    Kernel k1(*design);
+    ASSERT_TRUE(k1.RunUntil(30u).has_value());
+    ASSERT_TRUE(k1.SaveCheckpoint(ckpt_path).has_value());
+  }
+  {
+    Kernel k2(*design);
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt_path).has_value());
+    auto r2 = k2.Run();
+    ASSERT_TRUE(r2.has_value()) << r2.error().message;
+    const uint64_t pa2 =
+        k2.State().ReadEffective(*design->FindSignal("top.past_a"))->ToU64().value_or(0u);
+    const uint64_t pb2 =
+        k2.State().ReadEffective(*design->FindSignal("top.past_b"))->ToU64().value_or(0u);
+    EXPECT_EQ(pa2, ref_pa);
+    EXPECT_EQ(pb2, ref_pb);
+  }
+
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
 }
 
 }  // namespace

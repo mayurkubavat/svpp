@@ -56,9 +56,11 @@ class VcdWriter {
   /// @param path Destination VCD file path.
   /// @param design Elaborated simulation design providing hierarchy and signal metadata.
   /// @param rules Optional `$dumpvars` filtering rules (empty includes the full design).
+  /// @param max_array_elems Maximum unpacked array elements registered per array (`0` = unlimited).
   /// @return `OkStatus()` on success, or an I/O error status.
   [[nodiscard]] Status Open(const std::filesystem::path& path, const ir::SimDesign& design,
-                            const std::vector<VcdDumpRule>& rules = {});
+                            const std::vector<VcdDumpRule>& rules = {},
+                            uint32_t max_array_elems = 65536u);
 
   /// @brief Writes the initial `$dumpvars` block at timestamp @p time for all included signals.
   /// @param time Initial simulation timestamp.

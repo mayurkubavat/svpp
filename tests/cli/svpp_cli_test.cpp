@@ -1394,4 +1394,73 @@ endmodule
   std::filesystem::remove_all(dir);
 }
 
+TEST(SvppCliTest, IrCacheWriteFailureEmitsStderrWarning) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_ircache_warn";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto sv_path = dir / "simple.sv";
+  const auto lib_dir = dir / "work_libs";
+  const auto snap_path = dir / "top.svppsnap";
+  const auto blocking_cache_dir = dir / "top.svppsnap.ircache";
+
+  {
+    std::ofstream out(sv_path);
+    out << "module top; logic a = 0; initial begin #5 a = 1; $finish; end endmodule\n";
+  }
+  // Place a non-empty directory at `<snap>.ircache` so atomic cache rename fails on POSIX.
+  std::filesystem::create_directories(blocking_cache_dir);
+  {
+    std::ofstream keep(blocking_cache_dir / "blocker.txt");
+    keep << "block";
+  }
+
+  const auto an_run = RunSvpp({"analyze", "--lib-dir", lib_dir.string(), sv_path.string()});
+  ASSERT_EQ(an_run.exit_code, 0) << an_run.output;
+
+  const auto el_run = RunSvpp(
+      {"elaborate", "-top", "top", "--lib-dir", lib_dir.string(), "-o", snap_path.string()});
+  ASSERT_EQ(el_run.exit_code, 0) << el_run.output;
+  EXPECT_NE(el_run.output.find("warning: failed to write binary IR cache"), std::string::npos)
+      << el_run.output;
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(SvppCliTest, MemProfileAndSerialTopHeartbeatsEmitTelemetry) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_cli_mem_serial_profile";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto sv_path = dir / "prof.sv";
+  {
+    std::ofstream out(sv_path);
+    out << R"sv(
+module top;
+  class Box;
+    int v;
+  endclass
+  logic clk = 0;
+  logic [7:0] cnt = 0;
+  always #5 clk = ~clk;
+  always_ff @(posedge clk) cnt <= cnt + 8'd1;
+  initial begin
+    automatic Box b = new();
+    b.v = 7;
+    repeat (4) @(posedge clk);
+    $finish;
+  end
+endmodule
+)sv";
+  }
+
+  const auto run_pa = RunSvpp({"+svpp+mem_profile", "+svpp+serial_top", sv_path.string()});
+  ASSERT_EQ(run_pa.exit_code, 0) << run_pa.output;
+  EXPECT_NE(run_pa.output.find("[svpp mem]"), std::string::npos) << run_pa.output;
+  EXPECT_NE(run_pa.output.find("hvl_heap_bytes="), std::string::npos) << run_pa.output;
+  EXPECT_NE(run_pa.output.find("rss_mb="), std::string::npos) << run_pa.output;
+  EXPECT_NE(run_pa.output.find("[svpp serial-top]"), std::string::npos) << run_pa.output;
+  EXPECT_NE(run_pa.output.find("top_procs="), std::string::npos) << run_pa.output;
+
+  std::filesystem::remove_all(dir);
+}
+
 }  // namespace

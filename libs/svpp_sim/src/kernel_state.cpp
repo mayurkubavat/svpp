@@ -82,7 +82,8 @@ void Kernel::Impl::InitNetFastPathsAndMemberTables(const ir::SimDesign& design,
   for (size_t ni = 0u; ni < n_nets; ++ni) {
     const ir::SimNet& net = design.nets[ni];
     if (net.kind != NetKind::kWire || net.resolution_fn.has_value() || net.is_real ||
-        !net.signal.IsValid() || net.signal.Index() >= design.signals.size()) {
+        !net.signal.IsValid() || net.signal.Index() >= design.signals.size() ||
+        (gls_timing != nullptr && gls_timing->IsTimedSignal(net.signal))) {
       continue;
     }
     const bool four_s = design.signals[net.signal.Index()].four_state;

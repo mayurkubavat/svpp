@@ -375,29 +375,13 @@ int HandleCovMergeSubcommand(int argc, char** argv) {
     }
     excl = std::move(*loaded);
   }
-  if (excl.has_value()) {
-    auto merged = svpp::sim::MergeUnifiedUcisFiles(inputs, output, &*excl);
-    if (!merged.has_value()) {
-      fmt::print(stderr, "{}\n", merged.error().Format());
-      return static_cast<int>(merged.error().CliExitCode());
-    }
-    return 0;
-  }
-#ifdef SVPP_HAS_FC4SC
-  auto st = svpp::fc4sc_adapter::MergeUcisCoverageFiles(inputs, output);
-  if (!st.has_value()) {
-    fmt::print(stderr, "{}\n", st.error().Format());
-    return static_cast<int>(st.error().CliExitCode());
-  }
-  return 0;
-#else
-  auto merged = svpp::sim::MergeUnifiedUcisFiles(inputs, output);
+  auto merged =
+      svpp::sim::MergeUnifiedUcisFiles(inputs, output, excl.has_value() ? &*excl : nullptr);
   if (!merged.has_value()) {
     fmt::print(stderr, "{}\n", merged.error().Format());
     return static_cast<int>(merged.error().CliExitCode());
   }
   return 0;
-#endif
 }
 
 int HandleCovReportSubcommand(int argc, char** argv) {

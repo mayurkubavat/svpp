@@ -27,6 +27,7 @@
 #pragma once
 
 #include <memory>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -34,6 +35,7 @@
 #include "svpp/base/error.hpp"
 #include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/cov_port.hpp"
+#include "svpp/sim/ucis_db.hpp"
 
 /// @brief Leaf adapter namespace isolating Accellera FC4SC behind `sim::CoverageCollector`.
 namespace svpp::fc4sc_adapter {
@@ -81,17 +83,19 @@ namespace svpp::fc4sc_adapter {
 /// @return Compact RFC 8259 JSON string representing @p report.
 [[nodiscard]] std::string FormatCoverageReportJson(const sim::CoverageReport& report);
 
-/// @brief Writes a Unified UCIS 1.0 XML file combining functional and RTL code coverage.
+/// @brief Writes a Unified UCIS 1.0 XML file combining functional, RTL code, and SVA assertion
+///        coverage.
 ///
-/// Either @p func_cov or @p code_cov may be `nullptr` for functional-only or
-/// code-only runs, but at least one must be non-null.
+/// Any of @p func_cov, @p code_cov, or @p assertions may be empty or `nullptr`, but at least one
+/// coverage source must be present.
 ///
 /// @param func_cov Optional functional coverage collector (may be `nullptr`).
 /// @param code_cov Optional RTL code coverage report (may be `nullptr`).
 /// @param path Destination UCIS XML file path.
+/// @param assertions Optional SVA assertion coverage items serialized under `<assertionCoverage>`.
 /// @return `OkStatus()` on success, or an error (`kInvalidOption` / `kIo`) on failure.
-[[nodiscard]] Status SaveUnifiedUcis(const sim::CoverageCollector* func_cov,
-                                     const sim::CodeCoverageReport* code_cov,
-                                     std::string_view path) noexcept;
+[[nodiscard]] Status SaveUnifiedUcis(
+    const sim::CoverageCollector* func_cov, const sim::CodeCoverageReport* code_cov,
+    std::string_view path, std::span<const sim::AssertionCovItem> assertions = {}) noexcept;
 
 }  // namespace svpp::fc4sc_adapter

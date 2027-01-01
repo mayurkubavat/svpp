@@ -396,28 +396,23 @@ inline svpp::Status EmitCodeCovAndUcisOutputs(
   if (opts.ucis_path.has_value()) {
     rep.SetRunContext(kernel.Design(), kernel.CurrentTime());
     const auto sva_stats = kernel.GetAssertionStats();
+    svpp::sim::UnifiedCoverageDb sva_tmp;
     if (!sva_stats.empty()) {
-      svpp::sim::UnifiedCoverageDb db;
-      db.code = rep;
+      svpp::sim::PopulateAssertionCoverageFromStats(sva_tmp, sva_stats);
+    }
 #ifdef SVPP_HAS_FC4SC
-      if (func_cov != nullptr) {
-        db.functional = func_cov->BuildReport();
-      }
+    SVPP_RETURN_IF_ERROR(svpp::fc4sc_adapter::SaveUnifiedUcis(
+        func_cov, &rep, opts.ucis_path->string(), sva_tmp.assertions));
 #else
-      (void)func_cov;
-#endif
-      svpp::sim::PopulateAssertionCoverageFromStats(db, sva_stats);
-      SVPP_RETURN_IF_ERROR(svpp::sim::WriteUnifiedUcisXml(db, opts.ucis_path->string()));
+    (void)func_cov;
+    if (!sva_tmp.assertions.empty()) {
+      sva_tmp.code = rep;
+      SVPP_RETURN_IF_ERROR(svpp::sim::WriteUnifiedUcisXml(sva_tmp, opts.ucis_path->string()));
     } else {
-#ifdef SVPP_HAS_FC4SC
-      SVPP_RETURN_IF_ERROR(
-          svpp::fc4sc_adapter::SaveUnifiedUcis(func_cov, &rep, opts.ucis_path->string()));
-#else
-      (void)func_cov;
       SVPP_RETURN_IF_ERROR(
           svpp::sim::WriteCodeCoverageUcisXml(rep, opts.ucis_path->string(), nullptr));
-#endif
     }
+#endif
   }
 
   if (opts.code_cov && !suppress_stdout) {

@@ -23,9 +23,7 @@ namespace svpp::sim {
 using namespace detail;
 
 Kernel::Impl::Impl() = default;
-Kernel::Impl::~Impl() {
-  AbortAllDpiFibers();
-}
+Kernel::Impl::~Impl() { AbortAllDpiFibers(); }
 
 Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
     : design_(design), options_(std::move(options)), impl_(std::make_unique<Impl>()) {
@@ -33,6 +31,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->capture_stdout = options_.capture_stdout;
   impl_->stdout_sink = options_.stdout_sink;
   impl_->stdout_flush_sink = options_.stdout_flush_sink;
+  impl_->max_nonfail_assertion_events_ = options_.max_nonfail_assertion_events;
   impl_->prng_state = (options_.prng_seed != 0u) ? options_.prng_seed : 0x9E3779B97F4A7C15ULL;
   if (options_.max_mem_bytes_override.has_value()) {
     impl_->hvl_heap.SetMemoryCapBytes(*options_.max_mem_bytes_override);
@@ -192,7 +191,6 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   // 3. Build static fanout, concurrent SVA clock map, clocking skew tracking & partition plan.
   impl_->active_work_dir = options_.work_dir;
   impl_->InitClockingRuntime(design_);
-  impl_->InitNetFastPathsAndMemberTables(design_, state_);
   impl_->ComputeSubprogramReadOnlyInputs(design_);
   impl_->static_fanout.resize(design_.signals.size());
   impl_->static_edge_fanout_.resize(design_.signals.size());
@@ -215,6 +213,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   }
   impl_->InitXPropRuntime(design_);
   impl_->InitGlsTiming(design_);
+  impl_->InitNetFastPathsAndMemberTables(design_, state_);
   impl_->InitGateSwitch(design_);
   impl_->InitProfiler(design_, options_);
 
@@ -414,7 +413,8 @@ Status Kernel::Impl::EnsureInitialized() {
   }
 
   if (owner_kernel_->options_.vcd_path.has_value()) {
-    SVPP_RETURN_IF_ERROR(vcd.Open(*owner_kernel_->options_.vcd_path, design));
+    SVPP_RETURN_IF_ERROR(vcd.Open(*owner_kernel_->options_.vcd_path, design, {},
+                                  owner_kernel_->options_.wave_max_array_elems));
     std::vector<Logic4> init_vals;
     init_vals.reserve(design.signals.size());
     for (size_t i = 0; i < design.signals.size(); ++i) {

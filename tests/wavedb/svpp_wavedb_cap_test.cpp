@@ -3,6 +3,7 @@
 #include <unistd.h>
 
 #include <array>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -172,6 +173,68 @@ TEST(WaveDbCapTest, CliMaxWaveMbFlagRunsCleanly) {
   WaveDb sat_db;
   sat_db.SetMemoryCapMb(1ULL << 44);
   EXPECT_EQ(sat_db.MemoryCapBytes(), std::numeric_limits<uint64_t>::max());
+
+  std::filesystem::remove_all(dir);
+}
+
+TEST(WaveDbCapTest, CliWaveMaxArrayElemsPlusargAndEnvOverride) {
+  const auto dir = std::filesystem::temp_directory_path() / "svpp_wavedb_array_cap_cli";
+  std::filesystem::remove_all(dir);
+  std::filesystem::create_directories(dir);
+  const auto sv_path = dir / "arr.sv";
+  const auto fst_capped = dir / "capped.fst";
+  const auto fst_env = dir / "env_capped.fst";
+  const auto fst_default = dir / "default.fst";
+  {
+    std::ofstream f(sv_path);
+    f << "module top;\n"
+      << "  logic [7:0] mem [0:9];\n"
+      << "  initial begin mem[7] = 8'h5A; #5 mem[7] = 8'hA5; #5 $finish; end\n"
+      << "endmodule\n";
+  }
+
+  auto run_cli = [&](const std::vector<std::string>& args, const char* env_val) -> int {
+    const pid_t pid = ::fork();
+    if (pid == 0) {
+      if (env_val != nullptr) {
+        ::setenv("SVPP_WAVE_MAX_ARRAY_ELEMS", env_val, 1);
+      } else {
+        ::unsetenv("SVPP_WAVE_MAX_ARRAY_ELEMS");
+      }
+      std::vector<std::string> storage = {SVPP_CLI_BIN_PATH};
+      storage.insert(storage.end(), args.begin(), args.end());
+      std::vector<char*> argv;
+      for (auto& s : storage) {
+        argv.push_back(s.data());
+      }
+      argv.push_back(nullptr);
+      ::execv(SVPP_CLI_BIN_PATH, argv.data());
+      ::_exit(127);
+    }
+    int status = 0;
+    if (::waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) {
+      return -1;
+    }
+    return WEXITSTATUS(status);
+  };
+
+  ASSERT_EQ(run_cli({"--fst", fst_default.string(), sv_path.string()}, nullptr), 0);
+  auto db_def = WaveDb::LoadFst(fst_default);
+  ASSERT_TRUE(db_def.has_value()) << db_def.error().Format();
+  EXPECT_TRUE(db_def->FindSignal("top.mem[7]").has_value());
+
+  ASSERT_EQ(
+      run_cli({"--fst", fst_capped.string(), "+svpp+wave_max_array_elems=4", sv_path.string()},
+              nullptr),
+      0);
+  auto db_cap = WaveDb::LoadFst(fst_capped);
+  ASSERT_TRUE(db_cap.has_value()) << db_cap.error().Format();
+  EXPECT_FALSE(db_cap->FindSignal("top.mem[7]").has_value());
+
+  ASSERT_EQ(run_cli({"--fst", fst_env.string(), sv_path.string()}, "4"), 0);
+  auto db_env = WaveDb::LoadFst(fst_env);
+  ASSERT_TRUE(db_env.has_value()) << db_env.error().Format();
+  EXPECT_FALSE(db_env->FindSignal("top.mem[7]").has_value());
 
   std::filesystem::remove_all(dir);
 }

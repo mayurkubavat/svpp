@@ -679,4 +679,47 @@ void RefineUnsatOutcome(sim::SolveOutcome& outcome, std::string_view backend_nam
   outcome.diagnostic = diag.str();
 }
 
+std::string FormatCrvUnsatProfileLine(const sim::SolveOutcome& out, std::string_view backend_name,
+                                      size_t var_count, size_t block_count, size_t item_count,
+                                      uint64_t elapsed_ns) {
+  const double solve_ms = static_cast<double>(elapsed_ns) * 1e-6;
+  std::string cores_str;
+  for (size_t ci = 0u; ci < out.unsat_cores.size(); ++ci) {
+    if (ci > 0u) {
+      cores_str += "; ";
+    }
+    cores_str.push_back('{');
+    for (size_t cj = 0u; cj < out.unsat_cores[ci].size(); ++cj) {
+      if (cj > 0u) {
+        cores_str += ", ";
+      }
+      cores_str += out.unsat_cores[ci][cj];
+    }
+    cores_str.push_back('}');
+  }
+  if (cores_str.empty()) {
+    cores_str = "<none>";
+  }
+  std::string line = fmt::format(
+      "[svpp crv unsat] backend={} vars={} constraint_blocks={} constraint_items={} "
+      "solve={:.2f}ms cores={}",
+      backend_name, var_count, block_count, item_count, solve_ms, cores_str);
+  if (!out.conflicting_vars.empty()) {
+    line += " conflicting_vars={";
+    for (size_t vi = 0u; vi < out.conflicting_vars.size(); ++vi) {
+      if (vi > 0u) {
+        line += ", ";
+      }
+      line += out.conflicting_vars[vi];
+    }
+    line.push_back('}');
+  }
+  if (!out.diagnostic.empty()) {
+    line += " detail=";
+    line += out.diagnostic;
+  }
+  line.push_back('\n');
+  return line;
+}
+
 }  // namespace svpp::crave_adapter::detail

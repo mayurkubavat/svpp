@@ -358,7 +358,7 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
       const bool wants_vac_hook = HookWantsVacuousAssertionEvents();
       const bool retain_vac =
           trace_vacuous_asserts_ &&
-          retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+          CanRetainNonFailAssertionEvent();
       if (retain_vac || wants_vac_hook) {
         AssertionEvent ev{
             .time = now,
@@ -698,7 +698,7 @@ void Kernel::Impl::EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, Sta
           const bool wants_vac_hook = HookWantsVacuousAssertionEvents();
           const bool retain_vac =
               trace_vacuous_asserts_ &&
-              retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+              CanRetainNonFailAssertionEvent();
           if (retain_vac || wants_vac_hook) {
             AssertionEvent ev{
                 .time = now,

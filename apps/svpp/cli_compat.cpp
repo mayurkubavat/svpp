@@ -413,6 +413,17 @@ bool TryConsumeCompatOption(int argc, char** argv, int& i, ParsedInputs& in,
     }
     return true;
   }
+  if (arg.starts_with("+svpp+wave_max_array_elems=")) {
+    const std::string_view stripped = arg.substr(1u);
+    auto parsed = ParseCliU32("+svpp+wave_max_array_elems", arg.substr(27u));
+    if (!parsed.has_value()) {
+      err_out = std::unexpected(std::move(parsed).error());
+    } else {
+      in.limits.wave_max_array_elems = *parsed;
+      in.plusargs.emplace_back(stripped);
+    }
+    return true;
+  }
 
   // 12. Glued single-letter flags (`-I<d>`, `-y<d>`, `-v<f>`, `-f<f>`, `-F<f>`, `-G<K=V>`,
   //     `-L<lib>`). Checked after multi-char flags like `-full64`, `-v95`, `-v2001`, `-vcs-compat`.
@@ -596,6 +607,13 @@ svpp::Status ApplyFilelistResultToInputs(const sv::query::FilelistResult& fl_res
     }
     if (stripped.starts_with("vcs+initreg+")) {
       SVPP_RETURN_IF_ERROR(ApplyInitRegCompatPlusarg(stripped, out, fl_base));
+      out.plusargs.emplace_back(stripped);
+      continue;
+    }
+    if (stripped.starts_with("svpp+wave_max_array_elems=")) {
+      SVPP_ASSIGN_OR_RETURN(const uint32_t cap,
+                            ParseCliU32("+svpp+wave_max_array_elems", stripped.substr(26u)));
+      out.limits.wave_max_array_elems = cap;
       out.plusargs.emplace_back(stripped);
       continue;
     }

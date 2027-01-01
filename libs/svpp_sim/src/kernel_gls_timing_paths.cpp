@@ -120,8 +120,7 @@ void GlsTimingEngine::ScheduleTimedCommit(SignalId sig, uint64_t deliver_time, c
 
 bool GlsTimingEngine::InterceptTimedWrite(StateBuffer& state, SignalId sig, const Logic4& new_val,
                                           uint64_t now) {
-  if (disable_specify_ || delay_mode_ == GlsDelayMode::kZero || !sig.IsValid() ||
-      sig.Index() >= is_timed_sig_.size() || !is_timed_sig_[sig.Index()]) {
+  if (!IsTimedSignal(sig)) {
     return false;
   }
 

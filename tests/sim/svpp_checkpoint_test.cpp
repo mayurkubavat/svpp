@@ -193,4 +193,86 @@ TEST(SvppCheckpointTest, SaveCheckpointCreatesMissingParentDirectories) {
   EXPECT_EQ(k2.CurrentTime(), 5u);
 }
 
+TEST(SvppCheckpointTest, ConfigurableMaxCheckpointBytesEnforcedAndUnlimitedAllowed) {
+  TempDir tmp("max_ckpt_bytes");
+  auto design = frontend::CompileString("ckpt_cap.sv", R"sv(
+module top;
+  logic [31:0] mem [0:255];
+  logic [7:0] tag = 8'hA5;
+  initial begin
+    for (int i = 0; i < 256; i++) mem[i] = i * 3 + 7;
+    #10;
+    $display("TAG=%02x MEM10=%0d", tag, mem[10]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const auto rejected_ckpt = tmp.dir / "too_small.ckpt";
+  const auto full_ckpt = tmp.dir / "full.ckpt";
+
+  // 1. Custom small cap rejects SaveCheckpoint with kResourceLimit without writing the file.
+  {
+    RunOptions small_opts;
+    small_opts.max_checkpoint_bytes = 512u;
+    Kernel k(*design, small_opts);
+    ASSERT_TRUE(k.RunUntil(5u).has_value());
+    const auto st = k.SaveCheckpoint(rejected_ckpt);
+    ASSERT_FALSE(st.has_value());
+    EXPECT_EQ(st.error().code, ErrorCode::kResourceLimit);
+    EXPECT_FALSE(std::filesystem::exists(rejected_ckpt));
+  }
+
+  // 2. Default 4 GiB cap succeeds on save and load.
+  {
+    RunOptions def_opts;
+    EXPECT_EQ(def_opts.max_checkpoint_bytes, 4ULL * 1024ULL * 1024ULL * 1024ULL);
+    Kernel k_save(*design, def_opts);
+    ASSERT_TRUE(k_save.RunUntil(5u).has_value());
+    const auto save_st = k_save.SaveCheckpoint(full_ckpt);
+    ASSERT_TRUE(save_st.has_value()) << save_st.error().Format();
+
+    Kernel k_load(*design, def_opts);
+    const auto load_st = k_load.LoadCheckpoint(full_ckpt);
+    ASSERT_TRUE(load_st.has_value()) << load_st.error().Format();
+    const auto res = k_load.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, "TAG=a5 MEM10=37\n");
+  }
+
+  // 3. Loading or inspecting the valid checkpoint with a too-small cap fails with kResourceLimit.
+  {
+    RunOptions small_opts;
+    small_opts.max_checkpoint_bytes = 512u;
+    Kernel k_small(*design, small_opts);
+    const auto load_st = k_small.LoadCheckpoint(full_ckpt);
+    ASSERT_FALSE(load_st.has_value());
+    EXPECT_EQ(load_st.error().code, ErrorCode::kResourceLimit);
+
+    const auto insp_st = InspectCheckpoint(full_ckpt, 512u);
+    ASSERT_FALSE(insp_st.has_value());
+    EXPECT_EQ(insp_st.error().code, ErrorCode::kResourceLimit);
+  }
+
+  // 4. Setting max_checkpoint_bytes = 0 (unlimited) succeeds on both save and load.
+  {
+    const auto unlim_ckpt = tmp.dir / "unlimited.ckpt";
+    RunOptions unlim_opts;
+    unlim_opts.max_checkpoint_bytes = 0u;
+    Kernel k_save(*design, unlim_opts);
+    ASSERT_TRUE(k_save.RunUntil(5u).has_value());
+    ASSERT_TRUE(k_save.SaveCheckpoint(unlim_ckpt).has_value());
+
+    const auto insp_st = InspectCheckpoint(unlim_ckpt, 0u);
+    ASSERT_TRUE(insp_st.has_value()) << insp_st.error().Format();
+
+    Kernel k_load(*design, unlim_opts);
+    ASSERT_TRUE(k_load.LoadCheckpoint(unlim_ckpt).has_value());
+    const auto res = k_load.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->stdout_text, "TAG=a5 MEM10=37\n");
+  }
+}
+
 }  // namespace

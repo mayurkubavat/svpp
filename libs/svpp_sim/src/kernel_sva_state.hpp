@@ -276,6 +276,44 @@ struct SvaRuntimeState {
   std::unordered_map<const ir::SysFuncIrExpr*, size_t> gated_past_by_node;
   std::vector<std::vector<ir::IrEdge>> tracked_sample_clocks;
   std::vector<uint64_t> pending_sample_clock_ticks;
+  std::vector<uint32_t> pending_sample_clock_gen_;
+  std::vector<uint8_t> pending_sample_clock_mask_;
+  uint32_t pending_sample_clock_cur_gen_ = 1u;
+
+  void ClearPendingSampleClockTicks() noexcept {
+    pending_sample_clock_ticks.clear();
+    if (++pending_sample_clock_cur_gen_ == 0u) {
+      std::fill(pending_sample_clock_gen_.begin(), pending_sample_clock_gen_.end(), 0u);
+      pending_sample_clock_cur_gen_ = 1u;
+    }
+  }
+
+  void RecordPendingSampleClockTick(SignalId sig, ir::IrEdge edge, uint64_t key) {
+    if (!sig.IsValid()) {
+      return;
+    }
+    if (pending_sample_clock_ticks.empty()) {
+      if (++pending_sample_clock_cur_gen_ == 0u) {
+        std::fill(pending_sample_clock_gen_.begin(), pending_sample_clock_gen_.end(), 0u);
+        pending_sample_clock_cur_gen_ = 1u;
+      }
+    }
+    const size_t sidx = sig.Index();
+    if (sidx >= pending_sample_clock_gen_.size()) {
+      pending_sample_clock_gen_.resize(sidx + 1u, 0u);
+      pending_sample_clock_mask_.resize(sidx + 1u, 0u);
+    }
+    const auto bit = static_cast<uint8_t>(1u << (static_cast<uint8_t>(edge) & 7u));
+    if (pending_sample_clock_gen_[sidx] != pending_sample_clock_cur_gen_) {
+      pending_sample_clock_gen_[sidx] = pending_sample_clock_cur_gen_;
+      pending_sample_clock_mask_[sidx] = bit;
+      pending_sample_clock_ticks.push_back(key);
+    } else if ((pending_sample_clock_mask_[sidx] & bit) == 0u) {
+      pending_sample_clock_mask_[sidx] |= bit;
+      pending_sample_clock_ticks.push_back(key);
+    }
+  }
+
   uint64_t assertions_passed = 0;
   uint64_t assertions_failed = 0;
   uint64_t assertions_failed_unhandled = 0;
@@ -283,14 +321,20 @@ struct SvaRuntimeState {
   uint64_t assertions_covered = 0;
   uint64_t assertions_disabled = 0;
   uint64_t assertions_killed = 0;
-  static constexpr size_t kMaxRetainedNonFailAssertionEvents = 4096u;
+  uint64_t max_nonfail_assertion_events_ = 65536u;
   size_t retained_nonfail_assertion_events_ = 0u;
   uint64_t dropped_nonfail_assertion_events_ = 0u;
   std::vector<AssertionEvent> assertion_events;
 
+  [[nodiscard]] bool CanRetainNonFailAssertionEvent() const noexcept {
+    return max_nonfail_assertion_events_ == 0u ||
+           static_cast<uint64_t>(retained_nonfail_assertion_events_) <
+               max_nonfail_assertion_events_;
+  }
+
   void PushAssertionEventBounded(AssertionEvent ev) {
     if (ev.outcome != AssertionOutcome::kFail) {
-      if (retained_nonfail_assertion_events_ >= kMaxRetainedNonFailAssertionEvents) {
+      if (!CanRetainNonFailAssertionEvent()) {
         ++dropped_nonfail_assertion_events_;
         return;
       }

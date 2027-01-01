@@ -112,7 +112,9 @@ void Kernel::Impl::ExecDumpControlStmt(const ir::SimDesign& design, const StateB
       dump_rules_configured = true;
       if (!pending_dumpfile_path.empty() && (!vcd.IsOpen() || now == 0u) &&
           owner_kernel_->options_.allow_sv_file_io && pending_dumpfile_path.extension() != ".fst") {
-        if (const Status st = vcd.Open(pending_dumpfile_path, design, dump_rules); st.has_value()) {
+        if (const Status st = vcd.Open(pending_dumpfile_path, design, dump_rules,
+                                       owner_kernel_->options_.wave_max_array_elems);
+            st.has_value()) {
           if (pending_dump_limit_bytes > 0u) {
             vcd.SetDumpLimitBytes(pending_dump_limit_bytes);
           }

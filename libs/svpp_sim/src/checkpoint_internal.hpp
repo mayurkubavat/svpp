@@ -381,7 +381,8 @@ struct RawCheckpointFile {
 
 [[nodiscard]] uint64_t ComputeDesignFingerprint(const ir::SimDesign& design) noexcept;
 [[nodiscard]] Result<RawCheckpointFile> ReadAndVerifyCheckpointFile(
-    const std::filesystem::path& path);
+    const std::filesystem::path& path,
+    uint64_t max_payload_bytes = kDefaultMaxCheckpointBytes);
 
 void WriteStateBufferSection(BinWriter& w, const ir::SimDesign& design, const StateBuffer& state);
 [[nodiscard]] Status ReadStateBufferSection(BinReader& r, const ir::SimDesign& design,

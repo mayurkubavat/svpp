@@ -19,16 +19,19 @@
 #include <zlib.h>
 
 #include <bit>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <numbers>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "svpp/base/error.hpp"
 #include "svpp/base/logic4.hpp"
+#include "svpp/wavedb/wavedb.hpp"
 
 namespace svpp::wavedb::fst_detail {
 
@@ -47,16 +50,24 @@ inline constexpr uint8_t kFstBlSkip = 255;
 
 // Standard FST hierarchy stream tags.
 inline constexpr uint8_t kFstStVcdModule = 0;
+inline constexpr uint8_t kFstStVcdStruct = 6;
 inline constexpr uint8_t kFstHtAttrBegin = 252;
 inline constexpr uint8_t kFstHtAttrEnd = 253;
 inline constexpr uint8_t kFstStVcdScope = 254;
 inline constexpr uint8_t kFstStVcdUpscope = 255;
+
+// Standard FST attribute type/subtype tags.
+inline constexpr uint8_t kFstAtMisc = 0;
+inline constexpr uint8_t kFstAtPack = 3;
+inline constexpr uint8_t kFstMtEnumTable = 7;
+inline constexpr uint8_t kFstPtPacked = 2;
 
 // Standard FST variable type tags.
 inline constexpr uint8_t kFstVtVcdReal = 3;
 inline constexpr uint8_t kFstVtVcdReg = 5;
 inline constexpr uint8_t kFstVtVcdRealtime = 6;
 inline constexpr uint8_t kFstVtVcdWire = 16;
+inline constexpr uint8_t kFstVtSvEnum = 28;
 
 inline constexpr uint64_t kFstHdrSectionLen = 329;
 inline constexpr double kFstRealEndiannessMagic = std::numbers::e;
@@ -232,6 +243,144 @@ inline Result<std::vector<uint8_t>> ZlibOrGzipDecompress(std::span<const uint8_t
     dst.resize(static_cast<size_t>(produced));
   }
   return dst;
+}
+
+inline std::string SanitizeFstToken(std::string_view sv) {
+  std::string out;
+  out.reserve(sv.size());
+  for (char ch : sv) {
+    out.push_back((ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') ? '_' : ch);
+  }
+  return out.empty() ? std::string("enum") : out;
+}
+
+inline void AppendFstAttrBegin(std::vector<uint8_t>& buf, uint8_t attr_type, uint8_t subtype,
+                               std::string_view name, uint64_t arg) {
+  buf.push_back(kFstHtAttrBegin);
+  buf.push_back(attr_type);
+  buf.push_back(subtype);
+  buf.insert(buf.end(), name.begin(), name.end());
+  buf.push_back(0u);
+  AppendUleb128(buf, arg);
+}
+
+inline void AppendFstAttrEnd(std::vector<uint8_t>& buf) {
+  buf.push_back(kFstHtAttrEnd);
+}
+
+/// Formats standard FST `FST_MT_ENUMTABLE` attribute payload:
+/// `"<name> <elem_count> <lit_0> ... <lit_n-1> <val_0> ... <val_n-1>"`.
+inline std::string FormatEnumTableAttr(const WaveEnumTable& tbl) {
+  std::string out = SanitizeFstToken(tbl.name);
+  out.push_back(' ');
+  out += std::to_string(tbl.members.size());
+  for (const auto& [lit, val] : tbl.members) {
+    (void)val;
+    out.push_back(' ');
+    out += SanitizeFstToken(lit);
+  }
+  for (const auto& [lit, val] : tbl.members) {
+    (void)lit;
+    out.push_back(' ');
+    out += SanitizeFstToken(val);
+  }
+  return out;
+}
+
+inline bool ParseEnumTableAttr(std::string_view attr, WaveEnumTable& out) {
+  std::vector<std::string_view> toks;
+  size_t pos = 0u;
+  while (pos < attr.size()) {
+    while (pos < attr.size() && attr[pos] == ' ') {
+      ++pos;
+    }
+    if (pos >= attr.size()) {
+      break;
+    }
+    const size_t start = pos;
+    while (pos < attr.size() && attr[pos] != ' ') {
+      ++pos;
+    }
+    toks.push_back(attr.substr(start, pos - start));
+  }
+  if (toks.size() < 2u) {
+    return false;
+  }
+  uint32_t count = 0u;
+  const auto [ptr, ec] =
+      std::from_chars(toks[1].data(), toks[1].data() + toks[1].size(), count);
+  if (ec != std::errc{} || ptr != toks[1].data() + toks[1].size() || count == 0u ||
+      toks.size() != 2u + static_cast<size_t>(count) * 2u) {
+    return false;
+  }
+  out.name = std::string(toks[0]);
+  out.members.clear();
+  out.members.reserve(count);
+  uint32_t max_w = 1u;
+  for (uint32_t i = 0u; i < count; ++i) {
+    const std::string_view lit = toks[2u + i];
+    const std::string_view val = toks[2u + count + i];
+    max_w = std::max<uint32_t>(max_w, static_cast<uint32_t>(val.size()));
+    out.members.emplace_back(std::string(lit), std::string(val));
+  }
+  out.width = max_w;
+  return true;
+}
+
+/// Formats packed-struct field descriptors for `FST_AT_PACK`/`FST_PT_PACKED` attribute payload.
+inline std::string FormatPackedStructAttr(std::span<const WaveStructField> fields) {
+  std::string out;
+  for (size_t i = 0u; i < fields.size(); ++i) {
+    if (i > 0u) {
+      out.push_back(',');
+    }
+    out += SanitizeFstToken(fields[i].name);
+    out.push_back(':');
+    out += std::to_string(fields[i].lsb_offset);
+    out.push_back(':');
+    out += std::to_string(fields[i].width);
+  }
+  return out;
+}
+
+inline bool ParsePackedStructAttr(std::string_view attr, std::vector<WaveStructField>& out) {
+  out.clear();
+  if (attr.empty()) {
+    return false;
+  }
+  size_t pos = 0u;
+  while (pos < attr.size()) {
+    const size_t comma = attr.find(',', pos);
+    const std::string_view item =
+        (comma == std::string_view::npos) ? attr.substr(pos) : attr.substr(pos, comma - pos);
+    const size_t c1 = item.find(':');
+    const size_t c2 = (c1 == std::string_view::npos) ? std::string_view::npos : item.find(':', c1 + 1u);
+    if (c1 == std::string_view::npos || c1 == 0u || c2 == std::string_view::npos) {
+      out.clear();
+      return false;
+    }
+    uint32_t lsb = 0u;
+    uint32_t width = 0u;
+    const std::string_view s_lsb = item.substr(c1 + 1u, c2 - c1 - 1u);
+    const std::string_view s_w = item.substr(c2 + 1u);
+    const auto r1 = std::from_chars(s_lsb.data(), s_lsb.data() + s_lsb.size(), lsb);
+    const auto r2 = std::from_chars(s_w.data(), s_w.data() + s_w.size(), width);
+    if (r1.ec != std::errc{} || r1.ptr != s_lsb.data() + s_lsb.size() || r2.ec != std::errc{} ||
+        r2.ptr != s_w.data() + s_w.size() || width == 0u) {
+      out.clear();
+      return false;
+    }
+    out.push_back(WaveStructField{
+        .name = std::string(item.substr(0u, c1)),
+        .lsb_offset = lsb,
+        .width = width,
+    });
+    if (comma == std::string_view::npos) {
+      break;
+    }
+    pos = comma + 1u;
+  }
+  return !out.empty();
 }
 
 }  // namespace svpp::wavedb::fst_detail

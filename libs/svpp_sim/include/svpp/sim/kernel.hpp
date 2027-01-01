@@ -187,8 +187,8 @@ enum class InitRegMode : uint8_t {
 }
 
 /// @brief Parses a textual register initialization mode token into `InitRegMode`.
-/// @param s Mode string (`"0"`, `"1"`, `"random"`, `"none"`, `"noinit"`).
-/// @param allow_none When true, accepts `"none"`/`"noinit"`/`"off"`; when false, only `"0"`,
+/// @param s Mode string (`"0"`, `"1"`, `"random"`, `"x"`, `"none"`, `"noinit"`).
+/// @param allow_none When true, accepts `"none"`/`"noinit"`/`"off"`/`"x"`; when false, only `"0"`,
 ///                   `"1"`, or `"random"`.
 /// @return Parsed `InitRegMode`, or `std::nullopt` if unrecognized.
 [[nodiscard]] inline std::optional<InitRegMode> ParseInitRegMode(std::string_view s,
@@ -202,8 +202,8 @@ enum class InitRegMode : uint8_t {
   if (s == "random" || s == "RANDOM") {
     return InitRegMode::kRandom;
   }
-  if (allow_none &&
-      (s == "none" || s == "NONE" || s == "noinit" || s == "NOINIT" || s == "off" || s == "OFF")) {
+  if (allow_none && (s == "none" || s == "NONE" || s == "noinit" || s == "NOINIT" || s == "off" ||
+                     s == "OFF" || s == "x" || s == "X")) {
     return InitRegMode::kNone;
   }
   return std::nullopt;
@@ -214,6 +214,7 @@ enum class InitRegRuleKind : uint8_t {
   kInstance = 0,  ///< Hierarchical instance path prefix or glob (`instance <pat> <mode>`).
   kModule,        ///< Enclosing scope definition module name (`module <name> <mode>`).
   kTree,          ///< Recursive hierarchical subtree match (`tree <hier_path> <mode>`).
+  kModuleTree,    ///< Recursive module-name subtree match (`modtree <module> <mode>`).
 };
 
 /// @brief Single scope-filtering rule governing deterministic 4-state register initialization.
@@ -308,6 +309,14 @@ struct RunOptions {
   /// @brief Accumulate simulation stdout in `RunResult::stdout_text` (default: `true`).
   ///        Set to `false` alongside `stdout_sink` to stream logs with bounded memory overhead.
   bool capture_stdout = true;
+  /// @brief Maximum unpacked array elements emitted per array in WaveDb/VCD/FST (`0` = unlimited).
+  uint32_t wave_max_array_elems = 65536u;
+  /// @brief Maximum retained non-fail `AssertionEvent` log entries (`0` = unlimited; aggregate
+  ///        assertion counters and failure events are always preserved).
+  uint64_t max_nonfail_assertion_events = 65536u;
+  /// @brief Maximum serialized binary checkpoint payload size in bytes (`0` = unlimited; default
+  ///        4 GiB).
+  uint64_t max_checkpoint_bytes = 4ull * 1024ull * 1024ull * 1024ull;
 };
 
 /// @brief Convenience alias for `RunOptions`.

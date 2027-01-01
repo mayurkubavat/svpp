@@ -23,7 +23,12 @@ struct RuntimeLimitOptions {
   std::optional<uint64_t> max_deltas_per_time;
   std::optional<uint64_t> max_mem_mb;
   std::optional<uint64_t> max_wave_mb;
+  std::optional<uint32_t> wave_max_array_elems;
 };
+
+/// Resolves effective per-array waveform element cap from CLI plusarg, `SVPP_WAVE_MAX_ARRAY_ELEMS`
+/// environment variable, or default (`65536`, `0` = unlimited).
+[[nodiscard]] uint32_t ResolveWaveMaxArrayElems(const RuntimeLimitOptions& limits) noexcept;
 
 /// Consumes one runtime-limit CLI flag (supporting both `--flag N` and `--flag=N`).
 [[nodiscard]] bool TryConsumeRuntimeLimitOption(int argc, char** argv, int& i,

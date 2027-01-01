@@ -453,11 +453,16 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
   std::vector<std::string> scope_stack;
   size_t overflow_scope_depth = 0u;
   std::vector<std::vector<SignalId>> handle_to_sigs(handle_widths.size());
+  std::unordered_map<uint64_t, uint32_t> enum_handle_to_idx;
+  std::optional<uint32_t> pending_enum_table_idx;
+  std::vector<WaveStructField> pending_struct_fields;
   uint64_t next_handle = 0;
   size_t hpos = 0;
   while (hpos < hier_bytes.size()) {
     const uint8_t tag = hier_bytes[hpos++];
     if (tag == kFstStVcdScope) {
+      pending_enum_table_idx.reset();
+      pending_struct_fields.clear();
       if (hpos >= hier_bytes.size()) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated FST scope tag"));
       }
@@ -473,6 +478,8 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
         ++overflow_scope_depth;
       }
     } else if (tag == kFstStVcdUpscope) {
+      pending_enum_table_idx.reset();
+      pending_struct_fields.clear();
       if (overflow_scope_depth > 0u) {
         --overflow_scope_depth;
       } else if (!scope_stack.empty()) {
@@ -482,14 +489,32 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
       if (hpos + 2u > hier_bytes.size()) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated FST attribute begin"));
       }
-      hpos += 2u;  // attr_type + subtype
+      const uint8_t attr_type = hier_bytes[hpos++];
+      const uint8_t subtype = hier_bytes[hpos++];
       std::string aname;
       uint64_t aval = 0;
       if (!ReadCString(hier_bytes, hpos, aname) || !ReadUleb128(hier_bytes, hpos, aval)) {
         return std::unexpected(Error::Make(ErrorCode::kIo, "truncated FST attribute body"));
       }
+      if (attr_type == kFstAtMisc && subtype == kFstMtEnumTable) {
+        if (!aname.empty()) {
+          WaveEnumTable tbl;
+          if (ParseEnumTableAttr(aname, tbl)) {
+            enum_handle_to_idx[aval] = db.AddEnumTable(std::move(tbl));
+          }
+        } else if (const auto it = enum_handle_to_idx.find(aval); it != enum_handle_to_idx.end()) {
+          pending_enum_table_idx = it->second;
+        } else {
+          pending_enum_table_idx.reset();
+        }
+      } else if (attr_type == kFstAtPack && subtype == kFstPtPacked) {
+        std::vector<WaveStructField> fields;
+        if (ParsePackedStructAttr(aname, fields)) {
+          pending_struct_fields = std::move(fields);
+        }
+      }
     } else if (tag == kFstHtAttrEnd) {
-      // no payload
+      pending_struct_fields.clear();
     } else {
       // Variable entry: var_type = tag
       if (hpos >= hier_bytes.size()) {
@@ -538,6 +563,14 @@ Result<WaveDb> WaveDb::LoadFst(const std::filesystem::path& path, uint64_t max_w
       const bool is_real_var = (tag == kFstVtVcdReal || tag == kFstVtVcdRealtime);
       const SignalId sid =
           db.AddSignal(std::move(full_path), is_real_var ? 64u : width, false, is_real_var);
+      if (pending_enum_table_idx.has_value()) {
+        db.SetSignalEnumTable(sid, *pending_enum_table_idx);
+        pending_enum_table_idx.reset();
+      }
+      if (!pending_struct_fields.empty()) {
+        db.SetSignalPackedStructFields(sid, pending_struct_fields);
+        pending_struct_fields.clear();
+      }
       handle_to_sigs[static_cast<size_t>(h_idx)].push_back(sid);
     }
   }

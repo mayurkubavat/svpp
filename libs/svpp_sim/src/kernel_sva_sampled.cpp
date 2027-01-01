@@ -333,10 +333,7 @@ void Kernel::Impl::RecordSampledClockEdge(SignalId sig, const Logic4& old_val,
   const Bit4 new_lsb = new_val.Bit(0);
   for (ir::IrEdge edge : edges) {
     if (MatchesEdge(edge, old_lsb, new_lsb)) {
-      const uint64_t key = MakeSampleClockKey(sig, edge);
-      if (std::ranges::find(pending_sample_clock_ticks, key) == pending_sample_clock_ticks.end()) {
-        pending_sample_clock_ticks.push_back(key);
-      }
+      RecordPendingSampleClockTick(sig, edge, MakeSampleClockKey(sig, edge));
     }
   }
 }
@@ -379,7 +376,7 @@ void Kernel::Impl::CommitPendingSampledClockHistory(const ir::SimDesign& design,
       }
     }
   }
-  pending_sample_clock_ticks.clear();
+  ClearPendingSampleClockTicks();
 }
 
 namespace {

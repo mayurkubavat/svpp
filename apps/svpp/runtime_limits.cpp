@@ -7,7 +7,9 @@
 #include <fmt/format.h>
 
 #include <charconv>
+#include <cstdlib>
 #include <limits>
+#include <string_view>
 #include <system_error>
 
 namespace svpp::cli {
@@ -151,6 +153,21 @@ bool TryConsumeRuntimeLimitOption(int argc, char** argv, int& i, RuntimeLimitOpt
   return false;
 }
 
+uint32_t ResolveWaveMaxArrayElems(const RuntimeLimitOptions& limits) noexcept {
+  if (limits.wave_max_array_elems.has_value()) {
+    return *limits.wave_max_array_elems;
+  }
+  if (const char* env = std::getenv("SVPP_WAVE_MAX_ARRAY_ELEMS"); env != nullptr && *env != '\0') {
+    const std::string_view raw(env);
+    uint32_t val = 0u;
+    const auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), val, 10);
+    if (ec == std::errc{} && ptr == raw.data() + raw.size()) {
+      return val;
+    }
+  }
+  return svpp::wavedb::kDefaultWaveMaxArrayElems;
+}
+
 void ApplyRuntimeLimits(const RuntimeLimitOptions& limits, svpp::sim::RunOptions& opts) noexcept {
   if (limits.max_loop_iters.has_value()) {
     opts.max_loop_iters = *limits.max_loop_iters;
@@ -164,12 +181,14 @@ void ApplyRuntimeLimits(const RuntimeLimitOptions& limits, svpp::sim::RunOptions
   if (limits.max_mem_mb.has_value()) {
     opts.max_mem_mb = *limits.max_mem_mb;
   }
+  opts.wave_max_array_elems = ResolveWaveMaxArrayElems(limits);
 }
 
 void ApplyWaveDbLimit(const RuntimeLimitOptions& limits, svpp::wavedb::WaveDb& db) noexcept {
   if (limits.max_wave_mb.has_value()) {
     db.SetMemoryCapMb(*limits.max_wave_mb);
   }
+  db.SetMaxArrayElems(ResolveWaveMaxArrayElems(limits));
 }
 
 uint64_t WaveDbCapBytes(const RuntimeLimitOptions& limits) noexcept {

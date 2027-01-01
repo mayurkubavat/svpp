@@ -124,7 +124,8 @@ std::vector<TimedEvent> CollectSortedTimedEvents(const std::vector<WaveSignalRec
 }
 
 void InsertSignalIntoTree(HierNode& root, std::string_view full_path, uint32_t width, bool is_wire,
-                          uint32_t orig_index, bool is_real) {
+                          uint32_t orig_index, bool is_real, std::optional<uint32_t> enum_handle,
+                          std::vector<WaveStructField> packed_struct_fields) {
   HierNode* cur = &root;
   size_t pos = 0;
   while (true) {
@@ -136,6 +137,8 @@ void InsertSignalIntoTree(HierNode& root, std::string_view full_path, uint32_t w
           .is_wire = is_wire,
           .is_real = is_real,
           .orig_index = orig_index,
+          .enum_handle = enum_handle,
+          .packed_struct_fields = std::move(packed_struct_fields),
       });
       return;
     }
@@ -220,6 +223,7 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   power_events_.clear();
   pst_transitions_.clear();
   transactions_.clear();
+  enum_tables_ = detail::BuildWaveEnumTablesFromDesign(design);
   max_time_ = 0;
   estimated_bytes_ = 0;
   truncated_ = false;
@@ -240,6 +244,8 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
   for (const ir::SimSignal& s : design.signals) {
     const bool wave_hidden = !design.IsSignalWaveformAllowed(s.id);
     const bool dbg_hidden = !design.IsSignalDebugAllowed(s.id);
+    const std::optional<uint32_t> etbl =
+        (s.enum_id.has_value() && *s.enum_id < enum_tables_.size()) ? s.enum_id : std::nullopt;
     signals_.push_back(WaveSignalRecord{
         .id = s.id,
         .path = s.full_path,
@@ -248,6 +254,8 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
         .is_real = s.is_real,
         .ip_protected_hidden = wave_hidden,
         .ip_debug_hidden = dbg_hidden,
+        .enum_table_idx = etbl,
+        .packed_struct_fields = detail::BuildWaveStructFields(s),
         .transitions = {},
     });
     by_path_.emplace(s.full_path, s.id);
@@ -261,11 +269,13 @@ void WaveDb::RegisterDesign(const ir::SimDesign& design) {
     by_path_.try_emplace(alias.full_path, alias.target);
   }
 
-  // Register multidimensional unpacked array elements for waveform capture (bounded to 4096).
+  // Register multidimensional unpacked array elements for waveform capture (bounded by
+  // `max_array_elems_`, default 65536; 0 = unlimited).
   array_elem_signals_.resize(design.arrays.size());
   for (size_t ai = 0; ai < design.arrays.size(); ++ai) {
     const ir::SimArray& a = design.arrays[ai];
-    if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u || a.total_elems > 4096u) {
+    if (!design.IsArrayWaveformAllowed(a.id) || a.total_elems == 0u ||
+        (max_array_elems_ > 0u && a.total_elems > max_array_elems_)) {
       continue;
     }
     array_elem_signals_[ai].reserve(a.total_elems);
@@ -629,9 +639,10 @@ void WaveDbRecorder::CaptureInitial(const StateBuffer& state) {
       db_.RecordTransition(s.id, 0, 0, *v, ProcessId::Invalid(), state.IsForced(s.id));
     }
   }
+  const uint32_t max_elems = db_.MaxArrayElems();
   for (size_t ai = 0; ai < design_.arrays.size(); ++ai) {
     const ir::SimArray& a = design_.arrays[ai];
-    if (!design_.IsArrayWaveformAllowed(a.id) || a.total_elems > 4096u) {
+    if (!design_.IsArrayWaveformAllowed(a.id) || (max_elems > 0u && a.total_elems > max_elems)) {
       continue;
     }
     for (uint32_t k = 0; k < a.total_elems; ++k) {

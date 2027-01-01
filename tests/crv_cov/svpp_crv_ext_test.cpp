@@ -18,7 +18,9 @@
 
 #include <chrono>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -567,6 +569,65 @@ endmodule
   EXPECT_EQ(ReadSig(*design, kernel, "ok_2d_fixed"), 1u);
   EXPECT_EQ(ReadSig(*design, kernel, "ok_2d_dyn"), 1u);
   EXPECT_EQ(ReadSig(*design, kernel, "ok_state_mux"), 1u);
+}
+
+TEST(SvppCrvExtTest, CrvProfileEnvEmitsUnsatDiagnosticSummary) {
+  const std::string sv = R"sv(
+class Contradiction;
+  rand bit [7:0] x;
+  rand bit [7:0] y;
+  constraint c_lo { x > 8'd200; }
+  constraint c_hi { x < 8'd100; }
+  constraint c_y  { y == x + 8'd1; }
+endclass
+
+module top;
+  logic [31:0] ok_unsat = 0;
+  initial begin
+    automatic Contradiction c = new();
+    if (!c.randomize()) ok_unsat = 1;
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("crv_profile_unsat.sv", sv, CrvOpts());
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const char* prev_env = std::getenv("SVPP_CRV_PROFILE");
+  std::optional<std::string> saved_env;
+  if (prev_env != nullptr) {
+    saved_env = std::string(prev_env);
+  }
+  ::setenv("SVPP_CRV_PROFILE", "1", 1);
+
+  std::string err_text;
+  {
+    testing::internal::CaptureStderr();
+    auto solver = CreateCraveSolver(CraveOptions{.backend = CraveBackend::kZ3, .seed = 77});
+    Kernel kernel(*design);
+    kernel.SetConstraintSolver(solver.get());
+    auto run = kernel.Run();
+    ASSERT_TRUE(run.has_value()) << run.error().Format();
+    EXPECT_EQ(ReadSig(*design, kernel, "ok_unsat"), 1u);
+    solver.reset();
+    err_text = testing::internal::GetCapturedStderr();
+  }
+
+  if (saved_env.has_value()) {
+    ::setenv("SVPP_CRV_PROFILE", saved_env->c_str(), 1);
+  } else {
+    ::unsetenv("SVPP_CRV_PROFILE");
+  }
+
+  EXPECT_NE(err_text.find("[svpp crv unsat]"), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("vars="), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("constraint_blocks="), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("constraint_items="), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("solve="), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("c_lo"), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("c_hi"), std::string::npos) << err_text;
+  EXPECT_NE(err_text.find("conflicting_vars={x}"), std::string::npos) << err_text;
 }
 
 TEST(SvppCrvExtTest, FastUniqueSubObjectArrayDisqualifiedByOuterHopConstraint) {

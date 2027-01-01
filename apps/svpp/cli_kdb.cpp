@@ -405,6 +405,7 @@ int HandleReplayCexSubcommand(int argc, char** argv) {
     ropts.work_dir = *in.cli_cwd;
   }
   ApplyRuntimeLimits(in.limits, ropts);
+  ApplyWaveDbLimit(in.limits, wavedb);
   svpp::sim::Kernel kernel(*design, ropts);
   if (vcd_path.has_value()) {
     rec = std::make_unique<svpp::wavedb::WaveDbRecorder>(wavedb, *design);
