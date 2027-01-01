@@ -414,12 +414,28 @@ void Lowerer::RegisterPackageVarItems(const std::string& pname,
 
 const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::string& cur_pkg,
                                                std::optional<size_t>& eff_sidx,
-                                               const LocalFrameBuilder* fb) const {
+                                               const LocalFrameBuilder* fb,
+                                               ClassId* active_cls_io) const {
   const lang::DataType* cur = dt;
+  ClassId active_cls = (active_cls_io != nullptr) ? *active_cls_io : current_class_;
+  if (active_cls.IsValid()) {
+    const std::string_view cls_pkg = (active_cls.Index() < class_pkg_by_id_.size())
+                                         ? std::string_view(class_pkg_by_id_[active_cls.Index()])
+                                         : std::string_view{};
+    if (!cur_pkg.empty() && cur_pkg != cls_pkg) {
+      active_cls = ClassId::Invalid();
+    }
+  }
+  auto finish = [&](const lang::DataType* res) {
+    if (active_cls_io != nullptr) {
+      *active_cls_io = active_cls;
+    }
+    return res;
+  };
   for (uint32_t g = 0u; g < 16u && cur != nullptr; ++g) {
     if (!cur->struct_fields.empty() || cur->kind != lang::BaseTypeKind::kNamed ||
         !cur->scope_segments.empty()) {
-      return cur;
+      return finish(cur);
     }
     std::string_view tname = cur->type_name;
     std::string_view epkg = cur->package_name;
@@ -433,6 +449,7 @@ const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::st
     const lang::DataType* next = nullptr;
     std::string next_pkg = cur_pkg;
     std::optional<size_t> next_sidx = eff_sidx;
+    ClassId next_cls = ClassId::Invalid();
     auto visit_pkg_td = [&](const std::string& sp, bool allow_unexp) -> const lang::DataType* {
       const lang::DataType* hit = nullptr;
       std::unordered_set<std::string> visited;
@@ -444,6 +461,7 @@ const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::st
             hit = &it->second->type;
             next_pkg = (p == "$unit") ? std::string{} : p;
             next_sidx = std::nullopt;
+            next_cls = ClassId::Invalid();
             return true;
           }
         }
@@ -458,7 +476,38 @@ const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::st
             it != pit->second.end() && it->second != nullptr) {
           next_pkg.clear();
           next_sidx = std::nullopt;
+          next_cls = ClassId::Invalid();
           return &it->second->type;
+        }
+      }
+      return nullptr;
+    };
+    auto lookup_class_td = [&]() -> const lang::DataType* {
+      if (!active_cls.IsValid()) {
+        return nullptr;
+      }
+      for (ClassId enc = active_cls; enc.IsValid() && enc.Index() < design_.classes.size();
+           enc = (enc.Index() < enclosing_class_by_id_.size())
+                     ? enclosing_class_by_id_[enc.Index()]
+                     : ClassId::Invalid()) {
+        uint32_t cg = 0u;
+        for (ClassId w = enc; cg < 32u && w.IsValid() && w.Index() < design_.classes.size();
+             w = design_.classes[w.Index()].base_class, ++cg) {
+          if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()] != nullptr) {
+            for (const lang::TypedefDecl& td : class_ast_by_id_[w.Index()]->typedefs) {
+              if (td.name == tname &&
+                  !(td.type.kind == lang::BaseTypeKind::kNamed && td.type.package_name.empty() &&
+                    td.type.scope_segments.empty() && td.type.class_param_args.empty() &&
+                    td.type.type_name == td.name)) {
+                next_cls = w;
+                if (w.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[w.Index()].empty()) {
+                  next_pkg = class_pkg_by_id_[w.Index()];
+                  next_sidx = std::nullopt;
+                }
+                return &td.type;
+              }
+            }
+          }
         }
       }
       return nullptr;
@@ -466,111 +515,89 @@ const lang::DataType* Lowerer::ChaseTypedefAst(const lang::DataType* dt, std::st
 
     if (!epkg.empty()) {
       next = (epkg == "$unit") ? lookup_unit_td() : visit_pkg_td(std::string(epkg), false);
-    } else if (!cur_pkg.empty()) {
-      next = visit_pkg_td(cur_pkg, true);
-      if (next == nullptr) {
-        next = lookup_unit_td();
-      }
     } else {
-      (void)ForEachLocalImportPkg(
-          tname,
-          [&](const std::string& p) {
-            next = visit_pkg_td(p, false);
-            return next != nullptr;
-          },
-          fb);
-      if (next == nullptr && current_class_.IsValid()) {
-        for (ClassId w = current_class_; w.IsValid() && w.Index() < design_.classes.size();
-             w = design_.classes[w.Index()].base_class) {
-          if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()] != nullptr) {
-            for (const lang::TypedefDecl& td : class_ast_by_id_[w.Index()]->typedefs) {
-              if (td.name == tname) {
-                next = &td.type;
-                if (w.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[w.Index()].empty()) {
-                  next_pkg = class_pkg_by_id_[w.Index()];
-                  next_sidx = std::nullopt;
-                }
-                break;
+      // IEEE 1800-2023 §8.22 / §26.3: local block/method imports shadow class scope, and
+      // class-local/base-class typedefs shadow enclosing package, module, and $unit scopes.
+      if (g == 0u) {
+        (void)ForEachLocalImportPkg(
+            tname,
+            [&](const std::string& p) {
+              next = visit_pkg_td(p, false);
+              return next != nullptr;
+            },
+            fb);
+      }
+      if (next == nullptr) {
+        next = lookup_class_td();
+      }
+      if (next == nullptr && !cur_pkg.empty()) {
+        next = visit_pkg_td(cur_pkg, true);
+        if (next == nullptr) next = lookup_unit_td();
+      } else if (next == nullptr) {
+        if (eff_sidx.has_value() && *eff_sidx < scopes_.size() &&
+            scopes_[*eff_sidx].elab != nullptr && scopes_[*eff_sidx].elab->decl != nullptr) {
+          next = FindTypedefInItems(scopes_[*eff_sidx].elab->decl->items, tname);
+          if (next == nullptr) {
+            for (const lang::ModuleItem& item : scopes_[*eff_sidx].elab->decl->items) {
+              if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
+                  imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == tname)) {
+                if (next = visit_pkg_td(imp->package_name, false); next != nullptr) break;
               }
             }
           }
-          if (next != nullptr) {
-            break;
-          }
         }
-      }
-      if (next == nullptr && eff_sidx.has_value() && *eff_sidx < scopes_.size() &&
-          scopes_[*eff_sidx].elab != nullptr && scopes_[*eff_sidx].elab->decl != nullptr) {
-        next = FindTypedefInItems(scopes_[*eff_sidx].elab->decl->items, tname);
         if (next == nullptr) {
-          for (const lang::ModuleItem& item : scopes_[*eff_sidx].elab->decl->items) {
-            if (const auto* imp = std::get_if<lang::ImportDecl>(&item.node);
-                imp != nullptr && (imp->symbol_name == "*" || imp->symbol_name == tname)) {
-              if (next = visit_pkg_td(imp->package_name, false); next != nullptr) {
+          for (const lang::ImportDecl& imp : elab_.unit_imports) {
+            if (imp.symbol_name == "*" || imp.symbol_name == tname) {
+              if (next = visit_pkg_td(imp.package_name, false); next != nullptr) break;
+            }
+          }
+        }
+        if (next == nullptr) next = lookup_unit_td();
+        if (next == nullptr) {
+          if (const auto it = pkg_typedef_ast_by_name_.find(tkey);
+              it != pkg_typedef_ast_by_name_.end() && it->second != nullptr) {
+            next = &it->second->type;
+            next_sidx = std::nullopt;
+            next_cls = ClassId::Invalid();
+            for (const auto& [pn, pmap] : pkg_typedef_asts_by_pkg_) {
+              if (const auto fit = pmap.find(tkey);
+                  fit != pmap.end() && fit->second == it->second) {
+                next_pkg = (pn == "$unit") ? std::string{} : pn;
                 break;
               }
-            }
-          }
-        }
-      }
-      if (next == nullptr) {
-        for (const lang::ImportDecl& imp : elab_.unit_imports) {
-          if (imp.symbol_name == "*" || imp.symbol_name == tname) {
-            if (next = visit_pkg_td(imp.package_name, false); next != nullptr) {
-              break;
-            }
-          }
-        }
-      }
-      if (next == nullptr) {
-        next = lookup_unit_td();
-      }
-      if (next == nullptr) {
-        if (const auto it = pkg_typedef_ast_by_name_.find(tkey);
-            it != pkg_typedef_ast_by_name_.end() && it->second != nullptr) {
-          next = &it->second->type;
-          next_sidx = std::nullopt;
-          for (const auto& [pn, pmap] : pkg_typedef_asts_by_pkg_) {
-            if (const auto fit = pmap.find(tkey); fit != pmap.end() && fit->second == it->second) {
-              next_pkg = (pn == "$unit") ? std::string{} : pn;
-              break;
             }
           }
         }
       }
     }
     if (next == nullptr || next == cur) {
-      return cur;
+      return finish(cur);
     }
     cur = next;
     cur_pkg = std::move(next_pkg);
     eff_sidx = next_sidx;
+    active_cls = next_cls;
   }
-  return cur;
+  return finish(cur);
 }
 
 StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& expr,
                                                            const StructFieldChain& chain,
                                                            std::optional<size_t> sidx,
                                                            const LocalFrameBuilder* fb) const {
-  if (chain.leaf_field == nullptr || chain.root_expr == nullptr) {
-    return {};
-  }
+  if (chain.leaf_field == nullptr || chain.root_expr == nullptr) return {};
   if (!chain.leaf_field->unpacked_dims.empty()) {
     const auto d0k = chain.leaf_field->unpacked_dims[0].kind;
-    if (d0k == lang::RangeDim::Kind::kQueue) {
+    if (d0k == lang::RangeDim::Kind::kQueue)
       return StructLeafHandleInfo{.hvl_kind = ir::HvlKind::kQueue};
-    }
-    if (d0k == lang::RangeDim::Kind::kDynamic) {
+    if (d0k == lang::RangeDim::Kind::kDynamic)
       return StructLeafHandleInfo{.hvl_kind = ir::HvlKind::kDynArray};
-    }
-    if (d0k == lang::RangeDim::Kind::kAssociative) {
+    if (d0k == lang::RangeDim::Kind::kAssociative)
       return StructLeafHandleInfo{.hvl_kind = ir::HvlKind::kAssocArray};
-    }
     if (chain.index_hops.empty() || chain.index_hops.back().field != chain.leaf_field ||
-        chain.index_hops.back().indices.size() < chain.leaf_field->unpacked_dims.size()) {
+        chain.index_hops.back().indices.size() < chain.leaf_field->unpacked_dims.size())
       return {};
-    }
   }
   if (!chain.leaf_field->sub_fields.empty() || chain.leaf_field->is_real ||
       chain.leaf_field->is_void || chain.leaf_field->is_string || chain.leaf_field->is_signed ||
@@ -606,6 +633,7 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
   lang::DataType root_probe;
   std::string cur_pkg = current_pkg_ctx_;
   std::optional<size_t> eff_sidx = sidx;
+  ClassId field_owner_cls = current_class_;
   auto probe_from_rt = [&](const lang::ResolvedType& rt) -> const lang::DataType* {
     if (rt.type_name.empty()) {
       return nullptr;
@@ -627,6 +655,7 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
       if (w.Index() < class_ast_by_id_.size() && class_ast_by_id_[w.Index()] != nullptr) {
         for (const lang::VarDecl& f : class_ast_by_id_[w.Index()]->fields) {
           if (f.name == fname) {
+            field_owner_cls = w;
             if (w.Index() < class_pkg_by_id_.size() && !class_pkg_by_id_[w.Index()].empty()) {
               cur_pkg = class_pkg_by_id_[w.Index()];
               eff_sidx = std::nullopt;
@@ -667,6 +696,10 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
           root_dt = probe_from_rt(*art);
         }
       }
+      if (root_dt != nullptr) {
+        field_owner_cls = ClassId::Invalid();
+        cur_pkg.clear();
+      }
     }
     if (root_dt == nullptr && !HasInnerNonPackageBinding(*id, sidx, fb)) {
       if (const auto psid = LookupPackageGlobalSignal(*id, sidx, fb, base_e->loc);
@@ -675,6 +708,7 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
           root_dt = pit->second.first;
           cur_pkg = pit->second.second;
           eff_sidx = std::nullopt;
+          field_owner_cls = ClassId::Invalid();
         }
       } else if (const auto paid = LookupPackageArray(*id, sidx, fb); paid.has_value()) {
         if (const auto pit = pkg_array_ast_types_.find(paid->raw);
@@ -682,6 +716,7 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
           root_dt = pit->second.first;
           cur_pkg = pit->second.second;
           eff_sidx = std::nullopt;
+          field_owner_cls = ClassId::Invalid();
         }
       }
     }
@@ -694,6 +729,8 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
       const ScopeBinding b = ResolveHierOrIfaceMemberBinding(*mem->base, mem->member, sidx, fb);
       if (b.type != nullptr) {
         root_dt = probe_from_rt(*b.type);
+        field_owner_cls = ClassId::Invalid();
+        cur_pkg.clear();
       }
     }
   }
@@ -702,9 +739,12 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
     return {};
   }
 
+  ClassId cur_cls = field_owner_cls;
+  const LocalFrameBuilder* hop_fb = fb;
   const lang::DataType* cur_dt = root_dt;
   for (std::string_view fname : field_names) {
-    cur_dt = ChaseTypedefAst(cur_dt, cur_pkg, eff_sidx, fb);
+    cur_dt = ChaseTypedefAst(cur_dt, cur_pkg, eff_sidx, hop_fb, &cur_cls);
+    hop_fb = nullptr;
     if (cur_dt == nullptr || cur_dt->struct_fields.empty()) {
       return {};
     }
@@ -721,13 +761,10 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
     cur_dt = next_dt;
   }
 
-  cur_dt = ChaseTypedefAst(cur_dt, cur_pkg, eff_sidx, fb);
-  if (cur_dt == nullptr) {
-    return {};
-  }
+  cur_dt = ChaseTypedefAst(cur_dt, cur_pkg, eff_sidx, hop_fb, &cur_cls);
+  if (cur_dt == nullptr) return {};
   const ScopedPkgCtx pkg_guard(current_pkg_ctx_, cur_pkg);
-  const ScopedClassCtx cls_guard(current_class_,
-                                 !cur_pkg.empty() ? ClassId::Invalid() : current_class_);
+  const ScopedClassCtx cls_guard(current_class_, cur_cls);
   const auto* saved_imp = active_local_imports_;
   if (!cur_pkg.empty()) {
     active_local_imports_ = nullptr;
@@ -739,14 +776,12 @@ StructLeafHandleInfo Lowerer::ResolveStructChainLeafHandle(const lang::Expr& exp
   if (IsScalarHandleHvlKind(leaf_hk)) {
     out.hvl_kind = leaf_hk;
     if (leaf_hk == ir::HvlKind::kClassObject) {
-      if (const auto cit = LookupClassByName(leaf_rt.type_name, eff_sidx); cit.has_value()) {
+      if (const auto cit = LookupClassByName(leaf_rt.type_name, eff_sidx); cit.has_value())
         out.class_id = *cit;
-      }
     } else if (leaf_hk == ir::HvlKind::kCovergroup) {
       if (const auto git = design_.covergroup_by_name.find(leaf_rt.type_name);
-          git != design_.covergroup_by_name.end()) {
+          git != design_.covergroup_by_name.end())
         out.covergroup_id = git->second;
-      }
     } else if (leaf_hk == ir::HvlKind::kVirtualInterface) {
       out.vif_type_name = leaf_rt.type_name;
     }

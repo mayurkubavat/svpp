@@ -1399,4 +1399,288 @@ TEST(SvppClockingEventsFmtIeeeTest, ObjFieldEventWaiterQueueRebindNoFalseWakeAnd
   ExpectScalarParallelParity(kSv, "Q=42@10 STR=1:zbc\n");
 }
 
+// =============================================================================
+// 13. IEEE §14.16.2 Off-Clock-Edge Synchronous Clocking Drive Deferral + Ckpt
+// =============================================================================
+
+TEST(SvppClockingEventsFmtIeeeTest, OffClockEdgeSynchronousClockingDriveDeferral) {
+  constexpr std::string_view kSv = R"sv(
+    typedef struct packed {
+      logic [7:0] hi;
+      logic [7:0] lo;
+    } pair_t;
+
+    interface off_if(input logic clk);
+      logic [7:0] v_d;
+      logic [7:0] v_arr[2];
+      pair_t      pkt;
+      clocking cb @(posedge clk);
+        default input #1step output #1;
+        output v_d;
+        output #0 v_arr;
+        output #2 pkt;
+      endclocking
+    endinterface
+
+    module top;
+      logic clk = 1'b0;
+      logic [7:0] d0 = 8'h00;
+      logic [7:0] d2 = 8'h00;
+      always #5 clk = ~clk;  // posedges: 5, 15, 25
+
+      clocking cb @(posedge clk);
+        output #0 d0;
+        output #2 d2;
+      endclocking
+
+      off_if u_if(clk);
+      virtual off_if vif;
+
+      initial begin
+        vif = u_if;
+        u_if.v_d = 8'h00;
+        u_if.v_arr[0] = 8'h10;
+        u_if.v_arr[1] = 8'h20;
+        u_if.pkt = '{hi: 8'h11, lo: 8'h22};
+
+        // t=2 (off-edge, before first posedge at t=5): must defer to t=5 + skew!
+        #2;
+        cb.d0 <= 8'hA5;           // #0 -> commits at t=5 Re-NBA
+        cb.d2 <= 8'h3C;           // #2 -> commits at t=7 Re-NBA
+        vif.cb.v_d <= 8'hB1;      // #1 -> commits at t=6 Re-NBA
+        vif.cb.pkt.hi <= 8'hDE;   // slice, #2 -> commits at t=7 Re-NBA
+        vif.cb.v_arr[1] <= 8'h77; // array elem, #0 -> commits at t=5 Re-NBA
+
+        #2;  // t=4: none of the off-edge drives may have taken effect yet
+        $display("T4 d0=%02h d2=%02h vd=%02h pkt=%02h_%02h a1=%02h",
+                 d0, d2, u_if.v_d, u_if.pkt.hi, u_if.pkt.lo, u_if.v_arr[1]);
+
+        #2;  // t=6 Active (after t=5 Re-NBA, before t=6/t=7 Re-NBA)
+        $display("T6 d0=%02h d2=%02h vd=%02h pkt=%02h_%02h a1=%02h",
+                 d0, d2, u_if.v_d, u_if.pkt.hi, u_if.pkt.lo, u_if.v_arr[1]);
+
+        #1;  // t=7 Active (after t=6 Re-NBA, before t=7 Re-NBA)
+        $display("T7_PRE d0=%02h d2=%02h vd=%02h pkt=%02h_%02h",
+                 d0, d2, u_if.v_d, u_if.pkt.hi, u_if.pkt.lo);
+
+        // Off-edge drives at t=7 (between posedges t=5 and t=15):
+        cb.d0 <= 8'h11;            // overwritten by t=9 drive (last-write-wins at t=15)
+        cb.d2 <= ##0 8'h99;        // explicit ##0 off-edge -> t=15 + #2 = t=17
+        vif.cb.v_arr[1] <= 8'h88;  // array elem off-edge -> t=15
+
+        #1;  // t=8: t=7 Re-NBA committed; t=7 off-edge drives still deferred
+        $display("T8 d0=%02h d2=%02h pkt=%02h_%02h a1=%02h",
+                 d0, d2, u_if.pkt.hi, u_if.pkt.lo, u_if.v_arr[1]);
+
+        #1;  // t=9: second off-edge drive to cb.d0 before t=15 edge
+        cb.d0 <= 8'h22;
+
+        #5;  // t=14: still before posedge at t=15
+        $display("T14 d0=%02h d2=%02h a1=%02h", d0, d2, u_if.v_arr[1]);
+
+        #2;  // t=16: t=15 #0 drives committed; d2 (#2) still 3c until t=17
+        $display("T16 d0=%02h d2=%02h a1=%02h", d0, d2, u_if.v_arr[1]);
+
+        #2;  // t=18: t=17 #2 drive committed
+        $display("T18 d0=%02h d2=%02h a1=%02h", d0, d2, u_if.v_arr[1]);
+
+        // On-edge drives at t=25: still commit at now + skew (t=25 / t=27)
+        @(cb);
+        cb.d0 <= 8'h5A;
+        cb.d2 <= 8'h6B;
+        $strobe("T25_ST d0=%02h d2=%02h", d0, d2);
+        #1;  // t=26
+        $display("T26 d0=%02h d2=%02h", d0, d2);
+        #2;  // t=28
+        $display("T28 d0=%02h d2=%02h", d0, d2);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "T4 d0=00 d2=00 vd=00 pkt=11_22 a1=20\n"
+      "T6 d0=a5 d2=00 vd=00 pkt=11_22 a1=77\n"
+      "T7_PRE d0=a5 d2=00 vd=b1 pkt=11_22\n"
+      "T8 d0=a5 d2=3c pkt=de_22 a1=77\n"
+      "T14 d0=a5 d2=3c a1=77\n"
+      "T16 d0=22 d2=3c a1=88\n"
+      "T18 d0=22 d2=99 a1=88\n"
+      "T25_ST d0=5a d2=99\n"
+      "T26 d0=5a d2=99\n"
+      "T28 d0=5a d2=6b\n";
+
+  const auto scalar = RunSv(kSv, 200, BackendKind::kCpuScalar);
+  ASSERT_TRUE(scalar.has_value()) << scalar.error().message;
+  EXPECT_EQ(scalar->stdout_text, expected);
+
+  const auto parallel = RunSv(kSv, 200, BackendKind::kCpuParallel);
+  ASSERT_TRUE(parallel.has_value()) << parallel.error().message;
+  EXPECT_EQ(parallel->stdout_text, expected);
+
+  // Verify deferred off-edge clocking drives survive checkpoint save/load at t=3.
+  auto design = CompileString("off_edge_cb_ckpt.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+  const auto tmp_dir =
+      std::filesystem::temp_directory_path() / "svpp_off_edge_cb_drive_ckpt_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tmp_dir, ec);
+  std::filesystem::create_directories(tmp_dir, ec);
+  const auto ckpt_path = tmp_dir / "off_edge.svckpt";
+  RunOptions opts;
+  opts.max_time = 200;
+  {
+    Kernel k1(*design, opts);
+    ASSERT_TRUE(k1.RunUntil(3).has_value());
+    ASSERT_TRUE(k1.SaveCheckpoint(ckpt_path).has_value());
+  }
+  {
+    Kernel k2(*design, opts);
+    ASSERT_TRUE(k2.LoadCheckpoint(ckpt_path).has_value());
+    const auto res = k2.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().message;
+    EXPECT_EQ(res->stdout_text, expected);
+  }
+  std::filesystem::remove_all(tmp_dir, ec);
+}
+
+// =============================================================================
+// 14. IEEE §15.5.5 Distinct `event[]` Handles on `new[N]` and `new[M](old)`
+// =============================================================================
+
+TEST(SvppClockingEventsFmtIeeeTest, DynamicEventArrayNewAllocatesDistinctHandles) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      event evs[];
+      int w[6];
+
+      initial begin
+        for (int i = 0; i < 6; i++) w[i] = 0;
+        evs = new[4];
+        fork
+          begin @(evs[0]); w[0] = 1; end
+          begin @(evs[1]); w[1] = 1; end
+          begin @(evs[2]); w[2] = 1; end
+          begin @(evs[3]); w[3] = 1; end
+        join_none
+
+        #5;
+        -> evs[1];
+        #1;
+        $display("AFTER1=%0d,%0d,%0d,%0d", w[0], w[1], w[2], w[3]);
+
+        -> evs[2];
+        #1;
+        $display("AFTER2=%0d,%0d,%0d,%0d", w[0], w[1], w[2], w[3]);
+
+        // Copy-init resize preserves evs[0..3] handles and allocates distinct evs[4..5].
+        evs = new[6](evs);
+        fork
+          begin @(evs[4]); w[4] = 1; end
+          begin @(evs[5]); w[5] = 1; end
+        join_none
+
+        #1;
+        -> evs[0];
+        #1;
+        $display("AFTER0=%0d,%0d,%0d,%0d,%0d,%0d", w[0], w[1], w[2], w[3], w[4], w[5]);
+
+        -> evs[4];
+        #1;
+        $display("AFTER4=%0d,%0d,%0d,%0d,%0d,%0d", w[0], w[1], w[2], w[3], w[4], w[5]);
+
+        -> evs[3];
+        -> evs[5];
+        #1;
+        $display("AFTER35=%0d,%0d,%0d,%0d,%0d,%0d", w[0], w[1], w[2], w[3], w[4], w[5]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "AFTER1=0,1,0,0\n"
+      "AFTER2=0,1,1,0\n"
+      "AFTER0=1,1,1,0,0,0\n"
+      "AFTER4=1,1,1,0,1,0\n"
+      "AFTER35=1,1,1,1,1,1\n";
+  ExpectScalarParallelParity(kSv, expected);
+}
+
+// =============================================================================
+// 15. Multi-Dim `vif` / Clocking / `ref` `kFixedArrayRef` Direct Reads
+// =============================================================================
+
+TEST(SvppClockingEventsFmtIeeeTest, MultiDimVifClockingAndRefFixedArrayReads) {
+  constexpr std::string_view kSv = R"sv(
+    interface md_if(input logic clk);
+      logic [7:0] mat_asc[0:1][0:2];
+      logic [7:0] mat_desc[3:2][1:3];
+
+      clocking cb @(posedge clk);
+        default input #1step;
+        input mat_asc;
+        input mat_desc;
+      endclocking
+    endinterface
+
+    module top;
+      logic clk = 1'b0;
+      always #5 clk = ~clk;
+
+      md_if u_if(clk);
+      virtual md_if vif;
+      logic [7:0] ref_vec[3:1];
+      logic [7:0] row_copy[1:3];
+      logic [7:0] cb_row_copy[1:3];
+
+      function automatic logic [15:0] read_ref_vec(ref logic [7:0] a[3:1]);
+        return {a[3], a[1]};
+      endfunction
+
+      initial begin
+        u_if.mat_asc[0][0] = 8'h10; u_if.mat_asc[0][1] = 8'h11; u_if.mat_asc[0][2] = 8'h12;
+        u_if.mat_asc[1][0] = 8'h20; u_if.mat_asc[1][1] = 8'h21; u_if.mat_asc[1][2] = 8'h22;
+
+        u_if.mat_desc[3][1] = 8'hA1; u_if.mat_desc[3][2] = 8'hA2; u_if.mat_desc[3][3] = 8'hA3;
+        u_if.mat_desc[2][1] = 8'hB1; u_if.mat_desc[2][2] = 8'hB2; u_if.mat_desc[2][3] = 8'hB3;
+
+        ref_vec[3] = 8'hC3; ref_vec[2] = 8'hC2; ref_vec[1] = 8'hC1;
+
+        // Mutate mat_desc[3][1] in Active at posedge clk (t=5): #1step must observe A1!
+        @(posedge clk);
+        u_if.mat_desc[3][1] = 8'hFF;
+      end
+
+      initial begin
+        int r, c;
+        vif = u_if;
+        #1;
+        r = 3; c = 2;
+        row_copy = vif.mat_desc[3];
+        $display("VIF_ASC=%02h,%02h VIF_DESC=%02h,%02h,%02h ROW=%02h,%02h,%02h",
+                 vif.mat_asc[0][2], vif.mat_asc[1][1],
+                 vif.mat_desc[3][1], vif.mat_desc[r][c], vif.mat_desc[2][3],
+                 row_copy[1], row_copy[2], row_copy[3]);
+        $display("REF_VEC=%04h", read_ref_vec(ref_vec));
+
+        @(vif.cb);
+        cb_row_copy = vif.cb.mat_desc[2];
+        $display("CB_ASC=%02h,%02h CB_DESC=%02h,%02h LIVE_DESC=%02h CB_ROW=%02h,%02h,%02h",
+                 vif.cb.mat_asc[0][2], u_if.cb.mat_asc[1][1],
+                 vif.cb.mat_desc[3][1], u_if.cb.mat_desc[2][3],
+                 vif.mat_desc[3][1],
+                 cb_row_copy[1], cb_row_copy[2], cb_row_copy[3]);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  const std::string expected =
+      "VIF_ASC=12,21 VIF_DESC=a1,a2,b3 ROW=a1,a2,a3\n"
+      "REF_VEC=c3c1\n"
+      "CB_ASC=12,21 CB_DESC=a1,b3 LIVE_DESC=ff CB_ROW=b1,b2,b3\n";
+  ExpectScalarParallelParity(kSv, expected);
+}
+
 }  // namespace

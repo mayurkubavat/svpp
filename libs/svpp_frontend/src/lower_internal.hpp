@@ -767,6 +767,8 @@ class Lowerer {
   void PreScanPortCollapse();
   void PopulateChildWriterCounts(size_t ctx_idx);
   [[nodiscard]] bool HasPortDelayToken(SourceLoc name_loc) const noexcept;
+  [[nodiscard]] bool IsParentSignalInClocking(size_t parent_ctx_idx, const std::string& parent_name,
+                                              SignalId psig_id) const noexcept;
   [[nodiscard]] bool TryCollapsePort(
       size_t ctx_idx, size_t parent_ctx_idx, const lang::ElaboratedSignal& eff_port,
       const std::unordered_map<std::string, PortConnEntry>& port_conn_map,
@@ -801,6 +803,12 @@ class Lowerer {
   Status ResolveParentInoutExpr(size_t parent_idx, const lang::Expr& expr, uint32_t child_lsb,
                                 uint32_t expected_width, std::vector<InoutSlice>& out,
                                 bool* non_lvalue_fallback = nullptr);
+  [[nodiscard]] SignalId FollowCanonicalClockingSignal(SignalId sid) const;
+  [[nodiscard]] SignalId ResolveNamedClockingSignal(size_t sc_idx, const std::string& name) const;
+  [[nodiscard]] SignalId ResolveClockingSignalExpr(size_t sidx, const lang::Expr* expr) const;
+  [[nodiscard]] SignalId TryBindPartialInoutClockingSignal(size_t sidx,
+                                                           const lang::ClockingSignalDecl& csig,
+                                                           SourceLoc loc);
   Status RegisterAllClockingBlocksEnhanced();
   void PopulateInstanceArrays(size_t ctx_idx, const lang::ElaboratedInstance& inst);
   struct ResolvedInstanceArrayBase {
@@ -1017,7 +1025,8 @@ class Lowerer {
   [[nodiscard]] const lang::DataType* ChaseTypedefAst(const lang::DataType* dt,
                                                       std::string& cur_pkg,
                                                       std::optional<size_t>& eff_sidx,
-                                                      const LocalFrameBuilder* fb) const;
+                                                      const LocalFrameBuilder* fb,
+                                                      ClassId* active_cls_io = nullptr) const;
   [[nodiscard]] bool HasInnerNonPackageBinding(const lang::IdentExpr& id,
                                                std::optional<size_t> sidx,
                                                const LocalFrameBuilder* fb) const;

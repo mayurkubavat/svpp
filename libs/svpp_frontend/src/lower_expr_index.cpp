@@ -230,9 +230,8 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
       if (const auto fit = cdef.field_index.find(aid->name);
           fit != cdef.field_index.end() &&
           (cdef.fields[fit->second].is_array || is_hvl_coll(cdef.fields[fit->second].hvl_kind))) {
-        const ir::HvlKind hk = is_hvl_coll(cdef.fields[fit->second].hvl_kind)
-                                   ? cdef.fields[fit->second].hvl_kind
-                                   : ir::HvlKind::kDynArray;
+        const ir::ClassFieldMeta& fm = cdef.fields[fit->second];
+        const ir::HvlKind hk = is_hvl_coll(fm.hvl_kind) ? fm.hvl_kind : ir::HvlKind::kDynArray;
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr he, LowerExpr(*node.base, sidx, fb, nullptr, pkg_ctx));
         SVPP_ASSIGN_OR_RETURN(ir::IrExprPtr ke, LowerExpr(*node.index, sidx, fb, nullptr, pkg_ctx));
         return std::make_unique<ir::IrExpr>(ir::IrExpr{
@@ -240,7 +239,9 @@ Result<ir::IrExprPtr> Lowerer::LowerExprIndex(const lang::Expr& expr, const lang
                                            .local_slot = std::nullopt,
                                            .handle_expr = std::move(he),
                                            .kind = hk,
-                                           .elem_kind = cdef.fields[fit->second].hvl_elem_kind,
+                                           .elem_kind = fm.hvl_elem_kind,
+                                           .elem_is_real =
+                                               fm.hvl_elem_is_real && fm.unpacked_dims.size() <= 1u,
                                            .key_expr = std::move(ke)},
             .loc = expr.loc,
         });

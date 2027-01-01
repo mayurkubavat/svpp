@@ -1671,13 +1671,29 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                  bool& needs_zero_sample);
   void FlushObservedClockingArraySamples(const ir::SimDesign& design, const StateBuffer& state,
                                          uint32_t cb_idx);
+  EvalVal MaterializeSimArraySubSlice(const ir::SimDesign& design, const StateBuffer* state,
+                                      ArrayId aid, size_t start_dim, uint32_t prefix_linear,
+                                      const std::vector<Logic4>* sampled_elems);
   EvalVal MaterializeLogicVecAsDynArray(const ir::SimDesign& design, ArrayId aid,
                                         const std::vector<Logic4>& elems);
+  std::optional<EvalVal> TryEvalFixedArrayRefRead(const ir::SimDesign& design,
+                                                  const StateBuffer& state,
+                                                  const ir::HvlIndexReadIrExpr& rd,
+                                                  const std::vector<Logic4>& locals, uint64_t now,
+                                                  uint32_t rec_depth);
   std::optional<EvalVal> TryEvalClockingOrVifArrayRead(const ir::SimDesign& design,
                                                        const StateBuffer& state,
                                                        ScopeId target_scope,
                                                        const ir::ObjFieldReadIrExpr& rd,
                                                        uint64_t now);
+  void EnqueuePendingCycleSignalDrive(SignalId clk_sig, ir::IrEdge clk_edge,
+                                      const ir::IrExpr* clk_iff, uint64_t cycles,
+                                      SignalId target_sig, uint64_t output_skew,
+                                      std::optional<ClockingSlice> slice, Logic4 val,
+                                      ProcessId driver, NetId net_id, DriverId net_driver,
+                                      bool is_cb_drive);
+  void EnqueuePendingCycleArrayDrive(const ir::SimClockingBlock& cb, uint64_t cycles,
+                                     uint64_t output_skew, std::vector<NbaArrayWrite> writes);
   bool CommitClockingOrVifWholeArrayWrite(const ir::SimDesign& design, StateBuffer& state,
                                           ScopeId target_scope, const ir::ObjFieldLval& target,
                                           const Logic4& rhs, ir::HvlKind rhs_hvl_kind,
@@ -1773,6 +1789,11 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       return it->second;
     }
     return std::nullopt;
+  }
+  [[nodiscard]] bool IsAtClockingEvent(uint32_t cb_idx, uint64_t now) const noexcept {
+    return cb_idx < clocking_last_event_time.size() &&
+           clocking_last_event_time[cb_idx] == now &&
+           now != std::numeric_limits<uint64_t>::max();
   }
   void RecordClockingHistory(uint64_t t, const StateBuffer& st);
   [[nodiscard]] std::optional<Logic4> LookupClockingHistory(SignalId sig, uint64_t now,
@@ -2695,10 +2716,15 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     bool pending_implicit_finish = false;
     std::vector<bool> program_scope_exited;
     std::vector<ObjectId> pinned_objects;
+    std::vector<uint64_t> clocking_last_event_time;
+    std::unordered_map<uint32_t, std::vector<PendingCycleDrive>> pending_cycle_drives_by_clk;
+    std::unordered_map<uint32_t, std::vector<PendingCycleArrayDrive>>
+        pending_cycle_array_drives_by_clk;
   };
 
   void WriteExtendedCheckpointSection(void* writer_ptr, const void* stbl_ptr) const;
   void WriteExprEventWaitersSection(void* writer_ptr, const void* stbl_ptr) const;
+  void WriteClockingDrivesSection(void* writer_ptr, const ir::SimDesign& design) const;
   [[nodiscard]] static Status ReadExtendedCheckpointSectionStaged(void* reader_ptr,
                                                                   const void* stbl_ptr,
                                                                   const ir::SimDesign& design,
@@ -2708,6 +2734,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                                                 const void* stbl_ptr,
                                                                 const ir::SimDesign& design,
                                                                 StagedCheckpoint& staged);
+  [[nodiscard]] static Status ReadClockingDrivesSectionStaged(void* reader_ptr,
+                                                              const ir::SimDesign& design,
+                                                              StagedCheckpoint& staged);
+  void ApplyRestoredClockingDrives(StagedCheckpoint& staged);
   static void ReconstructLegacyWaitKinds(StagedCheckpoint& staged) noexcept;
 
   // X-Propagation engine (`kernel_xprop*.cpp`)

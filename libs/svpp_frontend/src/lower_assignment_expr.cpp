@@ -4,6 +4,8 @@
  * checks.
  */
 #include <algorithm>
+#include <limits>
+#include <vector>
 
 #include "lower_internal.hpp"
 
@@ -160,6 +162,106 @@ Result<ir::IrExprPtr> Lowerer::LowerAssignRhsExpr(const lang::Expr& lhs_expr,
   }
   std::optional<lang::ResolvedType> hvl_hint = InferHvlCollectionHint(lhs_expr, lhs, sidx, fb);
   return LowerExpr(rhs_expr, sidx, fb, hvl_hint.has_value() ? &(*hvl_hint) : nullptr, pkg_ctx);
+}
+
+void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
+                                   ir::IrExprPtr dyn_lsb) const {
+  if (auto* cat = std::get_if<ir::ConcatLval>(&lv.target); cat != nullptr) {
+    // IEEE 1800-2023 §11.4.12: `ConcatLval::parts` are ordered MSB-to-LSB.
+    uint64_t total_w = 0u;
+    for (const ir::IrLvalue& part : cat->parts) {
+      total_w += part.width;
+    }
+    __int128 req_lo = static_cast<__int128>(add_lsb);
+    if (dyn_lsb != nullptr) {
+      const auto* ce = std::get_if<ir::ConstExpr>(&dyn_lsb->node);
+      if (ce == nullptr) {
+        // Truly dynamic bit-select on a `ConcatLval` cannot be represented as a static slice;
+        // preserve `sum(part.width) == lv.width` so runtime cursor math never underflows.
+        lv.width = static_cast<uint32_t>(total_w);
+        lv.is_signed = false;
+        return;
+      }
+      if (!ce->value.IsKnown()) {
+        cat->parts.clear();
+        lv.width = new_width;
+        lv.is_signed = false;
+        return;
+      }
+      const int64_t dyn_val = static_cast<int64_t>(
+          ce->value.Resize(64u, ce->value.IsSigned()).ToU64().value_or(0u));
+      req_lo += static_cast<__int128>(dyn_val);
+    }
+    const __int128 req_hi = req_lo + static_cast<__int128>(new_width);
+    const __int128 total_i = static_cast<__int128>(total_w);
+    if (new_width == 0u || req_hi <= 0 || req_lo >= total_i) {
+      cat->parts.clear();
+      lv.width = new_width;
+      lv.is_signed = false;
+      return;
+    }
+    const uint64_t clip_lo = (req_lo > 0) ? static_cast<uint64_t>(req_lo) : 0u;
+    const uint64_t clip_hi = (req_hi < total_i) ? static_cast<uint64_t>(req_hi) : total_w;
+    std::vector<ir::IrLvalue> projected;
+    uint64_t cursor = total_w;
+    uint64_t proj_w = 0u;
+    for (ir::IrLvalue& part : cat->parts) {
+      const uint64_t part_hi = cursor;
+      const uint64_t part_lo = cursor - part.width;
+      cursor = part_lo;
+      const uint64_t ov_lo = std::max(clip_lo, part_lo);
+      const uint64_t ov_hi = std::min(clip_hi, part_hi);
+      if (ov_lo >= ov_hi) {
+        continue;
+      }
+      const auto sub_off = static_cast<uint32_t>(ov_lo - part_lo);
+      const auto sub_w = static_cast<uint32_t>(ov_hi - ov_lo);
+      if (sub_off != 0u || sub_w != part.width) {
+        ComposeSliceOntoLval(part, sub_off, sub_w, nullptr);
+      }
+      proj_w += part.width;
+      projected.push_back(std::move(part));
+    }
+    if (projected.size() == 1u) {
+      ir::IrLvalue single = std::move(projected[0]);
+      single.width = static_cast<uint32_t>(proj_w);
+      single.is_signed = false;
+      lv = std::move(single);
+      return;
+    }
+    cat->parts = std::move(projected);
+    lv.width = cat->parts.empty() ? new_width : static_cast<uint32_t>(proj_w);
+    lv.is_signed = false;
+    return;
+  }
+  auto apply = [&](ir::OptionalBox<ir::BitSliceTarget>& sl) {
+    if (!sl.has_value()) {
+      sl = ir::BitSliceTarget{nullptr, add_lsb, new_width, std::move(dyn_lsb)};
+      return;
+    }
+    const uint64_t child_end = static_cast<uint64_t>(add_lsb) + static_cast<uint64_t>(new_width);
+    const uint64_t folded_lsb = static_cast<uint64_t>(sl->lsb) + static_cast<uint64_t>(add_lsb);
+    if (sl->parent == nullptr && sl->lsb_expr == nullptr && dyn_lsb == nullptr &&
+        child_end <= static_cast<uint64_t>(sl->width) &&
+        folded_lsb <= std::numeric_limits<uint32_t>::max()) {
+      sl = ir::BitSliceTarget{nullptr, static_cast<uint32_t>(folded_lsb), new_width, nullptr};
+      return;
+    }
+    sl = ir::BitSliceTarget{std::make_unique<ir::BitSliceTarget>(std::move(*sl)), add_lsb,
+                            new_width, std::move(dyn_lsb)};
+  };
+  if (auto* s = std::get_if<ir::SignalLval>(&lv.target))
+    apply(s->slice);
+  else if (auto* a = ir::GetBoxedIf<ir::ArrayLval>(lv.target))
+    apply(a->slice);
+  else if (auto* l = std::get_if<ir::LocalLval>(&lv.target))
+    apply(l->slice);
+  else if (auto* o = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target))
+    apply(o->slice);
+  else if (auto* h = ir::GetBoxedIf<ir::HvlIndexLval>(lv.target))
+    apply(h->slice);
+  lv.width = new_width;
+  lv.is_signed = false;
 }
 
 }  // namespace svpp::frontend::detail

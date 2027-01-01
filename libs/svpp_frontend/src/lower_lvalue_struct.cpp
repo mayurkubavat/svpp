@@ -722,38 +722,6 @@ Result<ir::IrExprPtr> Lowerer::LowerStructAssignPattern(const lang::AssignPatter
   return mk_expr(std::move(cat));
 }
 
-void Lowerer::ComposeSliceOntoLval(ir::IrLvalue& lv, uint32_t add_lsb, uint32_t new_width,
-                                   ir::IrExprPtr dyn_lsb) const {
-  auto apply = [&](ir::OptionalBox<ir::BitSliceTarget>& sl) {
-    if (!sl.has_value()) {
-      sl = ir::BitSliceTarget{nullptr, add_lsb, new_width, std::move(dyn_lsb)};
-      return;
-    }
-    const uint64_t child_end = static_cast<uint64_t>(add_lsb) + static_cast<uint64_t>(new_width);
-    const uint64_t folded_lsb = static_cast<uint64_t>(sl->lsb) + static_cast<uint64_t>(add_lsb);
-    if (sl->parent == nullptr && sl->lsb_expr == nullptr && dyn_lsb == nullptr &&
-        child_end <= static_cast<uint64_t>(sl->width) &&
-        folded_lsb <= std::numeric_limits<uint32_t>::max()) {
-      sl = ir::BitSliceTarget{nullptr, static_cast<uint32_t>(folded_lsb), new_width, nullptr};
-      return;
-    }
-    sl = ir::BitSliceTarget{std::make_unique<ir::BitSliceTarget>(std::move(*sl)), add_lsb,
-                            new_width, std::move(dyn_lsb)};
-  };
-  if (auto* s = std::get_if<ir::SignalLval>(&lv.target))
-    apply(s->slice);
-  else if (auto* a = ir::GetBoxedIf<ir::ArrayLval>(lv.target))
-    apply(a->slice);
-  else if (auto* l = std::get_if<ir::LocalLval>(&lv.target))
-    apply(l->slice);
-  else if (auto* o = ir::GetBoxedIf<ir::ObjFieldLval>(lv.target))
-    apply(o->slice);
-  else if (auto* h = ir::GetBoxedIf<ir::HvlIndexLval>(lv.target))
-    apply(h->slice);
-  lv.width = new_width;
-  lv.is_signed = false;
-}
-
 std::optional<Result<ir::IrLvalue>> Lowerer::TryLower2dPackedIndexLval(const lang::IndexExpr& ix,
                                                                        std::optional<size_t> sidx,
                                                                        LocalFrameBuilder* fb,

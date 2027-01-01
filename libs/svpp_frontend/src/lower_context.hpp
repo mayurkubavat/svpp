@@ -711,6 +711,14 @@ struct PortCollapseAnalysis {
 /// (falling back to terminal leaf names only when a path cannot be statically resolved).
 void ResolvePortCollapseXmrs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis);
 
+/// Returns true if any `ClockingDecl` directly on `inst` references `name`.
+[[nodiscard]] bool ClockingRefsName(const lang::ElaboratedInstance& inst,
+                                    std::string_view name) noexcept;
+
+/// Propagates clocking-referenced child/interface/bind port connections upward to parent
+/// `clocking_inst_signals` so port collapse does not alias across clocking-driven wires.
+void PropagateClockingPortRefs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis);
+
 /// Parses a static integer literal (with optional unary +/- and SV base prefix) for XMR indexing.
 [[nodiscard]] inline std::optional<int64_t> TryParsePortCollapseIndex(
     const lang::Expr* expr) noexcept {

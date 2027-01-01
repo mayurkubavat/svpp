@@ -112,20 +112,6 @@ ir::IrEdge ConvertEventEdge(lang::EdgeKind edge) noexcept {
 }  // namespace
 
 Status Lowerer::RegisterAllClockingBlocksEnhanced() {
-  auto resolve_sig_in_scope = [&](size_t sidx, const lang::Expr* e) -> SignalId {
-    if (e == nullptr) return SignalId::Invalid();
-    const ScopeContext& ctx = scopes_[sidx];
-    if (const auto* id = std::get_if<lang::IdentExpr>(&e->node))
-      return ctx.FindDirectSignal(id->name).value_or(SignalId::Invalid());
-    if (const auto* mem = std::get_if<lang::MemberExpr>(&e->node); mem && mem->base) {
-      if (const auto* bid = std::get_if<lang::IdentExpr>(&mem->base->node)) {
-        if (const auto cit = ctx.child_scopes.find(bid->name); cit != ctx.child_scopes.end())
-          return scopes_[cit->second].FindDirectSignal(mem->member).value_or(SignalId::Invalid());
-      }
-    }
-    return SignalId::Invalid();
-  };
-
   auto resolve_arr_in_scope = [&](size_t sidx, const lang::Expr* e) -> ArrayId {
     if (e == nullptr) return ArrayId::Invalid();
     if (const auto* id = std::get_if<lang::IdentExpr>(&e->node); id != nullptr)
@@ -157,7 +143,7 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
       if (!cb->event.terms.empty()) {
         const auto& term = cb->event.terms[0];
         ir_cb.clock_edge = ConvertEventEdge(term.edge);
-        ir_cb.clock_sig = resolve_sig_in_scope(sidx, term.expr.get());
+        ir_cb.clock_sig = ResolveClockingSignalExpr(sidx, term.expr.get());
         if (term.iff_expr != nullptr) {
           if (auto ie = LowerExpr(*term.iff_expr, sidx, nullptr, nullptr, ""); ie.has_value()) {
             ir_cb.iff_expr = std::shared_ptr<ir::IrExpr>(std::move(*ie));
@@ -174,12 +160,16 @@ Status Lowerer::RegisterAllClockingBlocksEnhanced() {
         SignalId target_sid = SignalId::Invalid();
         ArrayId target_aid = ArrayId::Invalid();
         if (csig.target_expr != nullptr) {
-          target_sid = resolve_sig_in_scope(sidx, csig.target_expr.get());
+          target_sid = ResolveClockingSignalExpr(sidx, csig.target_expr.get());
           if (!target_sid.IsValid()) target_aid = resolve_arr_in_scope(sidx, csig.target_expr.get());
-        } else if (const auto sid = ctx.FindDirectSignal(csig.name)) {
-          target_sid = *sid;
+        } else if (const SignalId sid = ResolveNamedClockingSignal(sidx, csig.name);
+                   sid.IsValid()) {
+          target_sid = sid;
         } else if (const auto aid = ctx.FindDirectArray(csig.name)) {
           target_aid = *aid;
+        }
+        if (!target_sid.IsValid() && !target_aid.IsValid()) {
+          target_sid = TryBindPartialInoutClockingSignal(sidx, csig, cb->loc);
         }
         if (!target_sid.IsValid() && !target_aid.IsValid()) continue;
         if (target_sid.IsValid()) ir_cb.signals.emplace(csig.name, target_sid);

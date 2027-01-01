@@ -480,7 +480,10 @@ Result<ir::IrLvalue> Lowerer::LowerStructContainerIndexLval(
   const uint32_t elem_w = (lf.packed_elem_width > 0u) ? lf.packed_elem_width : lf.width;
   return ir::IrLvalue{
       .target = std::make_unique<ir::HvlIndexLval>(ir::HvlIndexLval{
-          .handle_expr = std::move(cur), .kind = dim_hk(n - 1u), .key_expr = std::move(last_ke)}),
+          .handle_expr = std::move(cur),
+          .kind = dim_hk(n - 1u),
+          .elem_is_real = is_leaf && lf.is_real,
+          .key_expr = std::move(last_ke)}),
       .width = (elem_hk != ir::HvlKind::kNone) ? 64u : elem_w,
       .is_signed = (elem_hk != ir::HvlKind::kNone) ? false : lf.is_signed,
       .four_state = (elem_hk != ir::HvlKind::kNone) ? false : lf.four_state,

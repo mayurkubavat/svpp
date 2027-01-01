@@ -590,6 +590,21 @@ void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, State
                                               Logic4 val, std::optional<int64_t> slice_lsb,
                                               uint32_t slice_w, uint64_t now, ProcessId driver,
                                               uint64_t delay_ticks, bool is_nba) {
+  // IEEE 1800-2023 §14.16.2: synchronous clocking drive executed off the clocking edge
+  // defers to the next clocking event (plus output skew).
+  if (is_nba && delay_ticks == 0u && meta.block_id.has_value() &&
+      *meta.block_id < design.clockings.size() && !IsAtClockingEvent(*meta.block_id, now)) {
+    const ir::SimClockingBlock& cb = design.clockings[*meta.block_id];
+    if (cb.clock_sig.IsValid()) {
+      const auto cslice = slice_lsb.has_value()
+                              ? std::optional<ClockingSlice>(ClockingSlice{*slice_lsb, slice_w})
+                              : std::nullopt;
+      EnqueuePendingCycleSignalDrive(cb.clock_sig, cb.clock_edge, cb.iff_expr.get(), 1u, sig,
+                                     meta.skew, cslice, std::move(val), driver, meta.net_id,
+                                     meta.net_driver, /*is_cb_drive=*/true);
+      return;
+    }
+  }
   const uint64_t total_delay =
       (delay_ticks > std::numeric_limits<uint64_t>::max() - meta.skew)
           ? std::numeric_limits<uint64_t>::max()

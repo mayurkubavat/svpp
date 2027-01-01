@@ -956,4 +956,360 @@ endmodule
   EXPECT_EQ(res->stdout_text, "p1=20,02 p3=40,04\n");
 }
 
+TEST(SvppFrontendTypesArraysIeeeTest, UnqualifiedClassRealArrayReadAndStructContainerRealWrite) {
+  const auto res = CompileAndRun(R"sv(
+typedef struct {
+  real vals[];
+  realtime q[$];
+} real_box_t;
+
+class TimingStats;
+  realtime times[];
+  real weights[2];
+  real samples[$];
+
+  function void setup();
+    times = new[2];
+    times[0] = 4.25;
+    times[1] = 7.5;
+    weights[0] = 1.25;
+    weights[1] = 2.75;
+    samples.push_back(3.5);
+  endfunction
+
+  function real compute_unqual();
+    real diff = times[1] - 1.5;
+    real wsum = weights[0] + weights[1];
+    real s0 = samples[0] + 0.5;
+    return diff + wsum + s0;
+  endfunction
+endclass
+
+module top;
+  initial begin
+    automatic TimingStats st = new();
+    real_box_t box;
+    real total;
+    real bsum;
+    st.setup();
+    total = st.compute_unqual();
+    box.vals = new[2];
+    box.vals[0] = 3;
+    box.vals[1] = 4.75;
+    box.q.push_back(0.0);
+    box.q[0] = 9.5;
+    bsum = box.vals[0] + box.vals[1] + box.q[0];
+    $display("cls=%0.2f box=%0.2f,%0.2f,%0.2f", total, box.vals[0], box.vals[1], bsum);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "cls=14.00 box=3.00,4.75,17.25\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, ClockingDrivenInputWirePortCollapseAndTransitiveAlias) {
+  const std::string src = R"sv(
+interface drv_if(input logic clk, inout wire [7:0] bus);
+  clocking cb @(posedge clk);
+    default input #1step output #1;
+    output bus;
+  endclocking
+endinterface
+
+module mid_drv(input logic clk, inout wire [7:0] m_bus);
+  drv_if u_if(.clk(clk), .bus(m_bus));
+endmodule
+
+module dut_sink(input logic clk, input wire [7:0] bus, output logic [7:0] q);
+  always_ff @(posedge clk) begin
+    q <= bus;
+  end
+endmodule
+
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  wire [7:0] bus;
+  logic [7:0] q;
+
+  mid_drv  u_mid(.clk(clk), .m_bus(bus));
+  dut_sink u_dut(.clk(clk), .bus(bus), .q(q));
+
+  initial begin
+    @(u_mid.u_if.cb);
+    u_mid.u_if.cb.bus <= 8'ha5;
+    @(posedge clk);
+    #1;
+    $display("bus=%02h q=%02h", bus, q);
+    $finish;
+  end
+endmodule
+)sv";
+
+  svpp::frontend::CompileOptions default_opts;
+  default_opts.preserve_port_signals = false;
+  auto design = svpp::frontend::CompileString("cb_transitive_alias.sv", src, default_opts);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  EXPECT_FALSE(design->FindSignalAlias("top.u_dut.bus").has_value())
+      << "input wire connected to clocking-driven bus must not collapse";
+
+  svpp::sim::RunOptions ropts;
+  ropts.max_time = 100;
+  const auto run_default = CompileAndRun(src, default_opts, ropts);
+  ASSERT_TRUE(run_default.has_value()) << run_default.error().Format();
+  EXPECT_EQ(run_default->stdout_text, "bus=a5 q=a5\n");
+
+  svpp::frontend::CompileOptions preserve_opts;
+  preserve_opts.preserve_port_signals = true;
+  const auto run_preserved = CompileAndRun(src, preserve_opts, ropts);
+  ASSERT_TRUE(run_preserved.has_value()) << run_preserved.error().Format();
+  EXPECT_EQ(run_default->stdout_text, run_preserved->stdout_text);
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, InstanceArrayOutputConcatLvalSliceProjection) {
+  const auto res = CompileAndRun(R"sv(
+module byte_gen(input logic [3:0] sel, output logic [7:0] out);
+  assign out = {sel, ~sel};
+endmodule
+
+module nib_gen(input logic [3:0] sel, output logic [3:0] out);
+  assign out = sel + 4'ha;
+endmodule
+
+module top;
+  logic [7:0] hi, lo;
+  logic [5:0] a;
+  logic [9:0] b;
+  logic [3:0] p_hi;
+  logic [1:0] p_mid, p_lo;
+
+  byte_gen u_pair [1:0] (.sel({4'h3, 4'h5}), .out({hi, lo}));
+  nib_gen  u_quad [3:0] (.sel({4'h3, 4'h2, 4'h1, 4'h0}), .out({a, b}));
+  nib_gen  u_nest [1:0] (.sel({4'h4, 4'h1}), .out({p_hi, {p_mid, p_lo}}));
+
+  initial begin
+    #1;
+    $display("pair=%02h,%02h quad=%02h,%03h,%04h nest=%01h,%01h,%01h",
+             hi, lo, a, b, {a, b}, p_hi, p_mid, p_lo);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "pair=3c,5a quad=37,0ba,dcba nest=e,2,3\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, PackageClassTypedefShadowingAndBaseResolution) {
+  const auto res = CompileAndRun(R"sv(
+package td_cls_pkg;
+  typedef struct packed {
+    logic [7:0] pkg_only;
+  } shared_t;
+
+  typedef struct packed {
+    logic [7:0] outer_v;
+  } pkg_vis_t;
+
+  class Payload;
+    int v;
+    function new(int x);
+      v = x;
+    endfunction
+  endclass
+
+  class BaseCls;
+    typedef struct packed {
+      logic [7:0] b_hi;
+      logic [7:0] b_lo;
+    } base_pkt_t;
+
+    typedef struct {
+      Payload p;
+      int tag;
+    } base_wrap_t;
+  endclass
+
+  class DerivedCls extends BaseCls;
+    typedef struct packed {
+      logic [7:0] c_hi;
+      logic [7:0] c_lo;
+    } shared_t;
+
+    typedef struct {
+      Payload item;
+      logic [7:0] id;
+    } local_wrap_t;
+
+    shared_t s;
+    base_pkt_t bp;
+    pkg_vis_t pv;
+    local_wrap_t lw;
+    base_wrap_t bw;
+
+    function void populate();
+      shared_t loc_s = '{c_hi: 8'h12, c_lo: 8'h34};
+      base_pkt_t loc_b = '{b_hi: 8'h56, b_lo: 8'h78};
+      pkg_vis_t loc_p = '{outer_v: 8'h9a};
+      s = loc_s;
+      bp = loc_b;
+      pv = loc_p;
+      lw.item = new(42);
+      lw.id = 8'hbc;
+      bw.p = new(77);
+      bw.tag = 9;
+    endfunction
+
+    function int inner_sum();
+      return int'(s.c_hi) + int'(s.c_lo) + int'(bp.b_hi) + int'(bp.b_lo) +
+             int'(pv.outer_v) + lw.item.v + bw.p.v + bw.tag;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import td_cls_pkg::*;
+
+  initial begin
+    automatic DerivedCls d = new();
+    automatic shared_t ps = '{pkg_only: 8'hde};
+    d.populate();
+    $display("pkg=%02h cls=%02h,%02h base=%02h,%02h vis=%02h wrap=%0d,%02h,%0d sum=%0d",
+             ps.pkg_only, d.s.c_hi, d.s.c_lo, d.bp.b_hi, d.bp.b_lo,
+             d.pv.outer_v, d.lw.item.v, d.lw.id, d.bw.p.v, d.inner_sum());
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "pkg=de cls=12,34 base=56,78 vis=9a wrap=42,bc,77 sum=558\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, PartialSliceInoutClockingPortDoesNotClobberUpperBits) {
+  svpp::sim::RunOptions ropts;
+  ropts.max_time = 100;
+  const auto res = CompileAndRun(R"sv(
+interface slice_bus_if(input logic clk, inout wire [3:0] data);
+  clocking cb @(posedge clk);
+    default input #1step output #1;
+    output data;
+  endclocking
+endinterface
+
+module top;
+  logic clk = 0;
+  always #5 clk = ~clk;
+  wire [7:0] full_bus;
+  assign full_bus[7:4] = 4'h5;
+
+  slice_bus_if u_if(.clk(clk), .data(full_bus[3:0]));
+
+  initial begin
+    @(u_if.cb);
+    u_if.cb.data <= 4'ha;
+    #2;
+    $display("full=%02h hi=%01h lo=%01h", full_bus, full_bus[7:4], full_bus[3:0]);
+    $finish;
+  end
+endmodule
+)sv",
+                                 {}, ropts);
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "full=5a hi=5 lo=a\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, OutOfRangeBitSelectWriteOnConcatAliasedInoutPortIsNoOp) {
+  const auto res = CompileAndRun(R"sv(
+module concat_oob_child(inout wire [15:0] p);
+endmodule
+
+module top;
+  wire [7:0] hi;
+  wire [7:0] lo;
+  assign hi = 8'h3c;
+  assign lo[7:1] = 7'h2a;
+
+  concat_oob_child u_child(.p({hi, lo}));
+
+  assign u_child.p[16] = 1'b1;
+  assign u_child.p[-1] = 1'b1;
+  assign u_child.p[0] = 1'b1;
+
+  initial begin
+    #1;
+    $display("hi=%02h lo=%02h", hi, lo);
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "hi=3c lo=55\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, SamePackageStructTypedefHopAndModuleGlobalRootNoClassLeak) {
+  const auto res = CompileAndRun(R"sv(
+package hop_pkg;
+  class PkgItem;
+    int v;
+    function new(int x);
+      v = x;
+    endfunction
+  endclass
+
+  typedef PkgItem T;
+
+  typedef struct {
+    T item;
+    int tag;
+  } pkg_outer_t;
+
+  class ShadowCls;
+    typedef logic [63:0] T;
+
+    function int read_pkg_outer(pkg_outer_t po);
+      return po.item.v + po.tag;
+    endfunction
+  endclass
+endpackage
+
+module top;
+  import hop_pkg::*;
+
+  class ModItem;
+    int k;
+    function new(int x);
+      k = x;
+    endfunction
+  endclass
+
+  typedef ModItem T;
+
+  typedef struct {
+    T h;
+    int m;
+  } mod_outer_t;
+
+  mod_outer_t g_mod;
+
+  class ModShadow;
+    typedef logic [63:0] T;
+
+    function int read_mod_global();
+      return g_mod.h.k + g_mod.m;
+    endfunction
+  endclass
+
+  initial begin
+    automatic ShadowCls sc = new();
+    automatic ModShadow ms = new();
+    pkg_outer_t po;
+    po.item = new(30);
+    po.tag = 5;
+    g_mod.h = new(40);
+    g_mod.m = 7;
+    $display("pkg=%0d mod=%0d", sc.read_pkg_outer(po), ms.read_mod_global());
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "pkg=35 mod=47\n");
+}
+
 }  // namespace

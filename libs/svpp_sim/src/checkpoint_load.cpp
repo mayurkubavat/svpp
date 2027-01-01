@@ -595,6 +595,9 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     if (f.meta.version >= 8u) {
       SVPP_RETURN_IF_ERROR(Impl::ReadExprEventWaitersSectionStaged(&r, &stbl, design_, staged));
     }
+    if (f.meta.version >= 9u) {
+      SVPP_RETURN_IF_ERROR(Impl::ReadClockingDrivesSectionStaged(&r, design_, staged));
+    }
     if (f.meta.version >= 3u && preponed_cap_flag) {
       staged.preponed_state = state_;
       SVPP_RETURN_IF_ERROR(ckpt_detail::ReadStateBufferSection(r, design_, staged.preponed_state));
@@ -697,6 +700,9 @@ Status Kernel::LoadCheckpoint(const std::filesystem::path& path) {
     mon.last_event_match_time.reset();
   }
   impl_->ResetClockingRuntimeOnRestore();
+  if (f.meta.version >= 9u) {
+    impl_->ApplyRestoredClockingDrives(staged);
+  }
 
   // Commit scalar kernel state cleanly (overwriting any pre-load $stop or termination flags).
   now_ = saved_now;

@@ -66,25 +66,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     const auto rv = std::bit_cast<double>(bits.Resize(64, false).ToU64().value_or(0));
     return EvalVal{.is_string = false, .is_real = true, .real_val = rv, .logic = bits};
   };
-  if (rd.kind == ir::HvlKind::kFixedArrayRef && rd.local_slot.has_value() &&
-      active_ref_bindings_ != nullptr && *rd.local_slot < active_ref_bindings_->size()) {
-    const std::optional<RefBinding>& rb_opt = (*active_ref_bindings_)[*rd.local_slot];
-    if (rb_opt.has_value() && rb_opt->fixed_array.IsValid()) {
-      const ArrayId aid = rb_opt->fixed_array;
-      const ir::SimArray& arr = design.arrays[aid.Index()];
-      const EvalVal kv = EvalExpr(design, state, *rd.key_expr, locals, now, rec_depth);
-      Logic4 val = (!kv.logic.IsKnown() && arr.elem_four_state && !rd.elem_is_real)
-                       ? Logic4::AllX(arr.elem_width, arr.elem_signed)
-                       : Logic4::Zero(arr.elem_width, arr.elem_signed);
-      if (kv.logic.IsKnown()) {
-        const auto idx_i64 =
-            static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
-        if (const auto norm = arr.NormalizeIndex(0, idx_i64); norm.has_value()) {
-          val = ReadArrayElemWithOverlay(state, aid, *norm).value_or(Logic4::AllX(arr.elem_width));
-        }
-      }
-      return rd.elem_is_real ? make_real(val)
-                             : EvalVal{.is_string = false, .logic = std::move(val)};
+  if (rd.kind == ir::HvlKind::kFixedArrayRef || rd.kind == ir::HvlKind::kDynArray) {
+    if (auto fixed_ev = TryEvalFixedArrayRefRead(design, state, rd, locals, now, rec_depth);
+        fixed_ev.has_value()) {
+      return std::move(*fixed_ev);
     }
   }
   uint32_t h = 0u;

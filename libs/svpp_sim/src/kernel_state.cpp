@@ -778,6 +778,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlNewDynArray(const ir::SimDesign& desi
       da->Resize(sz, def_fill);
     }
     for (size_t ci = 0; ci < copy_n; ++ci) da->Set(ci, std::move(init_elems[ci]));
+    if (elem_k == ir::HvlKind::kEvent) {
+      for (size_t ei = copy_n; ei < sz; ++ei) {
+        const uint32_t eh = hvl_heap.AllocEvent();
+        if (eh == 0u) { ReportHeapLimitIfExceeded(); da->Clear(); hvl_heap.ReleaseBytes(elem_bytes); return mk_handle(0u); }
+        da->Set(ei, HvlValue::FromHandle(eh));
+      }
+    }
     if (!hvl_heap.AdjustSlotBytes(elem_bytes, da->ElemBytes())) {
       ReportHeapLimitIfExceeded();
       da->Clear();

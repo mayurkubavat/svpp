@@ -5,6 +5,7 @@ add_library(
   src/lower_scope_alloc.cpp
   src/lower_port_prescan.cpp
   src/lower_port_collapse.cpp
+  src/lower_port_collapse_clocking.cpp
   src/lower_net_inout.cpp
   src/config_libmap.cpp
   src/config_libmap_resolve.cpp

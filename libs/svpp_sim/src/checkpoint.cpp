@@ -34,6 +34,7 @@
 
 #include <fmt/format.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -57,7 +58,7 @@ namespace {
 constexpr std::array<uint8_t, 16> kCkptMagic = {
     'S', 'V', 'P', 'P', '_', 'C', 'K', 'P', 'T', '_', 'V', '1', 0, 0, 0, 0,
 };
-constexpr uint32_t kCkptVersion = 8u;
+constexpr uint32_t kCkptVersion = 9u;
 constexpr uint64_t kMaxCkptHeaderJsonBytes = 1024ULL * 1024ULL;
 constexpr uint64_t kMaxCkptPayloadBytes = 4ULL * 1024ULL * 1024ULL * 1024ULL;
 constexpr uint64_t kCkptFramingOverheadBytes = 16ULL + 4ULL + 4ULL + 8ULL + 8ULL;
@@ -455,10 +456,11 @@ Status Kernel::SaveCheckpoint(const std::filesystem::path& path) const {
     }
   }
 
-  // 6. V2/V3 Full-state HVL heap + extended threads/queues + V8 expr waiters + Preponed state.
+  // 6. V2/V3 Full-state HVL heap + extended threads/queues + V8 expr waiters + V9 clocking drives + Preponed state.
   ckpt_detail::WriteHvlHeapSection(w, impl_->hvl_heap);
   impl_->WriteExtendedCheckpointSection(&w, &stbl);
   impl_->WriteExprEventWaitersSection(&w, &stbl);
+  impl_->WriteClockingDrivesSection(&w, design_);
   if (impl_->preponed_captured) {
     const StateBuffer& preponed_src =
         (impl_->preponed_state.SignalCount() == design_.signals.size()) ? impl_->preponed_state
@@ -647,6 +649,129 @@ void Kernel::Impl::ReindexExprEventWaiter(const ir::SimDesign& design, const Sta
   current_shared_cells_ = saved_shared_cells;
   current_local_metas_ = saved_local_metas;
   active_ref_bindings_ = saved_ref_bindings;
+}
+
+void Kernel::Impl::WriteClockingDrivesSection(void* writer_ptr, const ir::SimDesign& design) const {
+  auto& w = *static_cast<ckpt_detail::BinWriter*>(writer_ptr);
+  w.U32(static_cast<uint32_t>(clocking_last_event_time.size()));
+  for (uint64_t t : clocking_last_event_time) w.U64(t);
+  auto enc_iff = [&](const ir::IrExpr* iff) noexcept -> uint32_t {
+    for (uint32_t i = 0u; iff != nullptr && i < design.clockings.size(); ++i)
+      if (design.clockings[i].iff_expr.get() == iff) return i;
+    return UINT32_MAX;
+  };
+  auto sorted_keys = [](const auto& m, uint32_t& total) {
+    std::vector<uint32_t> ks;
+    ks.reserve(m.size());
+    for (const auto& [k, v] : m)
+      if (!v.empty()) { ks.push_back(k); total += static_cast<uint32_t>(v.size()); }
+    std::ranges::sort(ks);
+    return ks;
+  };
+  uint32_t n_sd = 0u;
+  const std::vector<uint32_t> sig_keys = sorted_keys(pending_cycle_drives_by_clk, n_sd);
+  w.U32(n_sd);
+  for (uint32_t k : sig_keys) {
+    for (const PendingCycleDrive& pd : pending_cycle_drives_by_clk.at(k)) {
+      w.U32(pd.clk_sig.raw); w.U8(static_cast<uint8_t>(pd.clk_edge)); w.U32(enc_iff(pd.clk_iff));
+      w.U64(pd.remaining_cycles); w.U32(pd.target_sig.raw); w.U64(pd.output_skew);
+      w.Bool(pd.slice.has_value()); w.I64(pd.slice ? pd.slice->lsb : 0);
+      w.U32(pd.slice ? pd.slice->width : 0u); w.Logic(pd.value);
+      w.U32(pd.driver.raw); w.U32(pd.net_id.raw); w.U32(pd.net_driver.raw); w.Bool(pd.is_cb_drive);
+    }
+  }
+  uint32_t n_ad = 0u;
+  const std::vector<uint32_t> arr_keys = sorted_keys(pending_cycle_array_drives_by_clk_, n_ad);
+  w.U32(n_ad);
+  for (uint32_t k : arr_keys) {
+    for (const PendingCycleArrayDrive& pd : pending_cycle_array_drives_by_clk_.at(k)) {
+      w.U32(pd.clk_sig.raw); w.U8(static_cast<uint8_t>(pd.clk_edge)); w.U32(enc_iff(pd.clk_iff));
+      w.U64(pd.remaining_cycles); w.U64(pd.output_skew);
+      w.U32(static_cast<uint32_t>(pd.writes.size()));
+      for (const NbaArrayWrite& na : pd.writes) {
+        w.U32(na.arr.raw); w.U32(na.linear_idx); w.Bool(na.slice_lsb.has_value());
+        w.I64(na.slice_lsb.value_or(0)); w.U32(na.slice_width); w.Logic(na.value);
+      }
+    }
+  }
+}
+
+Status Kernel::Impl::ReadClockingDrivesSectionStaged(void* reader_ptr, const ir::SimDesign& design,
+                                                     StagedCheckpoint& staged) {
+  auto& r = *static_cast<ckpt_detail::BinReader*>(reader_ptr);
+  auto fail = [](std::string_view m) -> Status { return std::unexpected(Error::Make(ErrorCode::kIo, std::string(m))); };
+  uint32_t n_cb = 0u, n_sd = 0u, n_ad = 0u;
+  if (!r.U32(n_cb) || n_cb != design.clockings.size() || !r.NeedElements(n_cb, 8u))
+    return fail("invalid checkpoint clocking event timestamp table");
+  staged.clocking_last_event_time.resize(n_cb);
+  for (uint64_t& t : staged.clocking_last_event_time) if (!r.U64(t)) return fail("truncated clocking time");
+  if (!r.U32(n_sd) || !r.NeedElements(n_sd, 48u)) return fail("truncated clocking signal drives");
+  for (uint32_t i = 0u; i < n_sd; ++i) {
+    PendingCycleDrive pd;
+    uint8_t edge_u8 = 0u; uint32_t iff_cb = UINT32_MAX, sl_w = 0u; bool has_sl = false; int64_t sl_lsb = 0;
+    if (!r.U32(pd.clk_sig.raw) || !r.U8(edge_u8) || !r.U32(iff_cb) || !r.U64(pd.remaining_cycles) ||
+        !r.U32(pd.target_sig.raw) || !r.U64(pd.output_skew) || !r.Bool(has_sl) || !r.I64(sl_lsb) ||
+        !r.U32(sl_w) || !r.Logic(pd.value) || !r.U32(pd.driver.raw) || !r.U32(pd.net_id.raw) ||
+        !r.U32(pd.net_driver.raw) || !r.Bool(pd.is_cb_drive))
+      return fail("truncated clocking signal drive entry");
+    if (!pd.clk_sig.IsValid() || pd.clk_sig.Index() >= design.signals.size() ||
+        !pd.target_sig.IsValid() || pd.target_sig.Index() >= design.signals.size() ||
+        !ckpt_detail::IsValidEdgeByte(edge_u8) ||
+        (iff_cb != UINT32_MAX && iff_cb >= design.clockings.size()) ||
+        (pd.driver.IsValid() && pd.driver.Index() >= staged.procs.size()) ||
+        (pd.net_id.IsValid() && (pd.net_id.Index() >= design.nets.size() ||
+                                 (pd.net_driver.IsValid() &&
+                                  pd.net_driver.Index() >= design.nets[pd.net_id.Index()].drivers.size()))))
+      return fail("invalid clocking signal drive entry");
+    pd.clk_edge = static_cast<ir::IrEdge>(edge_u8);
+    pd.clk_iff = (iff_cb != UINT32_MAX) ? design.clockings[iff_cb].iff_expr.get() : nullptr;
+    if (has_sl) pd.slice = ClockingSlice{.lsb = sl_lsb, .width = sl_w};
+    staged.pending_cycle_drives_by_clk[pd.clk_sig.raw].push_back(std::move(pd));
+  }
+  if (!r.U32(n_ad) || !r.NeedElements(n_ad, 28u)) return fail("truncated clocking array drives");
+  for (uint32_t i = 0u; i < n_ad; ++i) {
+    PendingCycleArrayDrive pd;
+    uint8_t edge_u8 = 0u; uint32_t iff_cb = UINT32_MAX, n_wr = 0u;
+    if (!r.U32(pd.clk_sig.raw) || !r.U8(edge_u8) || !r.U32(iff_cb) || !r.U64(pd.remaining_cycles) ||
+        !r.U64(pd.output_skew) || !r.U32(n_wr) || !r.NeedElements(n_wr, 24u))
+      return fail("truncated clocking array drive entry");
+    if (!pd.clk_sig.IsValid() || pd.clk_sig.Index() >= design.signals.size() ||
+        !ckpt_detail::IsValidEdgeByte(edge_u8) ||
+        (iff_cb != UINT32_MAX && iff_cb >= design.clockings.size()))
+      return fail("invalid clocking array drive entry");
+    pd.clk_edge = static_cast<ir::IrEdge>(edge_u8);
+    pd.clk_iff = (iff_cb != UINT32_MAX) ? design.clockings[iff_cb].iff_expr.get() : nullptr;
+    pd.writes.reserve(n_wr);
+    for (uint32_t k = 0u; k < n_wr; ++k) {
+      NbaArrayWrite na; bool has_sl = false; int64_t sl_lsb = 0;
+      if (!r.U32(na.arr.raw) || !r.U32(na.linear_idx) || !r.Bool(has_sl) || !r.I64(sl_lsb) ||
+          !r.U32(na.slice_width) || !r.Logic(na.value))
+        return fail("truncated clocking array write entry");
+      if (!na.arr.IsValid() || na.arr.Index() >= design.arrays.size() ||
+          na.linear_idx >= design.arrays[na.arr.Index()].total_elems)
+        return fail("invalid clocking array write entry");
+      if (has_sl) na.slice_lsb = sl_lsb;
+      pd.writes.push_back(std::move(na));
+    }
+    staged.pending_cycle_array_drives_by_clk[pd.clk_sig.raw].push_back(std::move(pd));
+  }
+  return OkStatus();
+}
+
+void Kernel::Impl::ApplyRestoredClockingDrives(StagedCheckpoint& staged) {
+  if (staged.clocking_last_event_time.size() == clocking_last_event_time.size())
+    clocking_last_event_time = std::move(staged.clocking_last_event_time);
+  pending_cycle_drives_by_clk = std::move(staged.pending_cycle_drives_by_clk);
+  pending_cycle_array_drives_by_clk_ = std::move(staged.pending_cycle_array_drives_by_clk);
+  auto mark_clk = [&](uint32_t raw_sig) {
+    const SignalId sid(raw_sig);
+    if (!sid.IsValid()) return;
+    if (sid.Index() >= has_pending_cycle_drive.size()) has_pending_cycle_drive.resize(sid.Index() + 1u, 0u);
+    has_pending_cycle_drive[sid.Index()] = 1u;
+    SetSignalHookFlag(sid, kHookEventCovOrClocking);
+  };
+  for (const auto& [k, v] : pending_cycle_drives_by_clk) if (!v.empty()) mark_clk(k);
+  for (const auto& [k, v] : pending_cycle_array_drives_by_clk_) if (!v.empty()) mark_clk(k);
 }
 
 }  // namespace svpp::sim
