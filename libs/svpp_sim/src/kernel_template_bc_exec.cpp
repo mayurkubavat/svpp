@@ -598,6 +598,7 @@ void Kernel::Impl::CommitNarrow64Write(const ir::SimDesign& design, StateBuffer&
   }
   const size_t sidx = w.sig.Index();
   const ir::SimSignal& meta = design.signals[sidx];
+  if (meta.backing_net.IsValid()) InvalidateNetDirectWrite(design, w.sig);
   const uint8_t hflags =
       (sidx < signal_hook_flags_.size()) ? signal_hook_flags_[sidx] : static_cast<uint8_t>(0xFFu);
   const bool need_slow_fallback =

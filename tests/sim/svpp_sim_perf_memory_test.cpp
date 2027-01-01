@@ -1186,4 +1186,490 @@ TEST(SvppSimPerfMemoryTest, StateBufferCopySignalPlanesSizeMismatchForceBitmap) 
   EXPECT_EQ(dst.ReadEffective(s1)->ToU64().value_or(0u), 0x33u);
 }
 
+// =============================================================================
+// 13. Zero-Alloc Wide StateBuffer::DepositWithChange & DepositSliceWithChange
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, WideStateBufferDepositAndSliceZeroAllocParity) {
+  constexpr uint32_t kWidth = 300u;  // 10 words (> Logic4::kInlineWords and > 256 bits)
+  StateBuffer buf;
+  buf.EnableDirtyTracking(true);
+  const SignalId s4 = buf.AddSignal(kWidth, false, true, Logic4::AllZ(kWidth, false));
+  const SignalId s2 = buf.AddSignal(kWidth, false, false, Logic4::Zero(kWidth, false));
+  ASSERT_TRUE(s4.IsValid());
+  ASSERT_TRUE(s2.IsValid());
+  buf.ResetDirtyTracking();
+
+  // Golden bit reference for `s4`.
+  std::vector<Bit4> golden(kWidth, Bit4::kZ);
+  auto verify_bits = [&](SignalId id, const std::vector<Bit4>& exp) {
+    const auto eff = buf.ReadEffective(id);
+    ASSERT_TRUE(eff.has_value());
+    ASSERT_EQ(eff->Width(), exp.size());
+    for (uint32_t b = 0u; b < exp.size(); ++b) {
+      EXPECT_EQ(eff->Bit(b), exp[b]) << "bit " << b;
+    }
+  };
+
+  Logic4 prev_eff;
+  Logic4 new_eff;
+
+  // 1. Full-width wide DepositWithChange: change, then identical write returns false.
+  Logic4 full_pat = Logic4::Zero(kWidth, false);
+  for (uint32_t b = 0u; b < kWidth; ++b) {
+    const Bit4 bit = (b % 7u == 0u) ? Bit4::kX
+                     : (b % 5u == 0u) ? Bit4::kZ
+                     : ((b & 1u) != 0u ? Bit4::kOne : Bit4::kZero);
+    full_pat.SetBit(b, bit);
+    golden[b] = bit;
+  }
+  ASSERT_TRUE(buf.DepositWithChange(s4, full_pat, prev_eff, new_eff).value());
+  EXPECT_EQ(prev_eff, Logic4::AllZ(kWidth, false));
+  EXPECT_EQ(new_eff, full_pat);
+  EXPECT_EQ(buf.DirtySignalCount(), 1u);
+  verify_bits(s4, golden);
+
+  buf.ResetDirtyTracking();
+  EXPECT_FALSE(buf.DepositWithChange(s4, full_pat, prev_eff, new_eff).value());
+  EXPECT_EQ(buf.DirtySignalCount(), 0u);
+
+  // 2. Word-aligned 64-bit slice [95:32].
+  Logic4 aligned_slice = Logic4::FromU64(64u, 0xA5A5'5A5A'1234'5678ULL, false);
+  aligned_slice.SetBit(3u, Bit4::kX);
+  aligned_slice.SetBit(61u, Bit4::kZ);
+  const Logic4 before_aligned = *buf.ReadEffective(s4);
+  for (uint32_t b = 0u; b < 64u; ++b) golden[32u + b] = aligned_slice.Bit(b);
+  ASSERT_TRUE(buf.DepositSliceWithChange(s4, 32u, 64u, aligned_slice, prev_eff, new_eff).value());
+  EXPECT_EQ(prev_eff, before_aligned);
+  verify_bits(s4, golden);
+  EXPECT_EQ(new_eff, *buf.ReadEffective(s4));
+  EXPECT_FALSE(buf.DepositSliceWithChange(s4, 32u, 64u, aligned_slice, prev_eff, new_eff).value());
+
+  // 3. Unaligned 41-bit slice [69:29] crossing 3 word boundaries + MSB slice [299:285].
+  Logic4 unaligned_slice = Logic4::Zero(41u, false);
+  for (uint32_t b = 0u; b < 41u; ++b) {
+    const Bit4 bit = (b % 4u == 0u) ? Bit4::kOne
+                     : (b % 4u == 1u) ? Bit4::kZero
+                     : (b % 4u == 2u) ? Bit4::kX
+                                      : Bit4::kZ;
+    unaligned_slice.SetBit(b, bit);
+    golden[29u + b] = bit;
+  }
+  ASSERT_TRUE(buf.DepositSliceWithChange(s4, 29u, 41u, unaligned_slice, prev_eff, new_eff).value());
+  verify_bits(s4, golden);
+
+  Logic4 top_slice = Logic4::FromU64(15u, 0x5A5Au, false);
+  for (uint32_t b = 0u; b < 15u; ++b) golden[285u + b] = top_slice.Bit(b);
+  ASSERT_TRUE(buf.DepositSliceWithChange(s4, 285u, 15u, top_slice, prev_eff, new_eff).value());
+  verify_bits(s4, golden);
+
+  // 4. Active partial unaligned force [55:40]: writing ONLY forced bits returns changed==false
+  //    but updates driven plane and marks dirty; overlapping unforced bits returns changed==true.
+  const Logic4 force_pat = Logic4::FromU64(16u, 0xCAFEu, false);
+  ASSERT_TRUE(buf.ForceSlice(s4, 40u, 16u, force_pat).has_value());
+  std::vector<Bit4> golden_eff = golden;
+  for (uint32_t b = 0u; b < 16u; ++b) golden_eff[40u + b] = force_pat.Bit(b);
+  verify_bits(s4, golden_eff);
+
+  buf.ResetDirtyTracking();
+  const Logic4 hidden_drv = Logic4::FromU64(16u, 0x1357u, false);
+  EXPECT_FALSE(buf.DepositSliceWithChange(s4, 40u, 16u, hidden_drv, prev_eff, new_eff).value());
+  EXPECT_EQ(buf.DirtySignalCount(), 1u);
+  for (uint32_t b = 0u; b < 16u; ++b) golden[40u + b] = hidden_drv.Bit(b);
+  verify_bits(s4, golden_eff);  // Effective bits unchanged while forced.
+
+  // Write [63:36] overlapping forced [55:40] and unforced [39:36] + [63:56].
+  const Logic4 overlap_drv = Logic4::FromU64(28u, 0x0ABC'DEFu, false);
+  ASSERT_TRUE(buf.DepositSliceWithChange(s4, 36u, 28u, overlap_drv, prev_eff, new_eff).value());
+  for (uint32_t b = 0u; b < 28u; ++b) {
+    const uint32_t dst_b = 36u + b;
+    golden[dst_b] = overlap_drv.Bit(b);
+    if (dst_b < 40u || dst_b >= 56u) golden_eff[dst_b] = overlap_drv.Bit(b);
+  }
+  verify_bits(s4, golden_eff);
+  EXPECT_EQ(new_eff, *buf.ReadEffective(s4));
+
+  // Release partial force: underlying driven updates must surface bit-for-bit.
+  ASSERT_TRUE(buf.ReleaseSlice(s4, 40u, 16u).has_value());
+  verify_bits(s4, golden);
+
+  // 5. Whole-signal force suppresses DepositWithChange effective change.
+  ASSERT_TRUE(buf.Force(s4, Logic4::Zero(kWidth, false)).has_value());
+  EXPECT_FALSE(buf.DepositWithChange(s4, Logic4::AllX(kWidth, false), prev_eff, new_eff).value());
+  ASSERT_TRUE(buf.Release(s4).has_value());
+  EXPECT_EQ(*buf.ReadEffective(s4), Logic4::AllX(kWidth, false));
+
+  // 6. 2-state wide signal canonicalizes X/Z slice bits to 0.
+  Logic4 xz_slice = Logic4::AllX(37u, false);
+  xz_slice.SetBit(0u, Bit4::kOne);
+  xz_slice.SetBit(36u, Bit4::kOne);
+  ASSERT_TRUE(buf.DepositSliceWithChange(s2, 19u, 37u, xz_slice, prev_eff, new_eff).value());
+  EXPECT_TRUE(new_eff.IsKnown());
+  EXPECT_EQ(new_eff.Bit(19u), Bit4::kOne);
+  EXPECT_EQ(new_eff.Bit(20u), Bit4::kZero);
+  EXPECT_EQ(new_eff.Bit(55u), Bit4::kOne);
+}
+
+// =============================================================================
+// 14. Lazy Per-Net GateSwitchEngine Allocation & Dynamic Activation
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, GateSwitchLazyPerNetAllocationAndDynamicActivation) {
+  std::string sv = "`timescale 1ns/1ns\nmodule top;\n";
+  sv += "  wire pull_net;\n";
+  sv += "  pullup (weak1) u_pu(pull_net);\n";
+  for (int i = 0; i < 32; ++i) {
+    sv += fmt::format("  logic [7:0] src_{0} = 8'h{1:02x};\n", i, (i * 5 + 3) & 0xFF);
+    sv += fmt::format("  wire [7:0] plain_w_{0};\n", i);
+    sv += fmt::format("  assign plain_w_{0} = src_{0};\n", i);
+  }
+  sv += "  initial begin\n";
+  sv += "    #5  src_0 = 8'hAA;\n";
+  sv += "    #10 src_0 = 8'h55;\n";
+  sv += "    #10 $finish;\n";
+  sv += "  end\n";
+  sv += "endmodule\n";
+
+  auto design = CompileString("gateswitch_lazy_alloc.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+  ASSERT_GE(design->nets.size(), 33u);
+
+  Kernel k(*design);
+  // Before Run(), only the pullup target net should be allocated (not the 32 plain wires!).
+  const size_t alloc_before = k.GateSwitchAllocatedNetCount();
+  EXPECT_LE(alloc_before, 2u);
+  EXPECT_LT(alloc_before, design->nets.size());
+
+  ASSERT_TRUE(k.RunUntil(6u).has_value());
+  EXPECT_EQ(k.GateSwitchAllocatedNetCount(), alloc_before);
+
+  const auto w0_sid = design->FindSignal("top.plain_w_0");
+  const auto pull_sid = design->FindSignal("top.pull_net");
+  ASSERT_TRUE(w0_sid.has_value());
+  ASSERT_TRUE(pull_sid.has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w0_sid)->ToU64().value_or(0u), 0xAAu);
+  EXPECT_EQ(k.State().ReadEffective(*pull_sid)->Bit(0u), Bit4::kOne);
+  // Strength query works on unallocated plain wire without forcing allocation.
+  const auto s_plain = k.GetSignalBitStrength(*w0_sid, 1u);
+  ASSERT_TRUE(s_plain.has_value());
+  EXPECT_EQ(s_plain->val, Bit4::kOne);
+  EXPECT_EQ(s_plain->s1, 6u);
+
+  // Dynamically activate net delay on previously plain wire -> lazily allocates that net!
+  svpp::ir::DelayTuple tup;
+  tup.values.push_back(svpp::ir::DelayTriplet::Single(3.0));
+  ASSERT_TRUE(k.PutGateSwitchNetDelay(*w0_sid, tup, 1.0, false));
+  EXPECT_EQ(k.GateSwitchAllocatedNetCount(), alloc_before + 1u);
+
+  // At t=15 src_0 changes to 0x55 with 3ns net delay -> still 0xAA at t=17, 0x55 at t=19.
+  ASSERT_TRUE(k.RunUntil(17u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w0_sid)->ToU64().value_or(0u), 0xAAu);
+  ASSERT_TRUE(k.RunUntil(19u).has_value());
+  EXPECT_EQ(k.State().ReadEffective(*w0_sid)->ToU64().value_or(0u), 0x55u);
+}
+
+// =============================================================================
+// 15. CommitNetDriverWrite Disjoint-Slice & Unchanged Fast Paths
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, MultiDriverDisjointSliceAndUnchangedFastPaths) {
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic [7:0] s0 = 8'h11, s1 = 8'h22, s2 = 8'h33, s3 = 8'h44;
+  logic [7:0] s4 = 8'h55, s5 = 8'h66, s6 = 8'h77, s7 = 8'h88;
+  wire [63:0] bus;
+  assign bus[7:0]   = s0;
+  assign bus[15:8]  = s1;
+  assign bus[23:16] = s2;
+  assign bus[31:24] = s3;
+  assign bus[39:32] = s4;
+  assign bus[47:40] = s5;
+  assign bus[55:48] = s6;
+  assign bus[63:56] = s7;
+
+  // Unaligned disjoint slices with an undriven gap [31:16] that must stay Z.
+  logic [15:0] gap_lo = 16'hBEEF;
+  logic [15:0] gap_hi = 16'hCAFE;
+  wire [47:0] gap_bus;
+  assign gap_bus[15:0]  = gap_lo;
+  assign gap_bus[47:32] = gap_hi;
+
+  // Overlapping multi-driver wire (must use ResolveTri, NOT disjoint fast path).
+  logic [7:0] ov_a = 8'hF0;
+  logic [7:0] ov_b = 8'hZZ;
+  wire [7:0] ov_bus;
+  assign ov_bus = ov_a;
+  assign ov_bus = ov_b;
+
+  // tri0 / tri1 nets (must resolve undriven Z -> 0 / 1, NOT disjoint fast path).
+  logic [3:0] t0_drv = 4'hZ;
+  logic [3:0] t1_drv = 4'hZ;
+  tri0 [7:0] t0_bus;
+  tri1 [7:0] t1_bus;
+  assign t0_bus[3:0] = t0_drv;
+  assign t0_bus[7:4] = 4'hA;
+  assign t1_bus[3:0] = t1_drv;
+  assign t1_bus[7:4] = 4'h5;
+
+  logic [63:0] obs_bus_1, obs_bus_2;
+  logic [47:0] obs_gap;
+  logic [7:0] obs_ov_1, obs_ov_2, obs_t0, obs_t1;
+
+  initial begin
+    #5;
+    obs_bus_1 = bus;
+    obs_gap = gap_bus;
+    obs_ov_1 = ov_bus;
+    obs_t0 = t0_bus;
+    obs_t1 = t1_bus;
+
+    // Repeated unchanged writes + selective slice updates.
+    for (int i = 0; i < 16; i++) begin
+      #1;
+      s0 = 8'h11;
+      s3 = (i == 15) ? 8'hDE : 8'h44;
+      s7 = (i == 15) ? 8'hAD : 8'h88;
+    end
+    ov_b = 8'h0F;
+    #5;
+    obs_bus_2 = bus;
+    obs_ov_2 = ov_bus;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("net_disjoint_fastpath.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  auto run_mode = [&](BackendKind backend) {
+    RunOptions opts;
+    opts.backend = backend;
+    opts.threads = (backend == BackendKind::kCpuParallel) ? 2u : 1u;
+    Kernel k(*design, opts);
+    auto res = k.Run();
+    auto rd = [&](std::string_view n) { return *k.State().ReadEffective(*design->FindSignal(n)); };
+    return std::tuple{std::move(res), rd("top.obs_bus_1"), rd("top.obs_bus_2"), rd("top.obs_gap"),
+                      rd("top.obs_ov_1"), rd("top.obs_ov_2"), rd("top.obs_t0"), rd("top.obs_t1")};
+  };
+
+  auto [sr, sb1, sb2, sgap, sov1, sov2, st0, st1] = run_mode(BackendKind::kCpuScalar);
+  auto [pr, pb1, pb2, pgap, pov1, pov2, pt0, pt1] = run_mode(BackendKind::kCpuParallel);
+  ASSERT_TRUE(sr.has_value()) << sr.error().message;
+  ASSERT_TRUE(pr.has_value()) << pr.error().message;
+
+  EXPECT_EQ(sb1.ToU64().value_or(0u), 0x8877665544332211ULL);
+  EXPECT_EQ(sb2.ToU64().value_or(0u), 0xAD776655DE332211ULL);
+  for (uint32_t b = 16u; b < 32u; ++b) EXPECT_EQ(sgap.Bit(b), Bit4::kZ) << "gap bit " << b;
+  EXPECT_EQ(sgap.Resize(16u, false).ToU64().value_or(0u), 0xBEEFu);
+  EXPECT_EQ(sgap.Shr(32u).Resize(16u, false).ToU64().value_or(0u), 0xCAFEu);
+  EXPECT_EQ(sov1.ToU64().value_or(0u), 0xF0u);
+  EXPECT_EQ(sov2, Logic4::AllX(8u, false));
+  EXPECT_EQ(st0.ToU64().value_or(0u), 0xA0u);
+  EXPECT_EQ(st1.ToU64().value_or(0u), 0x5Fu);
+
+  EXPECT_EQ(sb1, pb1);
+  EXPECT_EQ(sb2, pb2);
+  EXPECT_EQ(sgap, pgap);
+  EXPECT_EQ(sov1, pov1);
+  EXPECT_EQ(sov2, pov2);
+  EXPECT_EQ(st0, pt0);
+  EXPECT_EQ(st1, pt1);
+
+  // ExternalDeposit on a disjoint net invalidates fast-path sync; next driver write restores it.
+  // Use t=3..4 (quiescent window before the loop at t=6..21 overwrites s0 back to 8'h11).
+  Kernel k_ext(*design);
+  ASSERT_TRUE(k_ext.RunUntil(3u).has_value());
+  const auto bus_sid = design->FindSignal("top.bus");
+  const auto s0_sid = design->FindSignal("top.s0");
+  ASSERT_TRUE(bus_sid.has_value());
+  ASSERT_TRUE(s0_sid.has_value());
+  ASSERT_TRUE(k_ext.ExternalDeposit(*bus_sid, Logic4::Zero(64u, false)).has_value());
+  EXPECT_EQ(k_ext.State().ReadEffective(*bus_sid)->ToU64().value_or(1u), 0u);
+  ASSERT_TRUE(k_ext.ExternalDeposit(*s0_sid, Logic4::FromU64(8u, 0x99u, false)).has_value());
+  ASSERT_TRUE(k_ext.RunUntil(4u).has_value());
+  EXPECT_EQ(k_ext.State().ReadEffective(*bus_sid)->ToU64().value_or(0u), 0x8877665544332299ULL);
+
+  // 2-driver `real` net soundness: Driver 0 writes 1.0, Driver 1 writes 2.0, then Driver 0
+  // re-writes 1.0 (same per-driver value as before) — must NOT early-return and stay stuck at 2.0!
+  constexpr std::string_view kRealNetSv = R"sv(
+module top;
+  wreal r_bus;
+  logic r_sel = 1'b1;
+  real r_d0 = 1.0;
+  real r_d1 = 2.0;
+  assign r_bus = r_sel ? r_d0 : 1.0;
+  assign r_bus = r_d1;
+
+  int obs_after_d1 = 0;
+  int obs_after_d0_repeat = 0;
+
+  initial begin
+    #2;
+    obs_after_d1 = (r_bus == 2.0);
+    #2;
+    r_sel = 1'b0;
+    #2;
+    obs_after_d0_repeat = (r_bus == 1.0);
+  end
+endmodule
+)sv";
+  auto real_design = CompileString("net_2drv_real.sv", std::string(kRealNetSv));
+  ASSERT_TRUE(real_design.has_value()) << real_design.error().message;
+  Kernel k_real(*real_design);
+  auto r_real = k_real.Run();
+  ASSERT_TRUE(r_real.has_value()) << r_real.error().message;
+  EXPECT_EQ(
+      k_real.State().ReadEffective(*real_design->FindSignal("top.obs_after_d1"))->ToU64().value_or(0),
+      1u);
+  EXPECT_EQ(k_real.State()
+                .ReadEffective(*real_design->FindSignal("top.obs_after_d0_repeat"))
+                ->ToU64()
+                .value_or(0),
+            1u);
+}
+
+// =============================================================================
+// 16. PhaseHook::WantsAssertionEvents() Opt-Out & Counter/Failure Preservation
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, PhaseHookWantsAssertionEventsSkipsCallbackPreservesCounters) {
+  struct SilentAssertionHook final : PhaseHook {
+    uint64_t calls = 0;
+    [[nodiscard]] bool WantsAssertionEvents() const noexcept override { return false; }
+    void OnAssertionEvent(const AssertionEvent&) override { ++calls; }
+  };
+
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk = 0;
+  logic en = 1;
+  logic ok = 1;
+  int cyc = 0;
+
+  always #5 clk = ~clk;
+
+  always @(posedge clk) begin
+    cyc <= cyc + 1;
+    ok <= !((cyc == 50) || (cyc == 2000) || (cyc == 4200));
+    assert (cyc != 77);
+    assert #0 (cyc != 78);
+    assert final (cyc != 79);
+    if (cyc >= 4300) $finish;
+  end
+
+  p_chk: assert property (@(posedge clk) en |-> ok);
+endmodule
+)sv";
+
+  auto design = CompileString("phasehook_wants_asserts.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  AssertionHookCounter verbose_hook;
+  SilentAssertionHook silent_hook;
+  EXPECT_TRUE(verbose_hook.WantsAssertionEvents());
+  EXPECT_FALSE(silent_hook.WantsAssertionEvents());
+
+  Kernel k_verbose(*design);
+  k_verbose.SetPhaseHook(&verbose_hook);
+  auto r_verbose = k_verbose.Run();
+  ASSERT_TRUE(r_verbose.has_value()) << r_verbose.error().message;
+
+  Kernel k_silent(*design);
+  k_silent.SetPhaseHook(&silent_hook);
+  auto r_silent = k_silent.Run();
+  ASSERT_TRUE(r_silent.has_value()) << r_silent.error().message;
+
+  EXPECT_EQ(silent_hook.calls, 0u);
+  EXPECT_GT(verbose_hook.total_events, 16000u);
+  EXPECT_EQ(verbose_hook.fail_events, 6u);  // 3 concurrent + 3 immediate/deferred fails.
+
+  EXPECT_EQ(r_silent->assertions_passed, r_verbose->assertions_passed);
+  EXPECT_EQ(r_silent->assertions_failed, r_verbose->assertions_failed);
+  EXPECT_EQ(r_silent->assertions_failed, 6u);
+  EXPECT_EQ(r_silent->assertion_events.size(), r_verbose->assertion_events.size());
+
+  size_t silent_fails = 0u;
+  for (const AssertionEvent& ev : r_silent->assertion_events) {
+    if (ev.outcome == AssertionOutcome::kFail) ++silent_fails;
+  }
+  EXPECT_EQ(silent_fails, 6u);
+}
+
+// =============================================================================
+// 17. O(1) Scope & Class Non-None HVL Member Lookup Parity
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, O1ScopeAndClassMemberKindLookupParity) {
+  std::string sv;
+  sv += "interface sub_if;\n";
+  sv += "  int q_items[$];\n";
+  sv += "  event ev_done;\n";
+  sv += "endinterface\n";
+  sv += "interface bus_if;\n";
+  sv += "  sub_if u_sub();\n";
+  sv += "  int data_q[$];\n";
+  sv += "endinterface\n";
+
+  // Generate 32 distinct classes, including a base/derived pair with HVL containers.
+  sv += "module top;\n";
+  sv += "  class BaseItem;\n";
+  sv += "    int payload_q[$];\n";
+  sv += "    int tags[];\n";
+  sv += "    int lut[string];\n";
+  sv += "  endclass\n";
+  for (int i = 0; i < 32; ++i) {
+    sv += fmt::format("  class Decoy_{0};\n    int scalar_{0};\n    int q_{0}[$];\n  endclass\n",
+                      i);
+  }
+  sv += "  class DerivedItem extends BaseItem;\n";
+  sv += "    int extra_q[$];\n";
+  sv += "  endclass\n";
+
+  for (int i = 0; i < 16; ++i) {
+    sv += fmt::format("  bus_if u_if_{0}();\n", i);
+  }
+
+  sv += R"sv(
+  int ok_cls = 0;
+  int ok_vif = 0;
+
+  function automatic int check_vif(virtual bus_if vif);
+    int v0, v1;
+    vif.data_q.push_back(42);
+    vif.u_sub.q_items.push_back(99);
+    if (vif.data_q.size() != 1 || vif.u_sub.q_items.size() != 1) return 0;
+    v0 = vif.data_q.pop_front();
+    v1 = vif.u_sub.q_items.pop_front();
+    return (v0 == 42 && v1 == 99 && vif.data_q.size() == 0 && vif.u_sub.q_items.size() == 0);
+  endfunction
+
+  initial begin
+    automatic DerivedItem d0 = new();
+    automatic BaseItem b = d0;
+    automatic DerivedItem d;
+    $cast(d, b);
+    b.payload_q = '{10, 20, 30};
+    b.tags = new[2];
+    b.tags[0] = 7;
+    b.tags[1] = 8;
+    b.lut["k"] = 123;
+    d.extra_q.push_back(55);
+    ok_cls = (b.payload_q.size() == 3 && b.payload_q[2] == 30 &&
+              b.tags[1] == 8 && b.lut["k"] == 123 && d.extra_q[0] == 55);
+    ok_vif = check_vif(u_if_15);
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("o1_scope_class_member_lookup.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().message;
+
+  Kernel k(*design);
+  auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().message;
+
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_cls"))->ToU64().value_or(0u), 1u);
+  EXPECT_EQ(k.State().ReadEffective(*design->FindSignal("top.ok_vif"))->ToU64().value_or(0u), 1u);
+}
+
 }  // namespace

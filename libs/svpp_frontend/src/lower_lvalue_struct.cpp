@@ -245,9 +245,9 @@ std::optional<Lowerer::StructFieldChain> Lowerer::TryResolveStructMemberChain(
   };
 }
 
-const lang::ResolvedType* Lowerer::InferBaseStructType(const lang::Expr& expr,
-                                                       std::optional<size_t> sidx,
-                                                       const LocalFrameBuilder* fb) const {
+const lang::ResolvedType* Lowerer::InferBaseStructTypeUncached(const lang::Expr& expr,
+                                                               std::optional<size_t> sidx,
+                                                               const LocalFrameBuilder* fb) const {
   if (const auto* id = std::get_if<lang::IdentExpr>(&expr.node); id != nullptr) {
     const bool unqual = id->package_scope.empty() && id->scope_chain.empty();
     if (!unqual) {

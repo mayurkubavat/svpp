@@ -209,6 +209,7 @@ void Kernel::Impl::SyncRuntimeIndicesAfterRestore(const ir::SimDesign& design, S
   // 2.1: Re-enable dirty tracking and invalidate incremental Preponed sync baseline.
   state.EnableDirtyTracking(NeedsDirtyTrackingForPreponed(state));
   preponed_synced_once_ = false;
+  ResetNetFastPathSyncOnRestore();
 
   // 2.2: Reset O(1) SVA pending tick bitmap.
   pending_sva_tick_queued_.assign(design.assertions.size(), 0u);
@@ -752,6 +753,7 @@ void Kernel::RestoreSnapshot(const KernelSnapshot& snap) {
   impl_->local_string_pool = snap.local_string_pool;
   impl_->next_local_str_id = snap.next_local_str_id;
   impl_->net_drivers = snap.net_drivers;
+  impl_->ResetNetFastPathSyncOnRestore();
   impl_->ClearPreponedAuxState();
   if (snap.preponed_captured && snap.preponed_state.SignalCount() == snap.state.SignalCount()) {
     impl_->preponed_state = snap.preponed_state;

@@ -416,4 +416,296 @@ TEST(SvppDpiVpiExtTest, CliSvLibAttachesVpiSessionForVpiCalls) {
 
 #endif
 
+TEST(SvppDpiVpiExtTest, FixedArrayFlatFastPathTypes2DAndWakeup) {
+  constexpr std::string_view kSv = R"sv(
+    module top;
+      import "DPI-C" function int c_fixed_byte_ops(
+          input byte in_b[4], output byte out_b[4], inout byte io_b[4],
+          input byte unsigned in_ub[2], output byte unsigned out_ub[2]);
+      import "DPI-C" function int c_fixed_short_long_ops(
+          input shortint in_s[3], output shortint out_s[3], inout shortint io_s[3],
+          input longint in_l[2], output longint out_l[2], inout longint io_l[2]);
+      import "DPI-C" function void c_fixed_bitvec_ops(
+          input bit [63:0] in64[2], output bit [63:0] out64[2],
+          inout bit [127:0] io128[2]);
+      import "DPI-C" function int c_fixed_logic32_ops(
+          input logic [31:0] in_lv[3], output logic [31:0] out_lv[3],
+          inout logic [31:0] io_lv[3]);
+      import "DPI-C" function real c_fixed_real_ops(
+          input real in_r[3], output real out_r[3], inout real io_r[3]);
+      import "DPI-C" function int c_fixed_mat2x4_ops(
+          input int in_m[2][4], output int out_m[2][4], inout int io_m[2][4]);
+      import "DPI-C" function void c_fixed_wakeup_write(output int out_arr[4], input int base);
+
+      byte b_in[4], b_out[4], b_io[4];
+      byte unsigned ub_in[2], ub_out[2];
+      shortint s_in[3], s_out[3], s_io[3];
+      longint l_in[2], l_out[2], l_io[2];
+      bit [63:0] bv64_in[2], bv64_out[2];
+      bit [127:0] bv128_io[2];
+      logic [31:0] lv_in[3], lv_out[3], lv_io[3];
+      real r_in[3], r_out[3], r_io[3];
+      int mat_in[2][4], mat_out[2][4], mat_io[2][4];
+      int wake_arr[4];
+      int wake_sum;
+      int wake_hits;
+
+      always @(*) begin
+        wake_sum = wake_arr[0] + wake_arr[1] + wake_arr[2] + wake_arr[3];
+        wake_hits = wake_hits + 1;
+      end
+
+      function automatic void test_auto_packed_and_2d();
+        byte ab_in[4], ab_out[4], ab_io[4];
+        byte unsigned aub_in[2], aub_out[2];
+        int am_in[2][4], am_out[2][4], am_io[2][4];
+        int bsum, msum;
+        ab_in = '{-10, 20, -30, 40};
+        ab_io = '{1, 2, 3, 4};
+        aub_in = '{200, 250};
+        bsum = c_fixed_byte_ops(ab_in, ab_out, ab_io, aub_in, aub_out);
+        for (int r = 0; r < 2; r = r + 1)
+          for (int c = 0; c < 4; c = c + 1) begin
+            am_in[r][c] = r * 10 + c + 1;
+            am_io[r][c] = 5;
+          end
+        msum = c_fixed_mat2x4_ops(am_in, am_out, am_io);
+        $display("AUTO_B sum=%0d out=%0d,%0d,%0d,%0d io=%0d,%0d,%0d,%0d ub=%0d,%0d",
+                 bsum, ab_out[0], ab_out[1], ab_out[2], ab_out[3],
+                 ab_io[0], ab_io[1], ab_io[2], ab_io[3], aub_out[0], aub_out[1]);
+        $display("AUTO_M sum=%0d out=%0d,%0d|%0d,%0d io=%0d,%0d",
+                 msum, am_out[0][0], am_out[0][3], am_out[1][0], am_out[1][3],
+                 am_io[0][2], am_io[1][3]);
+      endfunction
+
+      initial begin
+        int bsum, ssum, lv_ok, msum;
+        real rsum;
+        wake_hits = 0;
+        b_in = '{-5, 12, -120, 100};
+        b_io = '{10, -2, 20, -50};
+        ub_in = '{240, 15};
+        bsum = c_fixed_byte_ops(b_in, b_out, b_io, ub_in, ub_out);
+
+        s_in = '{-300, 1000, -50};
+        s_io = '{100, 200, 300};
+        l_in[0] = 64'h1122_3344_5566_7788;
+        l_in[1] = -64'sd1000000000000;
+        l_io[0] = 64'sd10;
+        l_io[1] = 64'sd250000000000;
+        ssum = c_fixed_short_long_ops(s_in, s_out, s_io, l_in, l_out, l_io);
+
+        bv64_in[0] = 64'hDEAD_BEEF_0123_4567;
+        bv64_in[1] = 64'h0000_FFFF_AAAA_5555;
+        bv128_io[0] = 128'h0001_0002_0003_0004_0005_0006_0007_0008;
+        bv128_io[1] = 128'h1000_0000_2000_0000_3000_0000_4000_0000;
+        c_fixed_bitvec_ops(bv64_in, bv64_out, bv128_io);
+
+        lv_in[0] = 32'h1234_5678;
+        lv_in[1] = 32'hxxxx_zzzz;
+        lv_in[2] = 32'ha5a5_00xx;
+        lv_io[0] = 32'hxxxx_zzzz;
+        lv_io[1] = 32'h0;
+        lv_io[2] = 32'h0;
+        lv_ok = c_fixed_logic32_ops(lv_in, lv_out, lv_io);
+
+        r_in[0] = 1.5; r_in[1] = -2.0; r_in[2] = 4.5;
+        r_io[0] = 0.5; r_io[1] = 1.5; r_io[2] = 2.5;
+        rsum = c_fixed_real_ops(r_in, r_out, r_io);
+
+        for (int r = 0; r < 2; r = r + 1)
+          for (int c = 0; c < 4; c = c + 1) begin
+            mat_in[r][c] = (r + 1) * 10 + c;
+            mat_io[r][c] = 100;
+          end
+        msum = c_fixed_mat2x4_ops(mat_in, mat_out, mat_io);
+
+        test_auto_packed_and_2d();
+
+        #1;
+        c_fixed_wakeup_write(wake_arr, 10);
+        #1;
+        c_fixed_wakeup_write(wake_arr, 100);
+        #1;
+
+        $display("BYTE sum=%0d out=%0d,%0d,%0d,%0d io=%0d,%0d,%0d,%0d ub=%0d,%0d",
+                 bsum, b_out[0], b_out[1], b_out[2], b_out[3],
+                 b_io[0], b_io[1], b_io[2], b_io[3], ub_out[0], ub_out[1]);
+        $display("SHORT sum=%0d out=%0d,%0d,%0d io=%0d,%0d,%0d",
+                 ssum, s_out[0], s_out[1], s_out[2], s_io[0], s_io[1], s_io[2]);
+        $display("LONG out0=%016h io1=%0d", l_out[0], l_io[1]);
+        $display("BV64 out0=%016h out1=%016h", bv64_out[0], bv64_out[1]);
+        $display("BV128 io0=%032h", bv128_io[0]);
+        $display("LV ok=%0d out=%h,%h,%h io=%h,%h,%h",
+                 lv_ok, lv_out[0], lv_out[1], lv_out[2], lv_io[0], lv_io[1], lv_io[2]);
+        $display("REAL sum=%0.2f out=%0.2f,%0.2f,%0.2f io=%0.2f,%0.2f,%0.2f",
+                 rsum, r_out[0], r_out[1], r_out[2], r_io[0], r_io[1], r_io[2]);
+        $display("MAT2X4 sum=%0d out=%0d,%0d|%0d,%0d io=%0d,%0d",
+                 msum, mat_out[0][0], mat_out[0][3], mat_out[1][0], mat_out[1][3],
+                 mat_io[0][2], mat_io[1][3]);
+        $display("WAKE sum=%0d hits_ge_2=%0d", wake_sum, (wake_hits >= 2) ? 1 : 0);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("dpi_fixed_fastpath_all.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  svpp::dpi::DpiRuntime dpi;
+  ASSERT_TRUE(dpi.LoadLibrary(SVPP_DPI_VPI_EXT_LIB_PATH).has_value());
+  dpi.Attach(*design, kernel);
+
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  const std::string& out = res->stdout_text;
+  EXPECT_NE(out.find("BYTE sum=-13 out=5,-12,120,-100 io=5,10,-100,50 ub=245,5"),
+            std::string::npos) << out;
+  EXPECT_NE(out.find("SHORT sum=650 out=-600,2000,-100 io=400,-800,350"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("LONG out0=1020304050607080 io1=-750000000000"), std::string::npos) << out;
+  EXPECT_NE(out.find("BV64 out0=84f7e4b5a486e0c2 out1=5a5aa5a50f0ff0f0"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("BV128 io0=00010012ff03ff0400fa00f900070009"), std::string::npos) << out;
+  EXPECT_NE(out.find("LV ok=1 out=cafebabe,zzzzxxxx,55aa00xx io=zzzzxxxx,12345678,zzzzzzzz"),
+            std::string::npos) << out;
+  EXPECT_NE(out.find("REAL sum=4.00 out=3.75,-5.00,11.25 io=1.75,2.75,3.75"), std::string::npos)
+      << out;
+  EXPECT_NE(out.find("MAT2X4 sum=132 out=101,104|201,204 io=112,123"), std::string::npos) << out;
+  EXPECT_NE(out.find("AUTO_B sum=20 out=10,-20,30,-40 io=-9,22,-27,44 ub=205,240"),
+            std::string::npos) << out;
+  EXPECT_NE(out.find("AUTO_M sum=60 out=101,104|201,204 io=8,19"), std::string::npos) << out;
+  EXPECT_NE(out.find("WAKE sum=460 hits_ge_2=1"), std::string::npos) << out;
+}
+
+TEST(SvppDpiVpiExtTest, FrontendExprResolveMemoContextIsolation) {
+  constexpr std::string_view kSv = R"sv(
+    package pkg_alpha;
+      typedef struct packed { logic [15:0] hi; logic [15:0] lo; } pkt_t;
+      pkt_t shared_pkt = '{hi: 16'hAAAA, lo: 16'h1111};
+    endpackage
+
+    package pkg_beta;
+      typedef struct packed { logic [7:0] a; logic [7:0] b; } pkt_t;
+      pkt_t shared_pkt = '{a: 8'hBB, b: 8'h22};
+    endpackage
+
+    module scope_one(output logic [15:0] out_v);
+      pkg_alpha::pkt_t pkt;
+      always_comb begin
+        pkt = '{hi: 16'h1234, lo: 16'h5678};
+        out_v = pkt.hi ^ pkt.lo;
+      end
+    endmodule
+
+    module scope_two(output logic [7:0] out_v);
+      pkg_beta::pkt_t pkt;
+      always_comb begin
+        pkt = '{a: 8'hF0, b: 8'h0F};
+        out_v = pkt.a | pkt.b;
+      end
+    endmodule
+
+    class cls_left;
+      pkg_alpha::pkt_t pkt;
+      function logic [15:0] read_it();
+        return pkt.hi;
+      endfunction
+    endclass
+
+    class cls_right;
+      pkg_beta::pkt_t pkt;
+      function logic [7:0] read_it();
+        return pkt.b;
+      endfunction
+    endclass
+
+    typedef struct packed { logic [15:0] c; } inner_wide_t;
+    typedef struct packed { inner_wide_t b; } outer_wide_t;
+    typedef struct packed { logic [7:0] c; } inner_narrow_t;
+    typedef struct packed { inner_narrow_t b; } outer_narrow_t;
+
+    module top;
+      logic [15:0] s1;
+      logic [7:0] s2;
+      scope_one u1(.out_v(s1));
+      scope_two u2(.out_v(s2));
+
+      function automatic int const_loop_sum(input int n);
+        int acc;
+        acc = 0;
+        for (int i = 1; i <= n; i = i + 1) begin
+          acc = acc + i;
+        end
+        return acc;
+      endfunction
+
+      localparam int LP_SUM5 = const_loop_sum(5);
+      localparam int LP_SUM7 = const_loop_sum(7);
+
+      function automatic int check_shadow_and_imports();
+        localparam int K = 10;
+        pkg_alpha::pkt_t pkt;
+        outer_wide_t a;
+        outer_narrow_t x;
+        int acc;
+        pkt = '{hi: 16'h1000, lo: 16'h0001};
+        acc = pkt.hi + K;
+        begin
+          localparam int K = 20;
+          pkg_beta::pkt_t pkt;
+          pkt = '{a: 8'h33, b: 8'h44};
+          acc = acc + pkt.a + pkt.b + K;
+        end
+        // Outer `pkt` MUST remain `pkg_alpha::pkt_t` and `K` MUST remain 10 after block exit.
+        acc = acc + pkt.lo + K;
+        begin
+          import pkg_alpha::*;
+          acc = acc + shared_pkt.lo;
+        end
+        begin
+          import pkg_beta::*;
+          acc = acc + shared_pkt.b;
+        end
+        // Distinct roots sharing identical `.b.c` member tail with different widths.
+        a.b.c = 16'h0100;
+        x.b.c = 8'h05;
+        acc = acc + a.b.c + x.b.c;
+        return acc;
+      endfunction
+
+      initial begin
+        automatic cls_left cl = new();
+        automatic cls_right cr = new();
+        int sh;
+        cl.pkt = '{hi: 16'hABCD, lo: 16'h0001};
+        cr.pkt = '{a: 8'h12, b: 8'h34};
+        sh = check_shadow_and_imports();
+        #1;
+        $display("MEMO s1=%04h s2=%02h cl=%04h cr=%02h sh=%0h lp=%0d,%0d",
+                 s1, s2, cl.read_it(), cr.read_it(), sh, LP_SUM5, LP_SUM7);
+        $finish;
+      end
+    endmodule
+  )sv";
+
+  auto design = svpp::frontend::CompileString("expr_resolve_memo_iso.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  svpp::sim::Kernel kernel(*design);
+  auto res = kernel.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  // Expected:
+  //   s1 = 16'h1234 ^ 16'h5678 = 16'h444c
+  //   s2 = 8'hF0 | 8'h0F = 8'hff
+  //   cl = 16'habcd, cr = 8'h34
+  //   sh = 0x1000 + 10 + 0x33 + 0x44 + 20 + 0x0001 + 10 + 0x1111 + 0x22 + 0x0100 + 0x05
+  //      = 0x21ab + 40 (0x28) + 0x105 = 0x22d8
+  //   lp = 15, 28
+  EXPECT_NE(res->stdout_text.find("MEMO s1=444c s2=ff cl=abcd cr=34 sh=22d8 lp=15,28"),
+            std::string::npos)
+      << res->stdout_text;
+}
+
 }  // namespace

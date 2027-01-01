@@ -253,6 +253,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
 
   // Multi-driver net state: `net_drivers[net_idx][drv_idx]` holds the driver's slice value.
   std::vector<std::vector<Logic4>> net_drivers;
+  // Per-net disjoint-slice fast-path state: 0=non-disjoint, 1=disjoint unsynced, 2=disjoint synced.
+  std::vector<uint8_t> net_disjoint_state_;
+  // Per-net clean flag: 1 iff backing signal in `state_` matches current resolved `net_drivers`.
+  std::vector<uint8_t> net_resolved_clean_;
+  bool in_net_commit_ = false;
+  // Precomputed O(1) first-match non-`kNone` HVL kind tables across scopes and classes.
+  std::unordered_map<std::string_view, ir::HvlKind> scope_non_none_member_kind_;
+  std::unordered_map<std::string_view, ir::HvlKind> class_non_none_field_kind_;
 
   // Signal / unpacked array -> sensitive processes waiting on it (static continuous/gate/comb).
   std::vector<std::vector<ProcessId>> static_fanout;
@@ -2354,6 +2362,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                         std::optional<int64_t> slice_lsb = std::nullopt, uint32_t slice_width = 0);
   void CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state, NetId net_id,
                             DriverId drv_id, const Logic4& slice_val, ProcessId driver);
+  void InitNetFastPathsAndMemberTables(const ir::SimDesign& design, const StateBuffer& state);
+  void ResetNetFastPathSyncOnRestore() noexcept;
+  void InvalidateNetDirectWrite(const ir::SimDesign& design, SignalId sig) noexcept;
   void OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
                        ProcessId driver);
   void EnqueueActive(ProcessId pid);
@@ -2542,6 +2553,17 @@ struct Kernel::Impl : detail::SvaRuntimeState,
 
   // SVA & region helpers (`kernel_sva*.cpp`, `kernel_regions*.cpp`)
   struct McEvalCtx;
+  [[nodiscard]] bool HookWantsAssertionEvents() const noexcept {
+    return owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
+           owner_kernel_->hook_->WantsAssertionEvents();
+  }
+  [[nodiscard]] bool HookWantsVacuousAssertionEvents() const noexcept {
+    return HookWantsAssertionEvents() && owner_kernel_->hook_->WantsVacuousAssertionEvents();
+  }
+  [[nodiscard]] bool NeedsNonFailAssertionEvent() const noexcept {
+    return retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents ||
+           HookWantsAssertionEvents();
+  }
   void RecordAssertionEvent(AssertionEvent ev);
   void ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer& state, const ir::IrStmt* stmt,
                             uint64_t now, std::vector<Logic4>& locs,

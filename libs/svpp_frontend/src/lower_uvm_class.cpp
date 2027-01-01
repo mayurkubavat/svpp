@@ -305,10 +305,10 @@ std::string Lowerer::ResolveClassSpecMangledName(std::string_view base_name,
       local_penv.aggregate_params.insert_or_assign(p.name, sa.aggregate_val);
     else if (sa.is_string)
       local_penv.str_params.insert_or_assign(p.name, sa.string_val),
-          param_fb.local_str_params.insert_or_assign(p.name, sa.string_val);
+          param_fb.SetLocalStrParam(p.name, sa.string_val);
     else
       local_penv.val_params.insert_or_assign(p.name, sa.value_val),
-          param_fb.local_val_params.insert_or_assign(p.name, sa.value_val);
+          param_fb.SetLocalValParam(p.name, sa.value_val);
     canonical_args.push_back(std::move(sa));
   }
   std::string canonical = lang::FormatClassSpecMangledName(fmt_base, canonical_args);

@@ -380,6 +380,9 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   [[nodiscard]] bool WantsBranchDecisions() const noexcept override {
     return prev_hook != nullptr && prev_hook->WantsBranchDecisions();
   }
+  [[nodiscard]] bool WantsAssertionEvents() const noexcept override {
+    return has_vpi_assertion_cbs_ || (prev_hook != nullptr && prev_hook->WantsAssertionEvents());
+  }
   [[nodiscard]] bool WantsVacuousAssertionEvents() const noexcept override {
     return active_vacuous_assertion_cbs_ > 0u ||
            (prev_hook != nullptr && prev_hook->WantsVacuousAssertionEvents());

@@ -14,6 +14,39 @@
 
 namespace svpp {
 
+namespace {
+
+[[nodiscard]] Logic4 BuildEffectiveLogic4(const SignalLayout& lay, const uint32_t* val_w,
+                                          const uint32_t* xz_w, const uint32_t* fm_w,
+                                          const uint32_t* fv_w, const uint32_t* fx_w,
+                                          bool has_forces) {
+  if (!has_forces) {
+    return Logic4::FromPlanesSpan(lay.width, lay.is_signed, {val_w, lay.word_count},
+                                  {xz_w, lay.word_count});
+  }
+  auto blend = [&](uint32_t* dst_v, uint32_t* dst_x) noexcept {
+    for (uint32_t i = 0u; i < lay.word_count; ++i) {
+      const uint32_t fm = fm_w[i];
+      dst_v[i] = (val_w[i] & ~fm) | (fv_w[i] & fm);
+      dst_x[i] = (xz_w[i] & ~fm) | (fx_w[i] & fm);
+    }
+  };
+  constexpr uint32_t kStackWords = 64u;
+  if (lay.word_count <= kStackWords) {
+    std::array<uint32_t, kStackWords> v{};
+    std::array<uint32_t, kStackWords> x{};
+    blend(v.data(), x.data());
+    return Logic4::FromPlanesSpan(lay.width, lay.is_signed, {v.data(), lay.word_count},
+                                  {x.data(), lay.word_count});
+  }
+  std::vector<uint32_t> v(lay.word_count);
+  std::vector<uint32_t> x(lay.word_count);
+  blend(v.data(), x.data());
+  return Logic4::FromPlanes(lay.width, lay.is_signed, std::move(v), std::move(x));
+}
+
+}  // namespace
+
 void StateBuffer::ReserveSignals(size_t signal_count, size_t total_words) {
   signals_.reserve(signal_count);
   val_words_.reserve(total_words);
@@ -240,42 +273,20 @@ Result<Logic4> StateBuffer::ReadEffective(SignalId id) const {
     const uint32_t x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
     return Logic4::FromWordPair(lay.width, lay.is_signed, v, x);
   }
-  if (lay.word_count <= Logic4::kInlineWords) {
-    std::array<uint32_t, Logic4::kInlineWords> v{};
-    std::array<uint32_t, Logic4::kInlineWords> x{};
-    for (uint32_t i = 0; i < lay.word_count; ++i) {
-      const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-      const uint32_t fm = force_mask_[idx];
-      v[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-      x[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
-    }
-    return Logic4::FromPlanesSpan(lay.width, lay.is_signed, {v.data(), lay.word_count},
-                                  {x.data(), lay.word_count});
-  }
-  std::vector<uint32_t> v(lay.word_count);
-  std::vector<uint32_t> x(lay.word_count);
-  for (uint32_t i = 0; i < lay.word_count; ++i) {
-    const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-    const uint32_t fm = force_mask_[idx];
-    v[i] = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-    x[i] = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
-  }
-  return Logic4::FromPlanesSpan(lay.width, lay.is_signed, v, x);
+  const size_t off = static_cast<size_t>(lay.word_offset);
+  return BuildEffectiveLogic4(lay, val_words_.data() + off, xz_words_.data() + off,
+                              force_mask_.data() + off, force_val_.data() + off,
+                              force_xz_.data() + off, true);
 }
 
 Bit4 StateBuffer::ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept {
-  if (!id.IsValid() || id.Index() >= signals_.size()) {
-    return Bit4::kX;
-  }
+  if (!id.IsValid() || id.Index() >= signals_.size()) return Bit4::kX;
   const SignalLayout& lay = signals_[id.Index()];
-  if (bit_idx < 0 || std::cmp_greater_equal(bit_idx, lay.width)) {
-    return Bit4::kX;
-  }
+  if (bit_idx < 0 || std::cmp_greater_equal(bit_idx, lay.width)) return Bit4::kX;
   const auto ub = static_cast<uint32_t>(bit_idx);
   const size_t idx = static_cast<size_t>(lay.word_offset) + (ub / 32u);
   const uint32_t bi = ub % 32u;
-  uint32_t eff_v = val_words_[idx];
-  uint32_t eff_x = xz_words_[idx];
+  uint32_t eff_v = val_words_[idx], eff_x = xz_words_[idx];
   if (IsSignalForcedFast(id)) {
     const uint32_t fm = force_mask_[idx];
     eff_v = (eff_v & ~fm) | (force_val_[idx] & fm);
@@ -283,10 +294,7 @@ Bit4 StateBuffer::ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept 
   }
   const bool v = ((eff_v >> bi) & 1u) != 0u;
   const bool x = ((eff_x >> bi) & 1u) != 0u;
-  if (!x) {
-    return v ? Bit4::kOne : Bit4::kZero;
-  }
-  return v ? Bit4::kZ : Bit4::kX;
+  return !x ? (v ? Bit4::kOne : Bit4::kZero) : (v ? Bit4::kZ : Bit4::kX);
 }
 
 Result<Logic4> StateBuffer::ReadDriven(SignalId id) const {
@@ -295,35 +303,24 @@ Result<Logic4> StateBuffer::ReadDriven(SignalId id) const {
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
+  const size_t off = static_cast<size_t>(lay.word_offset);
   if (lay.word_count == 1u) {
-    const size_t idx = lay.word_offset;
-    return Logic4::FromWordPair(lay.width, lay.is_signed, val_words_[idx], xz_words_[idx]);
+    return Logic4::FromWordPair(lay.width, lay.is_signed, val_words_[off], xz_words_[off]);
   }
-  const size_t off = lay.word_offset;
   return Logic4::FromPlanesSpan(lay.width, lay.is_signed, {val_words_.data() + off, lay.word_count},
                                 {xz_words_.data() + off, lay.word_count});
 }
 
 bool StateBuffer::HasUnknown(SignalId id) const noexcept {
-  if (!id.IsValid() || id.Index() >= signals_.size()) {
-    return false;
-  }
+  if (!id.IsValid() || id.Index() >= signals_.size()) return false;
   const SignalLayout& lay = signals_[id.Index()];
-  if (!IsSignalForcedFast(id)) {
-    for (uint32_t i = 0; i < lay.word_count; ++i) {
-      if (xz_words_[static_cast<size_t>(lay.word_offset) + i] != 0u) {
-        return true;
-      }
-    }
-    return false;
-  }
-  for (uint32_t i = 0; i < lay.word_count; ++i) {
+  const bool forced = IsSignalForcedFast(id);
+  for (uint32_t i = 0u; i < lay.word_count; ++i) {
     const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-    const uint32_t fm = force_mask_[idx];
-    const uint32_t eff_xz = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
-    if (eff_xz != 0u) {
-      return true;
-    }
+    const uint32_t eff_xz = forced ? ((xz_words_[idx] & ~force_mask_[idx]) |
+                                      (force_xz_[idx] & force_mask_[idx]))
+                                   : xz_words_[idx];
+    if (eff_xz != 0u) return true;
   }
   return false;
 }
@@ -333,30 +330,20 @@ bool StateBuffer::IsForced(SignalId id) const noexcept {
       id.Index() >= signals_.size()) {
     return false;
   }
-  if (IsForceBitmapValid()) [[likely]] {
-    return IsSignalForcedBit(id.Index());
-  }
+  if (IsForceBitmapValid()) [[likely]] return IsSignalForcedBit(id.Index());
   const SignalLayout& lay = signals_[id.Index()];
-  for (uint32_t i = 0; i < lay.word_count; ++i) {
-    if (force_mask_[static_cast<size_t>(lay.word_offset) + i] != 0u) {
-      return true;
-    }
+  for (uint32_t i = 0u; i < lay.word_count; ++i) {
+    if (force_mask_[static_cast<size_t>(lay.word_offset) + i] != 0u) return true;
   }
   return false;
 }
 
 size_t StateBuffer::ForcedSignalCount() const noexcept {
-  if (active_force_words_ == 0u || force_mask_.empty()) {
-    return 0u;
-  }
-  if (IsForceBitmapValid()) [[likely]] {
-    return forced_signal_count_;
-  }
-  size_t count = 0;
-  for (uint32_t i = 0; i < signals_.size(); ++i) {
-    if (IsForced(SignalId(i))) {
-      ++count;
-    }
+  if (active_force_words_ == 0u || force_mask_.empty()) return 0u;
+  if (IsForceBitmapValid()) [[likely]] return forced_signal_count_;
+  size_t count = 0u;
+  for (uint32_t i = 0u; i < signals_.size(); ++i) {
+    if (IsForced(SignalId(i))) ++count;
   }
   return count;
 }
@@ -373,48 +360,26 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
   const Logic4* src = &value;
   if (!exact) {
     tmp = value.Resize(lay.width, lay.is_signed);
-    if (!lay.four_state) {
-      tmp = tmp.ToTwoState();
-    }
+    if (!lay.four_state) tmp = tmp.ToTwoState();
     src = &tmp;
   }
-  bool changed = false;
-  bool driven_mutated = false;
   const auto new_v = src->ValWords();
   const auto new_x = src->XzWords();
-  if (!IsSignalForcedFast(id)) {
-    for (uint32_t i = 0; i < lay.word_count; ++i) {
-      const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-      if (val_words_[idx] != new_v[i] || xz_words_[idx] != new_x[i]) {
-        val_words_[idx] = new_v[i];
-        xz_words_[idx] = new_x[i];
-        changed = true;
-      }
-    }
-    if (dirty_tracking_enabled_ && changed) {
-      MarkSignalDirty(id);
-    }
-    return changed;
-  }
-  for (uint32_t i = 0; i < lay.word_count; ++i) {
+  const bool has_forces = IsSignalForcedFast(id);
+  bool changed = false;
+  bool driven_mutated = false;
+  for (uint32_t i = 0u; i < lay.word_count; ++i) {
     const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-    const uint32_t fm = force_mask_[idx];
-    const uint32_t old_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-    const uint32_t old_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
-    if (val_words_[idx] != new_v[i] || xz_words_[idx] != new_x[i]) {
+    const uint32_t diff = (val_words_[idx] ^ new_v[i]) | (xz_words_[idx] ^ new_x[i]);
+    if (diff != 0u) {
       driven_mutated = true;
-    }
-    val_words_[idx] = new_v[i];
-    xz_words_[idx] = new_x[i];
-    const uint32_t new_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-    const uint32_t new_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
-    if (old_eff_v != new_eff_v || old_eff_x != new_eff_x) {
-      changed = true;
+      val_words_[idx] = new_v[i];
+      xz_words_[idx] = new_x[i];
+      const uint32_t unmask = has_forces ? ~force_mask_[idx] : 0xFFFF'FFFFu;
+      if ((diff & unmask) != 0u) changed = true;
     }
   }
-  if (dirty_tracking_enabled_ && (changed || driven_mutated)) {
-    MarkSignalDirty(id);
-  }
+  if (dirty_tracking_enabled_ && driven_mutated) MarkSignalDirty(id);
   return changed;
 }
 
@@ -425,102 +390,131 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
-  const bool exact = (value.Width() == lay.width && value.IsSigned() == lay.is_signed &&
-                      (lay.four_state || value.IsKnown()));
-  Logic4 tmp;
-  const Logic4* src = &value;
-  if (!exact) {
-    tmp = value.Resize(lay.width, lay.is_signed);
-    if (!lay.four_state) {
-      tmp = tmp.ToTwoState();
+  if (lay.word_count == 1u) {
+    const bool exact = (value.Width() == lay.width && value.IsSigned() == lay.is_signed &&
+                        (lay.four_state || value.IsKnown()));
+    Logic4 tmp;
+    const Logic4* src = &value;
+    if (!exact) {
+      tmp = value.Resize(lay.width, lay.is_signed);
+      if (!lay.four_state) tmp = tmp.ToTwoState();
+      src = &tmp;
     }
+    const uint32_t nv0 = src->ValWords()[0];
+    const uint32_t nx0 = src->XzWords()[0];
+    const size_t idx = static_cast<size_t>(lay.word_offset);
+    const uint32_t prev_v = val_words_[idx];
+    const uint32_t prev_x = xz_words_[idx];
+    val_words_[idx] = nv0;
+    xz_words_[idx] = nx0;
+    if (dirty_tracking_enabled_ && (prev_v != nv0 || prev_x != nx0)) MarkSignalDirty(id);
+    if (!IsSignalForcedFast(id)) {
+      if (prev_v == nv0 && prev_x == nx0) return false;
+      prev_eff = Logic4::FromWordPair(lay.width, lay.is_signed, prev_v, prev_x);
+      new_eff = Logic4::FromWordPair(lay.width, lay.is_signed, nv0, nx0);
+      return true;
+    }
+    const uint32_t fm = force_mask_[idx];
+    const uint32_t old_v = (prev_v & ~fm) | (force_val_[idx] & fm);
+    const uint32_t old_x = (prev_x & ~fm) | (force_xz_[idx] & fm);
+    const uint32_t cur_v = (nv0 & ~fm) | (force_val_[idx] & fm);
+    const uint32_t cur_x = (nx0 & ~fm) | (force_xz_[idx] & fm);
+    if (old_v == cur_v && old_x == cur_x) return false;
+    prev_eff = Logic4::FromWordPair(lay.width, lay.is_signed, old_v, old_x);
+    new_eff = Logic4::FromWordPair(lay.width, lay.is_signed, cur_v, cur_x);
+    return true;
+  }
+  return DepositSliceWithChange(id, 0u, lay.width, value, prev_eff, new_eff);
+}
+
+Result<bool> StateBuffer::DepositSliceWithChange(SignalId id, uint32_t slice_lsb,
+                                                 uint32_t slice_width, const Logic4& slice_val,
+                                                 Logic4& prev_eff, Logic4& new_eff) {
+  if (!id.IsValid() || id.Index() >= signals_.size()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
+  }
+  const SignalLayout& lay = signals_[id.Index()];
+  if (slice_width == 0u || slice_lsb >= lay.width) return false;
+  const uint32_t eff_w = std::min(slice_width, lay.width - slice_lsb);
+  const bool full_width = (slice_lsb == 0u && eff_w == lay.width);
+  const bool target_signed = full_width && lay.is_signed;
+  const bool exact = (slice_val.Width() == eff_w && (!full_width || slice_val.IsSigned() == target_signed) &&
+                      (lay.four_state || slice_val.IsKnown()));
+  Logic4 tmp;
+  const Logic4* src = &slice_val;
+  if (!exact) {
+    tmp = slice_val.Resize(eff_w, target_signed);
+    if (!lay.four_state) tmp = tmp.ToTwoState();
     src = &tmp;
   }
   const auto new_v = src->ValWords();
   const auto new_x = src->XzWords();
   const bool has_forces = IsSignalForcedFast(id);
-  if (lay.word_count == 1u) {
-    const size_t idx = lay.word_offset;
-    const uint32_t prev_v = val_words_[idx];
-    const uint32_t prev_x = xz_words_[idx];
-    val_words_[idx] = new_v[0];
-    xz_words_[idx] = new_x[0];
-    if (dirty_tracking_enabled_ && (prev_v != new_v[0] || prev_x != new_x[0])) {
-      MarkSignalDirty(id);
-    }
-    if (!has_forces) {
-      if (prev_v == new_v[0] && prev_x == new_x[0]) {
-        return false;
-      }
-      prev_eff = Logic4::FromWordPair(lay.width, lay.is_signed, prev_v, prev_x);
-      new_eff = Logic4::FromWordPair(lay.width, lay.is_signed, new_v[0], new_x[0]);
-      return true;
-    }
-    const uint32_t fm = force_mask_[idx];
-    const uint32_t old_eff_v = (prev_v & ~fm) | (force_val_[idx] & fm);
-    const uint32_t old_eff_x = (prev_x & ~fm) | (force_xz_[idx] & fm);
-    const uint32_t cur_eff_v = (val_words_[idx] & ~fm) | (force_val_[idx] & fm);
-    const uint32_t cur_eff_x = (xz_words_[idx] & ~fm) | (force_xz_[idx] & fm);
-    if (old_eff_v == cur_eff_v && old_eff_x == cur_eff_x) {
-      return false;
-    }
-    prev_eff = Logic4::FromWordPair(lay.width, lay.is_signed, old_eff_v, old_eff_x);
-    new_eff = Logic4::FromWordPair(lay.width, lay.is_signed, cur_eff_v, cur_eff_x);
-    return true;
-  }
-
-  std::array<uint32_t, Logic4::kInlineWords> ov_buf{};
-  std::array<uint32_t, Logic4::kInlineWords> ox_buf{};
-  std::array<uint32_t, Logic4::kInlineWords> nv_buf{};
-  std::array<uint32_t, Logic4::kInlineWords> nx_buf{};
-  std::vector<uint32_t> ov_heap;
-  std::vector<uint32_t> ox_heap;
-  std::vector<uint32_t> nv_heap;
-  std::vector<uint32_t> nx_heap;
-  uint32_t* ov = ov_buf.data();
-  uint32_t* ox = ox_buf.data();
-  uint32_t* nv = nv_buf.data();
-  uint32_t* nx = nx_buf.data();
-  if (lay.word_count > Logic4::kInlineWords) {
-    ov_heap.resize(lay.word_count);
-    ox_heap.resize(lay.word_count);
-    nv_heap.resize(lay.word_count);
-    nx_heap.resize(lay.word_count);
-    ov = ov_heap.data();
-    ox = ox_heap.data();
-    nv = nv_heap.data();
-    nx = nx_heap.data();
-  }
-  bool changed = false;
+  const size_t off = static_cast<size_t>(lay.word_offset);
+  const uint32_t first_w = slice_lsb / 32u;
+  const uint32_t last_w = (slice_lsb + eff_w - 1u) / 32u;
+  const uint32_t bit_shift = slice_lsb % 32u;
+  const uint32_t top_mask = TopWordMask(lay.width);
+  struct SliceWord {
+    uint32_t wm;
+    uint32_t sv;
+    uint32_t sx;
+  };
+  auto get_word = [&](uint32_t wi) noexcept -> SliceWord {
+    if (full_width) return {0xFFFF'FFFFu, new_v[wi], new_x[wi]};
+    const uint32_t lo = (wi == first_w) ? bit_shift : 0u;
+    const uint32_t hi = (wi == last_w) ? (((slice_lsb + eff_w - 1u) % 32u) + 1u) : 32u;
+    uint32_t wm = ((hi == 32u) ? 0xFFFF'FFFFu : ((1u << hi) - 1u)) &
+                  ~((lo == 0u) ? 0u : ((1u << lo) - 1u));
+    if (wi + 1u == lay.word_count) wm &= top_mask;
+    const uint32_t rw = wi - first_w;
+    if (bit_shift == 0u) return {wm, new_v[rw], new_x[rw]};
+    const uint32_t rsh = 32u - bit_shift;
+    const uint32_t sv = ((rw > 0u) ? (new_v[rw - 1u] >> rsh) : 0u) |
+                        ((rw < new_v.size()) ? (new_v[rw] << bit_shift) : 0u);
+    const uint32_t sx = ((rw > 0u) ? (new_x[rw - 1u] >> rsh) : 0u) |
+                        ((rw < new_x.size()) ? (new_x[rw] << bit_shift) : 0u);
+    return {wm, sv, sx};
+  };
+  bool eff_changed = false;
   bool driven_mutated = false;
-  for (uint32_t i = 0; i < lay.word_count; ++i) {
-    const size_t idx = static_cast<size_t>(lay.word_offset) + i;
-    const uint32_t fm = has_forces ? force_mask_[idx] : 0u;
-    const uint32_t fv = has_forces ? force_val_[idx] : 0u;
-    const uint32_t fx = has_forces ? force_xz_[idx] : 0u;
-    ov[i] = (val_words_[idx] & ~fm) | (fv & fm);
-    ox[i] = (xz_words_[idx] & ~fm) | (fx & fm);
-    if (val_words_[idx] != new_v[i] || xz_words_[idx] != new_x[i]) {
+  for (uint32_t wi = first_w; wi <= last_w; ++wi) {
+    const SliceWord sw = get_word(wi);
+    const size_t idx = off + wi;
+    const uint32_t diff = ((val_words_[idx] ^ sw.sv) | (xz_words_[idx] ^ sw.sx)) & sw.wm;
+    if (diff != 0u) {
       driven_mutated = true;
-    }
-    val_words_[idx] = new_v[i];
-    xz_words_[idx] = new_x[i];
-    nv[i] = (val_words_[idx] & ~fm) | (fv & fm);
-    nx[i] = (xz_words_[idx] & ~fm) | (fx & fm);
-    if (ov[i] != nv[i] || ox[i] != nx[i]) {
-      changed = true;
+      const uint32_t unmask = has_forces ? ~force_mask_[idx] : 0xFFFF'FFFFu;
+      if ((diff & unmask) != 0u) eff_changed = true;
     }
   }
-  if (dirty_tracking_enabled_ && (changed || driven_mutated)) {
-    MarkSignalDirty(id);
+  if (!driven_mutated) return false;
+  const uint32_t* fm_p = has_forces ? (force_mask_.data() + off) : nullptr;
+  const uint32_t* fv_p = has_forces ? (force_val_.data() + off) : nullptr;
+  const uint32_t* fx_p = has_forces ? (force_xz_.data() + off) : nullptr;
+  Logic4 prev_tmp;
+  if (eff_changed) {
+    prev_tmp = BuildEffectiveLogic4(lay, val_words_.data() + off, xz_words_.data() + off, fm_p,
+                                    fv_p, fx_p, has_forces);
   }
-  if (!changed) {
-    return false;
+  for (uint32_t wi = first_w; wi <= last_w; ++wi) {
+    const SliceWord sw = get_word(wi);
+    const size_t idx = off + wi;
+    const uint32_t nv = (val_words_[idx] & ~sw.wm) | (sw.sv & sw.wm);
+    const uint32_t nx = (xz_words_[idx] & ~sw.wm) | (sw.sx & sw.wm);
+    if (val_words_[idx] != nv || xz_words_[idx] != nx) {
+      val_words_[idx] = nv;
+      xz_words_[idx] = nx;
+    }
   }
-  prev_eff =
-      Logic4::FromPlanesSpan(lay.width, lay.is_signed, {ov, lay.word_count}, {ox, lay.word_count});
-  new_eff =
-      Logic4::FromPlanesSpan(lay.width, lay.is_signed, {nv, lay.word_count}, {nx, lay.word_count});
+  if (dirty_tracking_enabled_) MarkSignalDirty(id);
+  if (!eff_changed) return false;
+  new_eff = (!has_forces && full_width)
+                ? (exact ? slice_val : std::move(tmp))
+                : BuildEffectiveLogic4(lay, val_words_.data() + off, xz_words_.data() + off, fm_p,
+                                       fv_p, fx_p, has_forces);
+  prev_eff = std::move(prev_tmp);
   return true;
 }
 

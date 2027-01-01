@@ -450,11 +450,7 @@ Result<bool> Lowerer::BindBlockArray(const lang::VarDecl& var, lang::ResolvedTyp
     return false;
   }
   const ArrayId id = *aid;
-  fb.slot_by_name.erase(var.name);
-  fb.type_by_name.erase(var.name);
-  fb.static_signals.erase(var.name);
-  fb.static_arrays.insert_or_assign(var.name, id);
-  fb.static_types.insert_or_assign(var.name, std::move(type));
+  fb.BindStaticArray(var.name, id, std::move(type));
   if (var.init) {
     const auto* pat = std::get_if<lang::AssignPatternExpr>(&var.init->node);
     const ClassConstArrayParam* ca = nullptr;

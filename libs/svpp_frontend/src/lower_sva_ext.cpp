@@ -33,7 +33,7 @@ lang::ExprPtr SvaExprClone::CloneAndSubstExpr(
                 automatic_arg = &expr;
               } else if (auto signal = event_caller->static_signals.find(node.name);
                          signal != event_caller->static_signals.end()) {
-                event_frame->static_signals.insert(*signal);
+                event_frame->InsertStaticSignal(*signal);
               }
             }
             if (const auto it = subst.find(node.name); it != subst.end() && it->second != nullptr) {

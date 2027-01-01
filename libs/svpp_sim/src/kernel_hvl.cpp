@@ -462,12 +462,9 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
         }
         return ir::HvlKind::kNone;
       }
-      for (bool check_sigs : {false, true}) {
-        for (const ir::SimScope& sc : design.scopes) {
-          if (const auto hk = resolve_scope(sc.id, check_sigs, true); hk.has_value()) {
-            return *hk;
-          }
-        }
+      if (const auto it = scope_non_none_member_kind_.find(of->field_name);
+          it != scope_non_none_member_kind_.end()) {
+        return it->second;
       }
       return ir::HvlKind::kNone;
     }
@@ -490,12 +487,9 @@ ir::HvlKind Kernel::Impl::InferReceiverHvlKind(const ir::SimDesign& design,
       }
       return ir::HvlKind::kNone;
     }
-    for (const ir::SimClassDef& cdef : design.classes) {
-      if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
-        if (cdef.fields[fit->second].hvl_kind != ir::HvlKind::kNone) {
-          return cdef.fields[fit->second].hvl_kind;
-        }
-      }
+    if (const auto it = class_non_none_field_kind_.find(of->field_name);
+        it != class_non_none_field_kind_.end()) {
+      return it->second;
     }
   }
   return ir::HvlKind::kNone;

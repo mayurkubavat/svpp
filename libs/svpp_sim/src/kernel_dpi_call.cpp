@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include "kernel_dpi_fixed_array.hpp"
 #include "kernel_internal.hpp"
 
 namespace svpp::sim {
@@ -419,6 +420,13 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
   oa.str_elements.clear();
   oa.struct_strings.clear();
   oa.dims.clear();
+  ResetDpiFlatFixedArrayBuf(oa);
+
+  const auto flat_plan = has_fixed ? PlanFlatDpiFixedArray(meta) : std::nullopt;
+  const bool warn_2s_active = owner_kernel_ != nullptr &&
+                              owner_kernel_->options_.xprop.warn_two_state &&
+                              xprop_overlay_ == nullptr && meta.dir != ir::ArgDir::kOutput &&
+                              IsTwoStateFlatDpiType(meta.dpi_type);
 
   auto lookup_fn = [&](uint64_t sid) { return LookupLocalString(sid); };
   auto marshal_sim_array = [&](ArrayId aid) -> bool {
@@ -428,6 +436,13 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
     oa.elem_width = arr.elem_width;
     oa.elem_signed = arr.elem_signed;
     oa.elem_four_state = arr.elem_four_state;
+    if (flat_plan.has_value() && !(warn_2s_active && arr.elem_four_state)) {
+      uint8_t* dst = InitDpiFlatFixedArrayBuf(oa, *flat_plan);
+      PopulateSimArrayToFlatBuf(
+          meta, *flat_plan, arr.total_elems, arr.elem_four_state, dst,
+          [&](uint32_t idx) { return ReadArrayElemWithOverlay(state, aid, idx); });
+      return true;
+    }
     oa.elements.reserve(arr.total_elems);
     for (uint32_t idx = 0; idx < arr.total_elems; ++idx) {
       Logic4 v = (meta.dir == ir::ArgDir::kOutput)
@@ -540,6 +555,15 @@ bool Kernel::Impl::MarshalDpiOpenArrayIn(const ir::SimDesign& design, const Stat
       oa.dims.push_back(ir::ArrayDimInfo{.left = 0, .right = -1, .count = 0});
       return true;
     }
+    if (flat_plan.has_value() && !(warn_2s_active && oa.elem_four_state)) {
+      uint8_t* dst = InitDpiFlatFixedArrayBuf(oa, *flat_plan);
+      if (meta.dir != ir::ArgDir::kOutput) {
+        size_t cursor = 0u;
+        FlattenDynArrayToFlatBuf(hvl_heap, handle, 0u, oa.dims, meta, oa.elem_four_state, dst,
+                                 flat_plan->elem_stride, flat_plan->elem_count, cursor);
+      }
+      return true;
+    }
     if (meta.dpi_type == ir::DpiTypeKind::kUnpackedStruct) {
       oa.elem_width = std::max<uint32_t>(1u, meta.width);
     }
@@ -567,9 +591,23 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
     return;
   }
   const DpiOpenArrayData& oa = in_val.open_array;
+  const bool use_flat = oa.has_flat_buf && oa.flat_elem_stride > 0u && !oa.flat_buf.empty();
+  const uint8_t* flat_ptr =
+      use_flat ? reinterpret_cast<const uint8_t*>(oa.flat_buf.data()) : nullptr;
   auto intern_fn = [&](std::string_view sv) { return InternLocalString(sv); };
   auto write_sim_array = [&](ArrayId aid) {
     const ir::SimArray& arr = design.arrays[aid.Index()];
+    if (use_flat) {
+      const uint32_t n =
+          std::min<uint32_t>(arr.total_elems, static_cast<uint32_t>(oa.flat_elem_count));
+      for (uint32_t idx = 0u; idx < n; ++idx) {
+        CommitArrayWrite(mut_state, aid, idx,
+                         ReadFlatElemToLogic4(flat_ptr + static_cast<size_t>(idx) * oa.flat_elem_stride,
+                                              meta.dpi_type, meta.width, meta.is_signed,
+                                              arr.elem_width, arr.elem_signed));
+      }
+      return;
+    }
     const uint32_t n =
         std::min<uint32_t>(arr.total_elems, static_cast<uint32_t>(oa.elements.size()));
     for (uint32_t idx = 0; idx < n; ++idx) {
@@ -618,7 +656,11 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
       }
     }
     size_t cursor = 0u;
-    WritebackDpiNestedDynArray(hvl_heap, h, 0u, dims, meta, oa, cursor, intern_fn);
+    if (use_flat) {
+      WritebackFlatBufToNestedDynArray(hvl_heap, h, 0u, dims, meta, oa, flat_ptr, cursor);
+    } else {
+      WritebackDpiNestedDynArray(hvl_heap, h, 0u, dims, meta, oa, cursor, intern_fn);
+    }
     if (needs_alloc) {
       store_new_handle(h);
     }
@@ -678,7 +720,9 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
     }
     const auto handle =
         static_cast<uint32_t>(ReadLocalSlot(llv->slot, caller_locals).ToU64().value_or(0));
+    bool stored_new = false;
     write_or_lazy_alloc(handle, [&](uint32_t nh) {
+      stored_new = true;
       const Logic4 hval = Logic4::FromU64(64u, nh, false);
       if (caller_locals_for_calls_ != nullptr && &caller_locals == caller_locals_for_calls_ &&
           llv->slot < caller_locals_for_calls_->size()) {
@@ -689,6 +733,10 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
         SetLocalSlotAndNotify(llv->slot, procs[current_proc_.Index()].locals, hval);
       }
     });
+    if (!stored_new && current_shared_cells_ != nullptr &&
+        llv->slot < current_shared_cells_->size() && (*current_shared_cells_)[llv->slot] != 0u) {
+      NotifyLocalCellChanged((*current_shared_cells_)[llv->slot]);
+    }
     return;
   }
 
@@ -711,9 +759,14 @@ void Kernel::Impl::MarshalDpiOpenArrayOut(const ir::SimDesign& design, StateBuff
         }
         const uint32_t fidx = fit->second;
         const uint32_t handle = obj->fields[fidx].AsHandle();
+        bool stored_new = false;
         write_or_lazy_alloc(handle, [&](uint32_t nh) {
+          stored_new = true;
           SetObjFieldAndNotify(oid.raw, fidx, HvlValue::FromHandle(nh));
         });
+        if (!stored_new) {
+          NotifyObjFieldChanged(oid.raw, fidx);
+        }
       }
     }
   }

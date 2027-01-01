@@ -297,7 +297,7 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
   const std::string ret_name =
       (sep != std::string::npos) ? fn_decl->name.substr(sep + 2u) : fn_decl->name;
   var_rts.insert_or_assign(ret_name, ret_rt);
-  fn_fb.local_val_params.insert_or_assign(ret_name, DefaultInitForType(ret_rt));
+  fn_fb.SetLocalValParam(ret_name, DefaultInitForType(ret_rt));
   for (size_t fi = 0u; fi < fn_decl->args.size(); ++fi) {
     const auto& fa = fn_decl->args[fi];
     const lang::ResolvedType fart = ResolveDataTypeFull(fa.type, fn_opt_sidx);
@@ -305,14 +305,14 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
       return std::nullopt;
     }
     if (eval_args[fi]) {
-      fn_fb.local_val_params.insert_or_assign(
+      fn_fb.SetLocalValParam(
           fa.name, CoerceToField(*eval_args[fi], fart.width, fart.is_signed, fart.four_state));
     } else if (fa.default_value) {
       auto dv = EvalStaticLogic(*fa.default_value, fn_sidx, &fn_fb);
       if (!dv) {
         return std::nullopt;
       }
-      fn_fb.local_val_params.insert_or_assign(
+      fn_fb.SetLocalValParam(
           fa.name, CoerceToField(*dv, fart.width, fart.is_signed, fart.four_state));
     } else {
       return std::nullopt;
@@ -336,7 +336,7 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
       }
       iv = CoerceToField(*r, lrt.width, lrt.is_signed, lrt.four_state);
     }
-    fn_fb.local_val_params.insert_or_assign(lv.name, std::move(iv));
+    fn_fb.SetLocalValParam(lv.name, std::move(iv));
     var_rts.insert_or_assign(lv.name, lrt);
     return true;
   };
@@ -390,7 +390,7 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
         next_v = std::move(*cv);
       }
       const auto& vrt = vrt_it->second;
-      fn_fb.local_val_params.insert_or_assign(
+      fn_fb.SetLocalValParam(
           lid->name, CoerceToField(next_v, vrt.width, vrt.is_signed, vrt.four_state));
       return;
     }
@@ -416,6 +416,7 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
                 b = Bit4::kZero;
               }
               vit->second.SetBit(static_cast<uint32_t>(pos), b);
+              (void)BumpExprMemoContextEpoch();
             }
             return;
           }
@@ -434,7 +435,7 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
         v = it->second;
       }
     }
-    fn_fb.local_val_params = std::move(sv_vals);
+    fn_fb.RestoreLocalValParams(std::move(sv_vals));
     var_rts = std::move(sv_rts);
   };
 
@@ -470,7 +471,7 @@ std::optional<Result<Logic4>> Lowerer::EvalPureConstFuncCall(const lang::CallExp
           } else if constexpr (std::is_same_v<T, lang::ReturnStmt>) {
             if (node.value) {
               if (auto rv = EvalStaticLogic(*node.value, fn_sidx, &fn_fb)) {
-                fn_fb.local_val_params.insert_or_assign(
+                fn_fb.SetLocalValParam(
                     ret_name,
                     CoerceToField(*rv, ret_rt.width, ret_rt.is_signed, ret_rt.four_state));
               } else {

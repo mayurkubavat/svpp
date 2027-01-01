@@ -110,20 +110,24 @@ void Kernel::Impl::ExecImmediateOrDeferredAssert(const ir::SimDesign& design, St
     }
     ++stats.fail_count;
   }
-  RecordAssertionEvent(AssertionEvent{
-      .time = now,
-      .cycle = 0,
-      .scope = node.scope.IsValid() ? node.scope : ActiveScopeId(design),
-      .label = resolved_label,
-      .kind = kstr,
-      .outcome = outcome,
-      .is_concurrent = false,
-      .has_fail_action = has_fail_action,
-      .loc = cur_stmt->loc,
-      .message =
-          ok ? fmt::format("({}) passed", node.cond_text)
-             : fmt::format("({}) failed (evaluated {})", node.cond_text, c.logic.FormatCompactSv()),
-  });
+  if (outcome == AssertionOutcome::kFail || NeedsNonFailAssertionEvent()) {
+    RecordAssertionEvent(AssertionEvent{
+        .time = now,
+        .cycle = 0,
+        .scope = node.scope.IsValid() ? node.scope : ActiveScopeId(design),
+        .label = resolved_label,
+        .kind = kstr,
+        .outcome = outcome,
+        .is_concurrent = false,
+        .has_fail_action = has_fail_action,
+        .loc = cur_stmt->loc,
+        .message =
+            ok ? fmt::format("({}) passed", node.cond_text)
+               : fmt::format("({}) failed (evaluated {})", node.cond_text, c.logic.FormatCompactSv()),
+    });
+  } else {
+    ++dropped_nonfail_assertion_events_;
+  }
   if (ok) {
     if (ctl.pass_nonvacuous_enabled && node.pass_stmt != nullptr) {
       ++stats.pass_action_count;
@@ -184,20 +188,24 @@ void Kernel::Impl::FlushObservedDeferredAsserts(const ir::SimDesign& design, Sta
       }
       ++stats.fail_count;
     }
-    RecordAssertionEvent(AssertionEvent{
-        .time = now,
-        .cycle = 0,
-        .scope = as->scope.IsValid() ? as->scope : e.scope,
-        .label = resolved_label,
-        .kind = kstr,
-        .outcome = outcome,
-        .is_concurrent = false,
-        .has_fail_action = has_fail_action,
-        .loc = e.stmt->loc,
-        .message = e.passed ? fmt::format("({}) passed (deferred #0)", as->cond_text)
-                            : fmt::format("({}) failed (deferred #0, evaluated {})", as->cond_text,
-                                          e.evaluated_text),
-    });
+    if (outcome == AssertionOutcome::kFail || NeedsNonFailAssertionEvent()) {
+      RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = 0,
+          .scope = as->scope.IsValid() ? as->scope : e.scope,
+          .label = resolved_label,
+          .kind = kstr,
+          .outcome = outcome,
+          .is_concurrent = false,
+          .has_fail_action = has_fail_action,
+          .loc = e.stmt->loc,
+          .message = e.passed ? fmt::format("({}) passed (deferred #0)", as->cond_text)
+                              : fmt::format("({}) failed (deferred #0, evaluated {})",
+                                            as->cond_text, e.evaluated_text),
+      });
+    } else {
+      ++dropped_nonfail_assertion_events_;
+    }
     const bool allow_act = e.passed ? ctl.pass_nonvacuous_enabled : ctl.fail_enabled;
     const ir::IrStmt* act = e.passed ? as->pass_stmt.get() : as->fail_stmt.get();
     if (allow_act && act != nullptr) {
@@ -259,20 +267,24 @@ void Kernel::Impl::FlushFinalDeferredAsserts(const ir::SimDesign& design, StateB
       }
       ++stats.fail_count;
     }
-    RecordAssertionEvent(AssertionEvent{
-        .time = now,
-        .cycle = 0,
-        .scope = as->scope.IsValid() ? as->scope : e.scope,
-        .label = resolved_label,
-        .kind = kstr,
-        .outcome = outcome,
-        .is_concurrent = false,
-        .has_fail_action = has_fail_action,
-        .loc = e.stmt->loc,
-        .message = e.passed ? fmt::format("({}) passed (deferred final)", as->cond_text)
-                            : fmt::format("({}) failed (deferred final, evaluated {})",
-                                          as->cond_text, e.evaluated_text),
-    });
+    if (outcome == AssertionOutcome::kFail || NeedsNonFailAssertionEvent()) {
+      RecordAssertionEvent(AssertionEvent{
+          .time = now,
+          .cycle = 0,
+          .scope = as->scope.IsValid() ? as->scope : e.scope,
+          .label = resolved_label,
+          .kind = kstr,
+          .outcome = outcome,
+          .is_concurrent = false,
+          .has_fail_action = has_fail_action,
+          .loc = e.stmt->loc,
+          .message = e.passed ? fmt::format("({}) passed (deferred final)", as->cond_text)
+                              : fmt::format("({}) failed (deferred final, evaluated {})",
+                                            as->cond_text, e.evaluated_text),
+      });
+    } else {
+      ++dropped_nonfail_assertion_events_;
+    }
     const bool allow_act = e.passed ? ctl.pass_nonvacuous_enabled : ctl.fail_enabled;
     const ir::IrStmt* act = e.passed ? as->pass_stmt.get() : as->fail_stmt.get();
     if (allow_act && act != nullptr) {

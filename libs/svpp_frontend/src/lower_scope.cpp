@@ -96,6 +96,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   BuildPackageTypedefIndices();
   RegisterAllClassDefinitions();
   PreRegisterAllCovergroups();
+  InvalidateExprResolveMemo();
 
   // Pass 1: Allocate all scopes, signals, arrays, and backing nets top-down
   // so parent signals exist before child `inout` aliases resolve to them.
@@ -111,6 +112,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   }
   ResolveDeferredInterfacePorts();
   BuildPostPass1Indices();
+  InvalidateExprResolveMemo();
 
   // Compute finest global precision across all elaborated scopes and packages (IEEE §3.14.2.3).
   if (forced_override_timescale_.has_value()) {
@@ -152,6 +154,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
 
   // Pass 1a: Allocate package and compilation-unit variables before lowering any method.
   RegisterGlobalVars(unit_items, tokens);
+  InvalidateExprResolveMemo();
 
   // Pass 1b: Pre-register all `clocking` blocks across all scopes so parent modules,
   // subprograms, and `##N` cycle delays see child interface clocking blocks.
@@ -162,6 +165,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
     RecordLowerError(st.error());
   }
   ClearHierResolutionCaches();
+  InvalidateExprResolveMemo();
 
   // Pass 2: Pre-register all package, class & instance subprogram signatures so
   // mutually recursive, cross-instance, constraint, and coverpoint calls resolve cleanly.
@@ -193,6 +197,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
     }
     RecordLowerError(st.error());
   }
+  InvalidateExprResolveMemo();
 
   // Pass 3: Lower all subprogram bodies.
   if (auto st = LowerAllSubprogramBodies(); !st.has_value()) {
@@ -223,6 +228,7 @@ Result<ir::SimDesign> Lowerer::Run(std::span<const lang::ModuleItem> unit_items,
   }
 
   const size_t first_behavior = design_.processes.size();
+  InvalidateExprResolveMemo();
   // Pass 4: Lower port connections (input/output), continuous assigns,
   // gate primitives, clocking blocks, and procedural processes across all scopes.
   for (size_t sidx = 0; sidx < scopes_.size(); ++sidx) {

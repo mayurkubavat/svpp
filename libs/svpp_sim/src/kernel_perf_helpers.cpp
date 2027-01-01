@@ -12,7 +12,9 @@
 #include <yyjson.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
+#include <memory>
 #include <span>
 #include <string>
 #include <type_traits>
@@ -308,14 +310,58 @@ void GateSwitchEngine::CollectActiveNets(std::vector<uint8_t>& out_mask) const {
   }
 }
 
+ir::StrengthBit GateSwitchEngine::DefaultInitialBitStrength(size_t net_idx) const noexcept {
+  const ir::SimNet& net = design_.nets[net_idx];
+  if (net.kind == NetKind::kSupply0) return {.val = Bit4::kZero, .s0 = 7u, .s1 = 0u};
+  if (net.kind == NetKind::kSupply1) return {.val = Bit4::kOne, .s0 = 0u, .s1 = 7u};
+  if (net.kind == NetKind::kTri0) return {.val = Bit4::kZero, .s0 = 5u, .s1 = 0u};
+  if (net.kind == NetKind::kTri1) return {.val = Bit4::kOne, .s0 = 0u, .s1 = 5u};
+  if (net.kind == NetKind::kTrireg) {
+    ir::StrengthLevel cap_str = ir::StrengthLevel::kMedium;
+    if (const auto mit = net_meta_by_net_.find(static_cast<uint32_t>(net_idx));
+        mit != net_meta_by_net_.end()) {
+      cap_str = net_meta_[mit->second].charge_strength;
+    }
+    const auto cs = static_cast<uint8_t>(cap_str);
+    return {.val = Bit4::kX, .s0 = cs, .s1 = cs};
+  }
+  return ir::StrengthBit::HighZ();
+}
+
+GateSwitchEngine::NetRuntimeState& GateSwitchEngine::EnsureNetState(size_t ni) {
+  if (net_state_[ni] != nullptr) return *net_state_[ni];
+  auto st = std::make_unique<NetRuntimeState>();
+  const ir::SimNet& net = design_.nets[ni];
+  st->driver_strengths.resize(net.drivers.size());
+  for (size_t di = 0u; di < net.drivers.size(); ++di) {
+    st->driver_strengths[di].assign(net.drivers[di].width, ir::StrengthBit::HighZ());
+  }
+  const Logic4 init_v = (net.signal.IsValid() && net.signal.Index() < design_.signals.size())
+                            ? design_.signals[net.signal.Index()].init_val
+                            : Logic4::AllZ(net.width, false);
+  st->last_committed = init_v;
+  st->last_scheduled = init_v;
+  st->resolved.assign(net.width, DefaultInitialBitStrength(ni));
+  if (net.kind == NetKind::kTrireg) {
+    st->trireg_charge.assign(net.width, Bit4::kX);
+    st->trireg_is_cap.assign(net.width, true);
+    st->trireg_decay_gen.assign(net.width, 0u);
+  }
+  NetRuntimeState& ref = *st;
+  net_state_[ni] = std::move(st);
+  ++allocated_net_count_;
+  return ref;
+}
+
 void GateSwitchEngine::SyncBypassedNetDrivers(NetId net_id, const std::vector<Logic4>& drivers) {
-  if (!net_id.IsValid() || net_id.Index() >= driver_strengths_.size() ||
+  if (!net_id.IsValid() || net_id.Index() >= net_state_.size() ||
       net_id.Index() >= design_.nets.size()) {
     return;
   }
   const size_t ni = net_id.Index();
   const ir::SimNet& net = design_.nets[ni];
-  for (size_t di = 0u; di < drivers.size() && di < driver_strengths_[ni].size() &&
+  NetRuntimeState& ns = EnsureNetState(ni);
+  for (size_t di = 0u; di < drivers.size() && di < ns.driver_strengths.size() &&
                        di < net.drivers.size();
        ++di) {
     const uint32_t w = net.drivers[di].width;
@@ -325,7 +371,7 @@ void GateSwitchEngine::SyncBypassedNetDrivers(NetId net_id, const std::vector<Lo
     if (const auto it = driver_meta_by_key_.find(dkey); it != driver_meta_by_key_.end()) {
       str_pair = driver_meta_[it->second].strength;
     }
-    auto& dst = driver_strengths_[ni][di];
+    auto& dst = ns.driver_strengths[di];
     dst.resize(w);
     for (uint32_t b = 0u; b < w; ++b) {
       dst[b] = ir::StrengthBit::FromBit(sized.Bit(b), str_pair);
@@ -333,9 +379,9 @@ void GateSwitchEngine::SyncBypassedNetDrivers(NetId net_id, const std::vector<Lo
   }
   const uint32_t nw = net.width;
   std::vector<ir::StrengthBitAccum> acc(nw);
-  for (size_t di = 0u; di < net.drivers.size() && di < driver_strengths_[ni].size(); ++di) {
+  for (size_t di = 0u; di < net.drivers.size() && di < ns.driver_strengths.size(); ++di) {
     const ir::NetDriverSlot& ds = net.drivers[di];
-    const auto& sbits = driver_strengths_[ni][di];
+    const auto& sbits = ns.driver_strengths[di];
     for (uint32_t b = 0u; b < ds.width && (ds.bit_lsb + b) < nw && b < sbits.size(); ++b) {
       acc[ds.bit_lsb + b].Add(sbits[b]);
     }
@@ -347,14 +393,152 @@ void GateSwitchEngine::SyncBypassedNetDrivers(NetId net_id, const std::vector<Lo
     resolved_sbits[b] = sb;
     resolved_logic.SetBit(b, sb.val);
   }
-  if (ni < net_resolved_.size()) {
-    net_resolved_[ni] = std::move(resolved_sbits);
+  ns.resolved = std::move(resolved_sbits);
+  ns.last_committed = resolved_logic;
+  ns.last_scheduled = std::move(resolved_logic);
+}
+
+size_t Kernel::GateSwitchAllocatedNetCount() const noexcept {
+  return (impl_->gate_switch != nullptr) ? impl_->gate_switch->AllocatedNetCount() : 0u;
+}
+
+void Kernel::Impl::ResetNetFastPathSyncOnRestore() noexcept {
+  std::fill(net_resolved_clean_.begin(), net_resolved_clean_.end(), uint8_t{0u});
+  for (uint8_t& st : net_disjoint_state_) {
+    if (st == 2u) st = 1u;
   }
-  if (ni < net_last_committed_.size()) {
-    net_last_committed_[ni] = resolved_logic;
+}
+
+void Kernel::Impl::InvalidateNetDirectWrite(const ir::SimDesign& design, SignalId sig) noexcept {
+  if (!sig.IsValid() || sig.Index() >= design.signals.size()) return;
+  const NetId bn = design.signals[sig.Index()].backing_net;
+  if (!bn.IsValid()) return;
+  const size_t ni = bn.Index();
+  if (ni < net_resolved_clean_.size()) net_resolved_clean_[ni] = 0u;
+  if (ni < net_disjoint_state_.size() && net_disjoint_state_[ni] == 2u) {
+    net_disjoint_state_[ni] = 1u;
   }
-  if (ni < net_last_scheduled_.size()) {
-    net_last_scheduled_[ni] = std::move(resolved_logic);
+}
+
+void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state,
+                                        NetId net_id, DriverId drv_id, const Logic4& slice_val,
+                                        ProcessId driver) {
+  const size_t ni = net_id.Index();
+  const size_t di = drv_id.Index();
+  const ir::SimNet& net = design.nets[ni];
+  if (di >= net.drivers.size()) return;
+  const ir::NetDriverSlot& slot = net.drivers[di];
+  const bool use_gate_switch = (gate_switch != nullptr &&
+                                (ni >= net_needs_gate_switch_.size() ||
+                                 net_needs_gate_switch_[ni] != 0u));
+  const bool sig_has_gls_or_gs_hook =
+      (gls_timing != nullptr && !in_gls_commit_ &&
+       (net.signal.Index() >= signal_hook_flags_.size() ||
+        (signal_hook_flags_[net.signal.Index()] & kHookGlsOrGateSwitch) != 0u)) ||
+      (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid() &&
+       (net.signal.Index() >= signal_hook_flags_.size() ||
+        (signal_hook_flags_[net.signal.Index()] & kHookGlsOrGateSwitch) != 0u));
+  const bool can_fast_net =
+      !net.resolution_fn.has_value() && !use_gate_switch && xprop_overlay_ == nullptr &&
+      !sig_has_gls_or_gs_hook &&
+      (proc_assigns.empty() || in_proc_assign_commit_ || !proc_assigns.contains(net.signal.raw));
+
+  Logic4 resized_buf;
+  const Logic4* new_ptr = &slice_val;
+  if (slice_val.Width() != slot.width) {
+    resized_buf = ResizeForAssign(slice_val, slot.width, false);
+    new_ptr = &resized_buf;
+  }
+  if (can_fast_net && ni < net_resolved_clean_.size() && net_resolved_clean_[ni] != 0u &&
+      *new_ptr == net_drivers[ni][di]) {
+    return;
+  }
+  net_drivers[ni][di] = (new_ptr == &resized_buf)
+                            ? std::move(resized_buf)
+                            : (slice_val.IsSigned() ? slice_val.Resize(slot.width, false)
+                                                    : slice_val);
+
+  const auto nr_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
+                                            : std::chrono::steady_clock::time_point{};
+  auto finish_net_resolve = [&]() noexcept {
+    if (phase_profile_enabled_) [[unlikely]] {
+      phase_stats_.active_net_resolve_ns += static_cast<uint64_t>(
+          std::chrono::duration_cast<std::chrono::nanoseconds>(
+              std::chrono::steady_clock::now() - nr_t0)
+              .count());
+      ++phase_stats_.active_net_resolve_calls;
+    }
+  };
+  if (net.resolution_fn.has_value()) {
+    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+    const Logic4 resolved = ResolveUserNettype(design, state, net, net_drivers[ni], cur_now);
+    finish_net_resolve();
+    in_net_commit_ = true;
+    CommitSignalWrite(design, state, net.signal, resolved, driver);
+    return;
+  }
+  if (net.is_real) {
+    finish_net_resolve();
+    in_net_commit_ = true;
+    CommitSignalWrite(design, state, net.signal, net_drivers[ni][di], driver);
+    if (can_fast_net && net.drivers.size() == 1u && ni < net_resolved_clean_.size()) {
+      net_resolved_clean_[ni] = 1u;
+    }
+    return;
+  }
+  if (use_gate_switch) {
+    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
+    OnGateSwitchNetDriverWrite(state, net_id, drv_id, slice_val, driver, cur_now);
+    finish_net_resolve();
+    return;
+  }
+  if (net.drivers.size() == 1u && slot.bit_lsb == 0u && slot.width == net.width &&
+      net.kind == NetKind::kWire) {
+    finish_net_resolve();
+    in_net_commit_ = true;
+    CommitSignalWrite(design, state, net.signal, net_drivers[ni][0], driver);
+    if (can_fast_net && ni < net_resolved_clean_.size()) net_resolved_clean_[ni] = 1u;
+    return;
+  }
+  if (can_fast_net && ni < net_disjoint_state_.size() && net_disjoint_state_[ni] == 2u) {
+    const ir::SimSignal& meta = design.signals[net.signal.Index()];
+    const Logic4& drv_val = net_drivers[ni][di];
+    if (!meta.four_state && !drv_val.IsKnown()) {
+      WarnTwoStateXLoss(design, meta.full_path, net.signal, std::nullopt, drv_val,
+                        owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
+    }
+    Logic4 prev, cur;
+    const auto changed =
+        state.DepositSliceWithChange(net.signal, slot.bit_lsb, slot.width, drv_val, prev, cur);
+    if (ni < net_resolved_clean_.size()) net_resolved_clean_[ni] = 1u;
+    finish_net_resolve();
+    if (changed.has_value() && *changed) OnSignalChanged(net.signal, prev, cur, driver);
+    return;
+  }
+  std::vector<Logic4> full_drivers;
+  full_drivers.reserve(net.drivers.size());
+  for (size_t i = 0u; i < net.drivers.size(); ++i) {
+    const ir::NetDriverSlot& ds = net.drivers[i];
+    if (ds.bit_lsb == 0u && ds.width == net.width) {
+      full_drivers.push_back(net_drivers[ni][i]);
+    } else {
+      Logic4 padded = Logic4::AllZ(net.width, false);
+      const Logic4& dv = net_drivers[ni][i];
+      for (uint32_t b = 0u; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
+        padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+      }
+      full_drivers.push_back(std::move(padded));
+    }
+  }
+  const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
+  finish_net_resolve();
+  in_net_commit_ = true;
+  CommitSignalWrite(design, state, net.signal, resolved, driver);
+  if (can_fast_net) {
+    if (ni < net_resolved_clean_.size()) net_resolved_clean_[ni] = 1u;
+    if (ni < net_disjoint_state_.size() && net_disjoint_state_[ni] == 1u) {
+      net_disjoint_state_[ni] = 2u;
+    }
   }
 }
 

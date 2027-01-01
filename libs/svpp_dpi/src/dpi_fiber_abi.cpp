@@ -458,6 +458,11 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
       continue;
     }
     if (!meta.dpi_fixed_dims.empty()) {
+      if (av.is_open_array && av.open_array.has_flat_buf && av.open_array.flat_byte_size > 0u &&
+          !av.open_array.flat_buf.empty()) {
+        abi.PushGpr(reinterpret_cast<uintptr_t>(args[i].open_array.flat_buf.data()), sizeof(void*));
+        continue;
+      }
       MarshalFixedArrayToC(meta, av.open_array, storage[i].raw_buf, storage[i].str_arena);
       if (storage[i].raw_buf.empty()) {
         return std::unexpected(Error::Make(
@@ -691,6 +696,7 @@ Result<sim::DpiArgVal> InvokeNativeDpiImport(void* sym, const ir::SimSubprogram&
       continue;
     }
     if (!meta.dpi_fixed_dims.empty()) {
+      if (args[i].is_open_array && args[i].open_array.has_flat_buf) continue;
       args[i].is_open_array = true;
       UnmarshalCToFixedArray(meta, storage[i].raw_buf.data(), storage[i].raw_buf.size(),
                              args[i].open_array);

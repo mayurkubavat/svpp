@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
 #include <unordered_map>
@@ -67,6 +68,9 @@ class GateSwitchEngine {
   /// Seeds a previously bypassed net's driver strength vectors from @p drivers when dynamic VPI
   /// mutation activates gate/switch handling for that net.
   void SyncBypassedNetDrivers(NetId net_id, const std::vector<Logic4>& drivers);
+
+  /// Returns the number of nets whose per-net strength/resolved state has been lazily allocated.
+  [[nodiscard]] size_t AllocatedNetCount() const noexcept { return allocated_net_count_; }
 
   // Live VPI delay reflection & mutation (IEEE 1800-2023 §38.17 / §38.28).
   struct PrimitiveDelayView {
@@ -138,7 +142,19 @@ class GateSwitchEngine {
     std::vector<NetKind> alias_net_kind;
   };
 
+  struct NetRuntimeState {
+    std::vector<std::vector<ir::StrengthBit>> driver_strengths;
+    std::vector<ir::StrengthBit> resolved;
+    Logic4 last_committed;
+    Logic4 last_scheduled;
+    std::vector<Bit4> trireg_charge;
+    std::vector<bool> trireg_is_cap;
+    std::vector<uint64_t> trireg_decay_gen;
+  };
+
   void BuildTopology();
+  [[nodiscard]] NetRuntimeState& EnsureNetState(size_t net_idx);
+  [[nodiscard]] ir::StrengthBit DefaultInitialBitStrength(size_t net_idx) const noexcept;
   void ApplyDriverStrength(StateBuffer& state, NetId net_id, DriverId drv_id,
                            const std::vector<ir::StrengthBit>& sbits, ProcessId driver,
                            uint64_t now);
@@ -176,15 +192,9 @@ class GateSwitchEngine {
   std::vector<ir::DelayTuple> switch_delays_;
   std::vector<double> switch_scales_;
 
-  // Per-net driver strengths & resolved strengths.
-  std::vector<std::vector<std::vector<ir::StrengthBit>>> driver_strengths_;
-  std::vector<std::vector<ir::StrengthBit>> net_resolved_;
-  std::vector<Logic4> net_last_committed_;
-
-  // Capacitive `trireg` state & decay timers.
-  std::vector<std::vector<Bit4>> trireg_charge_;
-  std::vector<std::vector<bool>> trireg_is_cap_;
-  std::vector<std::vector<uint64_t>> trireg_decay_gen_;
+  // Lazily allocated per-net driver strengths, resolved strengths & `trireg` state.
+  std::vector<std::unique_ptr<NetRuntimeState>> net_state_;
+  size_t allocated_net_count_ = 0u;
 
   // Bidirectional switch & alias connected components.
   std::vector<SwitchComponent> components_;
@@ -204,7 +214,6 @@ class GateSwitchEngine {
   std::unordered_map<uint32_t, uint64_t> direct_write_gen_;
   std::unordered_map<uint32_t, Logic4> direct_last_scheduled_;
   std::vector<uint64_t> net_commit_gen_;
-  std::vector<Logic4> net_last_scheduled_;
 
   // Scheduled future events on the time wheel.
   std::map<uint64_t, std::vector<PendingDriverWrite>> pending_drv_writes_;

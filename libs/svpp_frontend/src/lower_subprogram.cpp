@@ -726,10 +726,7 @@ Status Lowerer::LowerAllSubprogramBodies() {
                                      .local_static_types = fb.static_types,
                                      .local_val_params = fb.local_val_params});
         }
-        fb.EraseLocalParam(lv.name);
-        fb.slot_by_name.erase(lv.name), fb.type_by_name.erase(lv.name), fb.static_arrays.erase(lv.name);
-        fb.static_signals.insert_or_assign(lv.name, ssid), fb.static_types.insert_or_assign(lv.name, lrt);
-        fb.static_sig_unpacked_dims[ssid.raw] = s_udims;
+        fb.BindStaticSignal(lv.name, ssid, lrt, s_udims);
       } else {
         const uint32_t slot = AddBlockLocalSlot(
             fb, lv, lrt, total_udims(lv.type, lv.unpacked_dims, lrt), ps.scope_idx);

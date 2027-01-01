@@ -31,6 +31,22 @@ namespace svpp::frontend::detail {
 
 struct UnitDirectiveInfo;
 
+/// Returns the thread-local lowering context mutation epoch used to invalidate `expr_resolve_memo_`.
+[[nodiscard]] inline uint64_t& ExprMemoContextEpochSlot() noexcept {
+  static thread_local uint64_t epoch = 1u;
+  return epoch;
+}
+
+/// Reads the current thread-local lowering context mutation epoch.
+[[nodiscard]] inline uint64_t CurrentExprMemoContextEpoch() noexcept {
+  return ExprMemoContextEpochSlot();
+}
+
+/// Monotonically advances the thread-local lowering context mutation epoch.
+inline uint64_t BumpExprMemoContextEpoch() noexcept {
+  return ++ExprMemoContextEpochSlot();
+}
+
 /// Resolves compile-time class `localparam`/`parameter` constants before lowering.
 Status ResolveClassConstants(lang::CompilationUnit& unit, std::span<const lang::Token> tokens);
 
@@ -349,6 +365,7 @@ struct LocalFrameBuilder {
   const lang::SubprogramDecl* subprogram = nullptr;
   bool assignment_forbidden = false;
   bool inside_fork = false;
+  uint64_t frame_id = BumpExprMemoContextEpoch();
   std::vector<ir::LocalSlotMeta>* slots = nullptr;
   std::unordered_map<std::string, uint32_t> slot_by_name;
   std::unordered_map<std::string, lang::ResolvedType> type_by_name;
@@ -376,6 +393,7 @@ struct LocalFrameBuilder {
 
   /// Removes any shadowed `localparam` binding for @p name from this frame.
   void EraseLocalParam(std::string_view name) {
+    (void)BumpExprMemoContextEpoch();
     const std::string key(name);
     local_val_params.erase(key);
     local_real_params.erase(key);
@@ -383,11 +401,94 @@ struct LocalFrameBuilder {
     local_array_params.erase(key);
   }
 
+  /// Removes all local slot, static, and localparam bindings for @p name.
+  void EraseAllLocalBindings(const std::string& name) {
+    (void)BumpExprMemoContextEpoch();
+    slot_by_name.erase(name);
+    type_by_name.erase(name);
+    static_signals.erase(name);
+    static_types.erase(name);
+    static_arrays.erase(name);
+    local_val_params.erase(name);
+    local_real_params.erase(name);
+    local_str_params.erase(name);
+    local_array_params.erase(name);
+  }
+
+  void SetLocalValParam(const std::string& name, Logic4 val) {
+    (void)BumpExprMemoContextEpoch();
+    local_val_params.insert_or_assign(name, std::move(val));
+  }
+
+  void SetLocalRealParam(const std::string& name, double val) {
+    (void)BumpExprMemoContextEpoch();
+    local_real_params.insert_or_assign(name, val);
+  }
+
+  void SetLocalStrParam(const std::string& name, std::string val) {
+    (void)BumpExprMemoContextEpoch();
+    local_str_params.insert_or_assign(name, std::move(val));
+  }
+
+  void SetLocalArrayParam(const std::string& name, ClassConstArrayParam val) {
+    (void)BumpExprMemoContextEpoch();
+    local_array_params.insert_or_assign(name, std::move(val));
+  }
+
+  void RestoreLocalValParams(std::unordered_map<std::string, Logic4>&& prev) {
+    (void)BumpExprMemoContextEpoch();
+    local_val_params = std::move(prev);
+  }
+
+  void EraseStaticArray(const std::string& name) {
+    (void)BumpExprMemoContextEpoch();
+    static_arrays.erase(name);
+  }
+
+  void BindStaticArray(const std::string& name, ArrayId id, lang::ResolvedType type) {
+    (void)BumpExprMemoContextEpoch();
+    slot_by_name.erase(name);
+    type_by_name.erase(name);
+    static_signals.erase(name);
+    static_arrays.insert_or_assign(name, id);
+    static_types.insert_or_assign(name, std::move(type));
+  }
+
+  void BindStaticSignal(const std::string& name, SignalId ssid, const lang::ResolvedType& type,
+                        std::optional<uint32_t> udims = std::nullopt) {
+    EraseLocalParam(name);
+    slot_by_name.erase(name);
+    type_by_name.erase(name);
+    static_arrays.erase(name);
+    static_signals.insert_or_assign(name, ssid);
+    static_types.insert_or_assign(name, type);
+    if (udims.has_value()) {
+      static_sig_unpacked_dims[ssid.raw] = *udims;
+    }
+  }
+
+  void InsertStaticSignal(const std::pair<const std::string, SignalId>& entry) {
+    (void)BumpExprMemoContextEpoch();
+    static_signals.insert(entry);
+  }
+
+  void SetSlotUnpackedDims(uint32_t slot, uint32_t udims) {
+    (void)BumpExprMemoContextEpoch();
+    slot_unpacked_dims[slot] = udims;
+  }
+
+  void SetSlotMeta(uint32_t slot, uint32_t udims, const lang::DataType* ast_dt) {
+    (void)BumpExprMemoContextEpoch();
+    slot_unpacked_dims[slot] = udims;
+    slot_ast_types[slot] = ast_dt;
+  }
+
   /// Appends a local slot to `slots` and records its name/type bindings.
   uint32_t AddSlot(std::string name, const lang::ResolvedType& rt, Logic4 init,
                    ir::HvlKind hk = ir::HvlKind::kNone, ClassId cid = ClassId::Invalid(),
                    std::optional<uint32_t> enum_id = std::nullopt,
                    std::optional<uint32_t> covergroup_id = std::nullopt) {
+    (void)BumpExprMemoContextEpoch();
     const auto idx = static_cast<uint32_t>(slots->size());
     slots->push_back(ir::LocalSlotMeta{
         .name = name,
@@ -553,11 +654,17 @@ class ScopedValue {
                                         std::is_nothrow_move_assignable_v<T>)
       : slot_(slot), prev_(std::move(slot)) {
     slot_ = std::move(next);
+    (void)BumpExprMemoContextEpoch();
   }
   /// Saves a copy of `slot` without modifying it, restoring the snapshot on destruction.
   explicit ScopedValue(T& slot) noexcept(std::is_nothrow_copy_constructible_v<T>)
-      : slot_(slot), prev_(slot) {}
-  ~ScopedValue() noexcept(std::is_nothrow_move_assignable_v<T>) { slot_ = std::move(prev_); }
+      : slot_(slot), prev_(slot) {
+    (void)BumpExprMemoContextEpoch();
+  }
+  ~ScopedValue() noexcept(std::is_nothrow_move_assignable_v<T>) {
+    slot_ = std::move(prev_);
+    (void)BumpExprMemoContextEpoch();
+  }
   ScopedValue(const ScopedValue&) = delete;
   ScopedValue& operator=(const ScopedValue&) = delete;
   ScopedValue(ScopedValue&&) = delete;
@@ -576,10 +683,12 @@ class ScopedGenCtx {
       : ctx_slot_(ctx_slot), scope_slot_(scope_slot), prev_ctx_(ctx_slot), prev_scope_(scope_slot) {
     ctx_slot_ = next_ctx;
     scope_slot_ = (next_ctx != nullptr) ? next_scope : std::nullopt;
+    (void)BumpExprMemoContextEpoch();
   }
   ~ScopedGenCtx() noexcept {
     ctx_slot_ = prev_ctx_;
     scope_slot_ = prev_scope_;
+    (void)BumpExprMemoContextEpoch();
   }
   ScopedGenCtx(const ScopedGenCtx&) = delete;
   ScopedGenCtx& operator=(const ScopedGenCtx&) = delete;
@@ -961,10 +1070,12 @@ class ScopedScopeState {
       owned_imps_.insert(owned_imps_.end(), add_imports.begin(), add_imports.end());
       imp_slot_ = &owned_imps_;
     }
+    (void)BumpExprMemoContextEpoch();
   }
   ~ScopedScopeState() {
     imp_slot_ = prev_imp_;
     td_slot_ = std::move(prev_tds_);
+    (void)BumpExprMemoContextEpoch();
   }
   ScopedScopeState(const ScopedScopeState&) = delete;
   ScopedScopeState& operator=(const ScopedScopeState&) = delete;

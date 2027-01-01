@@ -256,6 +256,20 @@ class StateBuffer {
   [[nodiscard]] Result<bool> DepositWithChange(SignalId id, const Logic4& value, Logic4& prev_eff,
                                                Logic4& new_eff);
 
+  /// @brief Deposits a driven bit-slice into `[slice_lsb, slice_lsb + slice_width)` of @p id
+  ///        in place with zero temporary heap allocation, capturing prior/updated full effective
+  ///        values only when the force-blended effective value changes.
+  /// @param id Target packed signal identifier.
+  /// @param slice_lsb Zero-based least-significant bit offset within @p id.
+  /// @param slice_width Number of bits in the slice to update.
+  /// @param slice_val Driven slice value (bit 0 maps to @p slice_lsb).
+  /// @param prev_eff Output receiving the previous effective value when the call returns true.
+  /// @param new_eff Output receiving the updated effective value when the call returns true.
+  /// @return True if the force-blended effective value changed, or an error on invalid @p id.
+  [[nodiscard]] Result<bool> DepositSliceWithChange(SignalId id, uint32_t slice_lsb,
+                                                    uint32_t slice_width, const Logic4& slice_val,
+                                                    Logic4& prev_eff, Logic4& new_eff);
+
   /// @brief Applies a procedural `force` override on @p id.
   /// @param id Target packed signal identifier.
   /// @param value Forced value to apply across all bits of @p id.

@@ -408,6 +408,16 @@ class PhaseHook {
   /// @param decision Structured branch decision metadata.
   virtual void OnBranchDecision(const BranchDecision& decision) { (void)decision; }
 
+  /// @brief Returns true iff this hook consumes `OnAssertionEvent` callbacks.
+  ///
+  /// Defaults to `true` for backward compatibility so existing `PhaseHook` subclasses continue
+  /// receiving assertion events unchanged. Hooks that do not consume assertion events can override
+  /// this to return `false` so `Kernel` skips `AssertionEvent` construction and dispatch when not
+  /// otherwise required; forwarding adapters delegate to their chained hook.
+  ///
+  /// @return True when `Kernel` should dispatch `OnAssertionEvent` callbacks to this hook.
+  [[nodiscard]] virtual bool WantsAssertionEvents() const noexcept { return true; }
+
   /// @brief Returns true iff this hook consumes vacuous concurrent assertion events
   ///        (`AssertionOutcome::kVacuous`) even when `+svpp_trace_vacuous_asserts` is unset.
   ///
@@ -520,6 +530,11 @@ struct DpiOpenArrayData {
   bool elem_signed = true;             ///< Element signedness.
   bool elem_four_state = false;        ///< True if elements use 4-state `logic` representation.
   ir::DpiTypeKind elem_dpi_type = ir::DpiTypeKind::kInt32;  ///< DPI-C element type category.
+  std::vector<uint64_t> flat_buf;  ///< 8-byte-aligned contiguous C-ABI fixed-array fast buffer.
+  size_t flat_byte_size = 0;       ///< Valid C-ABI byte count inside `flat_buf`.
+  size_t flat_elem_count = 0;      ///< Total row-major element count encoded in `flat_buf`.
+  size_t flat_elem_stride = 0;     ///< Per-element C-ABI byte stride inside `flat_buf`.
+  bool has_flat_buf = false;       ///< True when `flat_buf` holds active fixed-array payload.
 };
 
 /// @brief Value marshaled across the `svpp_sim` <-> `svpp_dpi` runtime boundary.
@@ -1075,6 +1090,10 @@ class Kernel {
   /// @brief Returns the number of gate/switch primitives eligible for VPI delay reflection.
   /// @return Primitive count.
   [[nodiscard]] size_t GateSwitchPrimitiveCount() const noexcept;
+
+  /// @brief Returns the number of nets with lazily allocated per-net gate/switch strength state.
+  /// @return Count of allocated per-net runtime states (`0` when gate/switch engine is inactive).
+  [[nodiscard]] size_t GateSwitchAllocatedNetCount() const noexcept;
 
   /// @brief Reads the active delay tuple and tick scale for gate/switch primitive @p idx.
   /// @param idx Zero-based primitive index.

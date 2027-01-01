@@ -192,3 +192,100 @@ int c_vpi_probe_and_bump(const char* sig_path, int delta) {
   vpi_printf("VPI_FROM_SV_LIB %s=%d\n", sig_path, (int)val.value.integer);
   return (int)val.value.integer;
 }
+
+int c_fixed_byte_ops(const int8_t in_b[4], int8_t out_b[4], int8_t io_b[4],
+                     const uint8_t in_ub[2], uint8_t out_ub[2]) {
+  int sum = 0;
+  for (int i = 0; i < 4; ++i) {
+    sum += (int)in_b[i];
+    out_b[i] = (int8_t)(-in_b[i]);
+    io_b[i] = (int8_t)(io_b[i] + in_b[i]);
+  }
+  out_ub[0] = (uint8_t)(in_ub[0] + 5u);
+  out_ub[1] = (uint8_t)(in_ub[1] - 10u);
+  return sum;
+}
+
+int c_fixed_short_long_ops(const int16_t in_s[3], int16_t out_s[3], int16_t io_s[3],
+                           const int64_t in_l[2], int64_t out_l[2], int64_t io_l[2]) {
+  int sum = 0;
+  for (int i = 0; i < 3; ++i) {
+    sum += (int)in_s[i];
+    out_s[i] = (int16_t)(in_s[i] * 2);
+    io_s[i] = (int16_t)(io_s[i] - in_s[i]);
+  }
+  for (int i = 0; i < 2; ++i) {
+    out_l[i] = in_l[i] ^ (int64_t)0x0102030405060708LL;
+    io_l[i] = io_l[i] + in_l[i];
+  }
+  return sum;
+}
+
+void c_fixed_bitvec_ops(const svBitVecVal in64[2][2], svBitVecVal out64[2][2],
+                        svBitVecVal io128[2][4]) {
+  for (int i = 0; i < 2; ++i) {
+    out64[i][0] = in64[i][0] ^ 0xA5A5A5A5u;
+    out64[i][1] = in64[i][1] ^ 0x5A5A5A5Au;
+  }
+  for (int i = 0; i < 2; ++i) {
+    io128[i][0] += 1u;
+    io128[i][1] ^= 0x00FF00FFu;
+    io128[i][2] ^= 0xFF00FF00u;
+    io128[i][3] += 0x10u;
+  }
+}
+
+int c_fixed_logic32_ops(const svLogicVecVal in_lv[3], svLogicVecVal out_lv[3],
+                        svLogicVecVal io_lv[3]) {
+  int xz_ok = 1;
+  /* Expect in_lv[0] = 32'h1234_5678 (known) */
+  xz_ok &= (in_lv[0].aval == 0x12345678u && in_lv[0].bval == 0u);
+  /* Expect in_lv[1] = 32'hXXXX_ZZZZ -> upper 16 X (a=1,b=1), lower 16 Z (a=0,b=1) */
+  xz_ok &= (in_lv[1].aval == 0xFFFF0000u && in_lv[1].bval == 0xFFFFFFFFu);
+  /* Expect in_lv[2] = 32'hA5A5_00XX -> low 8 X (a=1,b=1) */
+  xz_ok &= (in_lv[2].aval == 0xA5A500FFu && in_lv[2].bval == 0x000000FFu);
+
+  out_lv[0].aval = 0xCAFEBABEu;
+  out_lv[0].bval = 0u;
+  out_lv[1].aval = 0x0000FFFFu; /* upper 16 Z, lower 16 X */
+  out_lv[1].bval = 0xFFFFFFFFu;
+  out_lv[2].aval = 0x55AA00FFu; /* low 8 X, rest known */
+  out_lv[2].bval = 0x000000FFu;
+
+  /* Swap upper/lower 16-bit halves of io_lv[0] preserving X/Z planes */
+  io_lv[0].aval = (io_lv[0].aval >> 16) | (io_lv[0].aval << 16);
+  io_lv[0].bval = (io_lv[0].bval >> 16) | (io_lv[0].bval << 16);
+  io_lv[1].aval = in_lv[0].aval;
+  io_lv[1].bval = in_lv[0].bval;
+  io_lv[2].aval = 0x00000000u; /* all Z */
+  io_lv[2].bval = 0xFFFFFFFFu;
+  return xz_ok;
+}
+
+double c_fixed_real_ops(const double in_r[3], double out_r[3], double io_r[3]) {
+  double acc = 0.0;
+  for (int i = 0; i < 3; ++i) {
+    acc += in_r[i];
+    out_r[i] = in_r[i] * 2.5;
+    io_r[i] = io_r[i] + 1.25;
+  }
+  return acc;
+}
+
+int c_fixed_mat2x4_ops(const int in_m[2][4], int out_m[2][4], int io_m[2][4]) {
+  int sum = 0;
+  for (int r = 0; r < 2; ++r) {
+    for (int c = 0; c < 4; ++c) {
+      sum += in_m[r][c];
+      out_m[r][c] = (r + 1) * 100 + c + 1;
+      io_m[r][c] = io_m[r][c] + in_m[r][c];
+    }
+  }
+  return sum;
+}
+
+void c_fixed_wakeup_write(int out_arr[4], int base) {
+  for (int i = 0; i < 4; ++i) {
+    out_arr[i] = base + i * 10;
+  }
+}

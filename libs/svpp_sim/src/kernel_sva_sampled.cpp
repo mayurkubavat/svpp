@@ -227,7 +227,7 @@ void Kernel::Impl::ExecSvaActionStmtMut(const ir::SimDesign& design, StateBuffer
 }
 
 void Kernel::Impl::RecordAssertionEvent(AssertionEvent ev) {
-  if (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr) {
+  if (HookWantsAssertionEvents()) {
     owner_kernel_->hook_->OnAssertionEvent(ev);
   }
   PushAssertionEventBounded(std::move(ev));

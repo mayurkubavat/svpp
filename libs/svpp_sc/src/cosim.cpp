@@ -292,6 +292,8 @@ Result<CosimReport> CosimCoordinator::Run(sim::RunOptions options) {
       });
     }
 
+    [[nodiscard]] bool WantsAssertionEvents() const noexcept override { return false; }
+
     void OnValueChange(uint64_t time, uint32_t delta, SignalId sig, const Logic4& value,
                        ProcessId driver) override {
       NoteDelta(time, delta);

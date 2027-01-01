@@ -194,6 +194,18 @@ class FstRecorder final : public sim::PhaseHook {
   /// @param decision Branch decision metadata.
   void OnBranchDecision(const sim::BranchDecision& decision) override;
 
+  /// @brief Reports whether the optional chained hook requests assertion events.
+  /// @return True iff `chained_` is attached and wants assertion events; `false` otherwise.
+  [[nodiscard]] bool WantsAssertionEvents() const noexcept override {
+    return chained_ != nullptr && chained_->WantsAssertionEvents();
+  }
+
+  /// @brief Reports whether the optional chained hook requests vacuous assertion events.
+  /// @return True iff `chained_` is attached and wants vacuous assertion events; `false` otherwise.
+  [[nodiscard]] bool WantsVacuousAssertionEvents() const noexcept override {
+    return chained_ != nullptr && chained_->WantsVacuousAssertionEvents();
+  }
+
   /// @brief Forwards an SVA assertion event to `chained_`.
   /// @param event Assertion event.
   void OnAssertionEvent(const sim::AssertionEvent& event) override;

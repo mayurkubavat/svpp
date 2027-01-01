@@ -143,8 +143,8 @@ ClassId Lowerer::ResolveClassBaseRef(const lang::ClassBaseRef& ref, std::optiona
   return ClassId::Invalid();
 }
 
-const ir::SimClassDef* Lowerer::ResolveExprClassDef(const lang::Expr& e, std::optional<size_t> sidx,
-                                                    const LocalFrameBuilder* fb) const {
+const ir::SimClassDef* Lowerer::ResolveExprClassDefUncached(
+    const lang::Expr& e, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
   auto cls_by_id = [&](ClassId cid) -> const ir::SimClassDef* {
     return (cid.IsValid() && cid.Index() < design_.classes.size()) ? &design_.classes[cid.Index()]
                                                                    : nullptr;

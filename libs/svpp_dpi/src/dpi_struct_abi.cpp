@@ -11,6 +11,7 @@
 // =============================================================================
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -215,15 +216,41 @@ void WriteLeafToC(ir::DpiTypeKind kind, uint32_t width, bool is_signed, const Lo
       break;
     }
     case ir::DpiTypeKind::kBitVec: {
-      const auto vec = Logic4ToSvBitVec(slice.Resize(width, is_signed));
-      const size_t nb = vec.size() * sizeof(svBitVecVal);
-      if (nb <= dst_cap) std::memcpy(dst, vec.data(), nb);
+      const uint32_t eff_w = std::max<uint32_t>(1u, width);
+      const size_t nw = WordCount(eff_w);
+      const size_t nb = nw * sizeof(svBitVecVal);
+      if (nb > dst_cap) break;
+      const uint32_t top_m = TopWordMask(eff_w);
+      auto emit = [&](const Logic4& lv) noexcept {
+        const auto vw = lv.ValWords();
+        const auto xw = lv.XzWords();
+        for (size_t w = 0u; w < nw; ++w) {
+          uint32_t word = (w < vw.size()) ? (vw[w] & ~xw[w]) : 0u;
+          if (w + 1u == nw) word &= top_m;
+          std::memcpy(dst + w * sizeof(svBitVecVal), &word, sizeof(svBitVecVal));
+        }
+      };
+      if (slice.Width() == eff_w) emit(slice); else emit(slice.Resize(eff_w, is_signed));
       break;
     }
     case ir::DpiTypeKind::kLogicVec: {
-      const auto vec = Logic4ToSvLogicVec(slice.Resize(width, is_signed));
-      const size_t nb = vec.size() * sizeof(svLogicVecVal);
-      if (nb <= dst_cap) std::memcpy(dst, vec.data(), nb);
+      const uint32_t eff_w = std::max<uint32_t>(1u, width);
+      const size_t nw = WordCount(eff_w);
+      const size_t nb = nw * sizeof(svLogicVecVal);
+      if (nb > dst_cap) break;
+      const uint32_t top_m = TopWordMask(eff_w);
+      auto emit = [&](const Logic4& lv) noexcept {
+        const auto vw = lv.ValWords();
+        const auto xw = lv.XzWords();
+        for (size_t w = 0u; w < nw; ++w) {
+          uint32_t val_w = (w < vw.size()) ? vw[w] : 0u;
+          uint32_t xz_w = (w < xw.size()) ? xw[w] : 0u;
+          if (w + 1u == nw) { val_w &= top_m; xz_w &= top_m; }
+          const svLogicVecVal word{.aval = val_w ^ xz_w, .bval = xz_w};
+          std::memcpy(dst + w * sizeof(svLogicVecVal), &word, sizeof(svLogicVecVal));
+        }
+      };
+      if (slice.Width() == eff_w) emit(slice); else emit(slice.Resize(eff_w, is_signed));
       break;
     }
     case ir::DpiTypeKind::kUnpackedStruct:
@@ -303,19 +330,55 @@ void ReadLeafFromC(ir::DpiTypeKind kind, uint32_t width, bool is_signed, const u
       break;
     }
     case ir::DpiTypeKind::kBitVec: {
-      const size_t nw = std::max<size_t>(1u, (static_cast<size_t>(width) + 31u) / 32u);
-      std::vector<svBitVecVal> tmp(nw, 0u);
+      const uint32_t eff_w = std::max<uint32_t>(1u, width);
+      const size_t nw = WordCount(eff_w);
       const size_t nb = nw * sizeof(svBitVecVal);
-      if (nb <= src_cap) std::memcpy(tmp.data(), src, nb);
-      out_slice = SvBitVecToLogic4(tmp.data(), width, is_signed);
+      if (nb > src_cap) {
+        out_slice = Logic4::Zero(eff_w, is_signed);
+      } else if (nw == 1u) {
+        uint32_t w0 = 0u;
+        std::memcpy(&w0, src, sizeof(w0));
+        out_slice = Logic4::FromWordPair(eff_w, is_signed, w0, 0u);
+      } else if (nw <= 4u) {
+        std::array<uint32_t, 4> vw{}, xw{};
+        std::memcpy(vw.data(), src, nb);
+        out_slice = Logic4::FromPlanesSpan(eff_w, is_signed, {vw.data(), nw}, {xw.data(), nw});
+      } else {
+        std::vector<uint32_t> vw(nw, 0u), xw(nw, 0u);
+        std::memcpy(vw.data(), src, nb);
+        out_slice = Logic4::FromPlanes(eff_w, is_signed, std::move(vw), std::move(xw));
+      }
       break;
     }
     case ir::DpiTypeKind::kLogicVec: {
-      const size_t nw = std::max<size_t>(1u, (static_cast<size_t>(width) + 31u) / 32u);
-      std::vector<svLogicVecVal> tmp(nw, svLogicVecVal{.aval = 0u, .bval = 0u});
+      const uint32_t eff_w = std::max<uint32_t>(1u, width);
+      const size_t nw = WordCount(eff_w);
       const size_t nb = nw * sizeof(svLogicVecVal);
-      if (nb <= src_cap) std::memcpy(tmp.data(), src, nb);
-      out_slice = SvLogicVecToLogic4(tmp.data(), width, is_signed);
+      if (nb > src_cap) {
+        out_slice = Logic4::Zero(eff_w, is_signed);
+      } else if (nw == 1u) {
+        svLogicVecVal w0{.aval = 0u, .bval = 0u};
+        std::memcpy(&w0, src, sizeof(w0));
+        out_slice = Logic4::FromWordPair(eff_w, is_signed, w0.aval ^ w0.bval, w0.bval);
+      } else if (nw <= 4u) {
+        std::array<uint32_t, 4> vw{}, xw{};
+        for (size_t w = 0u; w < nw; ++w) {
+          svLogicVecVal lw{.aval = 0u, .bval = 0u};
+          std::memcpy(&lw, src + w * sizeof(svLogicVecVal), sizeof(lw));
+          vw[w] = lw.aval ^ lw.bval;
+          xw[w] = lw.bval;
+        }
+        out_slice = Logic4::FromPlanesSpan(eff_w, is_signed, {vw.data(), nw}, {xw.data(), nw});
+      } else {
+        std::vector<uint32_t> vw(nw, 0u), xw(nw, 0u);
+        for (size_t w = 0u; w < nw; ++w) {
+          svLogicVecVal lw{.aval = 0u, .bval = 0u};
+          std::memcpy(&lw, src + w * sizeof(svLogicVecVal), sizeof(lw));
+          vw[w] = lw.aval ^ lw.bval;
+          xw[w] = lw.bval;
+        }
+        out_slice = Logic4::FromPlanes(eff_w, is_signed, std::move(vw), std::move(xw));
+      }
       break;
     }
     case ir::DpiTypeKind::kUnpackedStruct:

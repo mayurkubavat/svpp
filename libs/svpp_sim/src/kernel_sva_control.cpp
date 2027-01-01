@@ -376,17 +376,21 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
       for (const SvaPropAttempt& att : killed) {
         ++assertions_killed;
         ++st.killed_count;
-        RecordAssertionEvent(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .scope = a.scope,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kDisabled,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = fmt::format("killed via $assertkill (started cycle {})", att.start_cycle),
-        });
+        if (NeedsNonFailAssertionEvent()) {
+          RecordAssertionEvent(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = fmt::format("killed via $assertkill (started cycle {})", att.start_cycle),
+          });
+        } else {
+          ++dropped_nonfail_assertion_events_;
+        }
         if (att.expect_waiter.IsValid()) {
           ResumeExpectWaiter(att.expect_waiter, nullptr);
         }
@@ -400,17 +404,21 @@ void Kernel::Impl::ExecAssertControlStmt(const ir::SimDesign& design, StateBuffe
       for (size_t k = 0; k < mc_count; ++k) {
         ++assertions_killed;
         ++st.killed_count;
-        RecordAssertionEvent(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .scope = a.scope,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kDisabled,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = "multi-clock attempt killed via $assertkill",
-        });
+        if (NeedsNonFailAssertionEvent()) {
+          RecordAssertionEvent(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = "multi-clock attempt killed via $assertkill",
+          });
+        } else {
+          ++dropped_nonfail_assertion_events_;
+        }
       }
     }
   }

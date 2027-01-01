@@ -311,38 +311,30 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
   const ir::IrStmt* fail_s = att.expect_waiter.IsValid() ? exp_acts.fail_stmt : a.fail_stmt.get();
 
   if (status == SvaPropEvalStatus::kPass) {
-    if (a.kind == ir::AssertKind::kCover) {
-      ++assertions_covered;
-      ++stats.cover_count;
+    const bool is_cov = (a.kind == ir::AssertKind::kCover);
+    ++(is_cov ? assertions_covered : assertions_passed);
+    ++(is_cov ? stats.cover_count : stats.nonvacuous_pass_count);
+    if (NeedsNonFailAssertionEvent()) {
       RecordAssertionEvent(AssertionEvent{
           .time = now,
           .cycle = mon.cycle,
           .scope = a.scope,
           .label = a.label,
           .kind = kstr,
-          .outcome = AssertionOutcome::kCover,
+          .outcome = is_cov ? AssertionOutcome::kCover : AssertionOutcome::kPass,
           .is_concurrent = true,
           .loc = a.loc,
-          .message = is_async
-                         ? fmt::format("covered via accept_on (started cycle {})", att.start_cycle)
-                         : fmt::format("covered (started cycle {})", att.start_cycle),
+          .message = is_cov ? (is_async
+                                   ? fmt::format("covered via accept_on (started cycle {})",
+                                                 att.start_cycle)
+                                   : fmt::format("covered (started cycle {})", att.start_cycle))
+                            : (is_async
+                                   ? fmt::format("accepted via accept_on (started cycle {})",
+                                                 att.start_cycle)
+                                   : fmt::format("passed (started cycle {})", att.start_cycle)),
       });
     } else {
-      ++assertions_passed;
-      ++stats.nonvacuous_pass_count;
-      RecordAssertionEvent(AssertionEvent{
-          .time = now,
-          .cycle = mon.cycle,
-          .scope = a.scope,
-          .label = a.label,
-          .kind = kstr,
-          .outcome = AssertionOutcome::kPass,
-          .is_concurrent = true,
-          .loc = a.loc,
-          .message = is_async
-                         ? fmt::format("accepted via accept_on (started cycle {})", att.start_cycle)
-                         : fmt::format("passed (started cycle {})", att.start_cycle),
-      });
+      ++dropped_nonfail_assertion_events_;
     }
     const bool run_pass = mon.ctl.pass_nonvacuous_enabled && (pass_s != nullptr);
     if (run_pass) {
@@ -363,9 +355,11 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
     if (a.kind != ir::AssertKind::kCover) {
       ++assertions_vacuous;
       ++stats.vacuous_pass_count;
-      const bool wants_vac_hook = owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
-                                  owner_kernel_->hook_->WantsVacuousAssertionEvents();
-      if (trace_vacuous_asserts_ || wants_vac_hook) {
+      const bool wants_vac_hook = HookWantsVacuousAssertionEvents();
+      const bool retain_vac =
+          trace_vacuous_asserts_ &&
+          retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+      if (retain_vac || wants_vac_hook) {
         AssertionEvent ev{
             .time = now,
             .cycle = mon.cycle,
@@ -382,6 +376,8 @@ bool Kernel::Impl::DispatchSvaOutcome(const ir::SimConcurrentAssert& a, SvaMonit
         } else {
           owner_kernel_->hook_->OnAssertionEvent(ev);
         }
+      } else if (trace_vacuous_asserts_) {
+        ++dropped_nonfail_assertion_events_;
       }
       const bool run_pass = mon.ctl.pass_vacuous_enabled && (pass_s != nullptr);
       if (run_pass) {
@@ -480,17 +476,21 @@ void Kernel::Impl::CheckAsyncSvaAbortsForList(const ir::SimDesign& design, State
       mon.multiclk_attempts.clear();
       ++assertions_disabled;
       ++MonitorAssertionStats(aid, a).disabled_count;
-      RecordAssertionEvent(AssertionEvent{
-          .time = now,
-          .cycle = mon.cycle,
-          .scope = a.scope,
-          .label = a.label,
-          .kind = kstr,
-          .outcome = AssertionOutcome::kDisabled,
-          .is_concurrent = true,
-          .loc = a.loc,
-          .message = "asynchronously disabled via disable iff",
-      });
+      if (NeedsNonFailAssertionEvent()) {
+        RecordAssertionEvent(AssertionEvent{
+            .time = now,
+            .cycle = mon.cycle,
+            .scope = a.scope,
+            .label = a.label,
+            .kind = kstr,
+            .outcome = AssertionOutcome::kDisabled,
+            .is_concurrent = true,
+            .loc = a.loc,
+            .message = "asynchronously disabled via disable iff",
+        });
+      } else {
+        ++dropped_nonfail_assertion_events_;
+      }
       for (const SvaPropAttempt& att : aborted) {
         if (att.expect_waiter.IsValid()) {
           ResumeExpectWaiter(att.expect_waiter, nullptr);
@@ -564,7 +564,7 @@ void Kernel::Impl::EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, Sta
   const SvaHistoryRing* prev_hist = active_sva_history_;
   active_sva_history_ = LookupClockSvaHistory(a.clock_sig, a.clock_edge);
   const char* kstr = SvaAssertKindStr(a.kind);
-  const bool has_hook = (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr);
+  const bool has_hook = HookWantsAssertionEvents();
   const bool fast_dis_env = sva_read_overlay_ == nullptr && xprop_overlay_ == nullptr &&
                             (owner_kernel_ == nullptr || owner_kernel_->code_cov_ == nullptr);
 
@@ -595,17 +595,21 @@ void Kernel::Impl::EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, Sta
         ++assertions_disabled;
         ++MonitorAssertionStats(aid, a).disabled_count;
         mutated_state_or_ctl |= has_hook;
-        RecordAssertionEvent(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .scope = a.scope,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kDisabled,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = "disabled via disable iff",
-        });
+        if (NeedsNonFailAssertionEvent()) {
+          RecordAssertionEvent(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kDisabled,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = "disabled via disable iff",
+          });
+        } else {
+          ++dropped_nonfail_assertion_events_;
+        }
         for (const SvaPropAttempt& att : aborted) {
           if (att.expect_waiter.IsValid()) {
             ResumeExpectWaiter(att.expect_waiter, nullptr);
@@ -691,9 +695,11 @@ void Kernel::Impl::EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, Sta
         if (a.kind != ir::AssertKind::kCover) {
           ++assertions_vacuous;
           ++stats.vacuous_pass_count;
-          const bool wants_vac_hook = owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
-                                      owner_kernel_->hook_->WantsVacuousAssertionEvents();
-          if (trace_vacuous_asserts_ || wants_vac_hook) {
+          const bool wants_vac_hook = HookWantsVacuousAssertionEvents();
+          const bool retain_vac =
+              trace_vacuous_asserts_ &&
+              retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+          if (retain_vac || wants_vac_hook) {
             AssertionEvent ev{
                 .time = now,
                 .cycle = mon.cycle,
@@ -710,6 +716,8 @@ void Kernel::Impl::EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, Sta
             } else {
               owner_kernel_->hook_->OnAssertionEvent(ev);
             }
+          } else if (trace_vacuous_asserts_) {
+            ++dropped_nonfail_assertion_events_;
           }
           if (mon.ctl.pass_vacuous_enabled && a.pass_stmt != nullptr) {
             ++stats.pass_action_count;

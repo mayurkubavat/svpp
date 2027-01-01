@@ -724,7 +724,7 @@ uint32_t Lowerer::AddTypedLocalSlot(LocalFrameBuilder& fb, std::string name,
       }
     }
   }
-  fb.slot_unpacked_dims[slot] = total_udims, fb.slot_ast_types[slot] = &dt;
+  fb.SetSlotMeta(slot, total_udims, &dt);
   if (total_udims >= 2u)
     if (auto lu = BuildUnpackedDimsMeta(&dt, std::span(var_udims.data(), var_udims.size()), lrt,
                                         sidx, sidx.value_or(scopes_.size()), &fb);

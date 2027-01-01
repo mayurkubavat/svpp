@@ -68,6 +68,7 @@ add_library(
   src/lower_enum_check.cpp
   src/lower_assignment_expr.cpp
   src/lower_expr.cpp
+  src/lower_expr_memo.cpp
   src/lower_expr_index.cpp
   src/lower_expr_call.cpp
   src/lower_expr_width.cpp

@@ -238,10 +238,12 @@ struct ScopedTempInstScope {
     sidx = scopes.size();
     scopes.push_back(std::move(tmp));
     pushed = true;
+    (void)BumpExprMemoContextEpoch();
   }
   ~ScopedTempInstScope() {
     if (pushed && !scopes.empty()) {
       scopes.pop_back();
+      (void)BumpExprMemoContextEpoch();
     }
   }
   ScopedTempInstScope(const ScopedTempInstScope&) = delete;
@@ -609,6 +611,9 @@ class Lowerer {
                                            const LocalFrameBuilder* fb, SourceLoc loc) const;
   const ir::SimClassDef* ResolveExprClassDef(const lang::Expr& e, std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb) const;
+  const ir::SimClassDef* ResolveExprClassDefUncached(const lang::Expr& e,
+                                                     std::optional<size_t> sidx,
+                                                     const LocalFrameBuilder* fb) const;
   const ir::SimClassDef* ResolveExprClassDefComplex(const lang::Expr& e, std::optional<size_t> sidx,
                                                     const LocalFrameBuilder* fb) const;
   const ir::SimClassDef* ResolveSubprogramReturnClassDef(uint32_t sub_id) const;
@@ -893,6 +898,8 @@ class Lowerer {
   [[nodiscard]] std::optional<size_t> FindInterfaceScopeForExpr(const lang::Expr& base_expr,
                                                                 std::optional<size_t> sidx,
                                                                 const LocalFrameBuilder* fb) const;
+  [[nodiscard]] std::optional<size_t> FindInterfaceScopeForExprUncached(
+      const lang::Expr& base_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const;
   [[nodiscard]] Status ValidateVifAssignment(const lang::Expr& lhs_expr, const lang::Expr& rhs_expr,
                                              std::optional<size_t> sidx,
                                              const LocalFrameBuilder* fb, SourceLoc loc) const;
@@ -1113,6 +1120,9 @@ class Lowerer {
                                            const std::string& pkg_ctx);
   const lang::ResolvedType* InferBaseStructType(const lang::Expr& expr, std::optional<size_t> sidx,
                                                 const LocalFrameBuilder* fb) const;
+  const lang::ResolvedType* InferBaseStructTypeUncached(const lang::Expr& expr,
+                                                        std::optional<size_t> sidx,
+                                                        const LocalFrameBuilder* fb) const;
   void AttachFormatPrintInfo(ir::IrExpr& arg, const lang::Expr& source, std::optional<size_t> sidx,
                              const LocalFrameBuilder* fb) const;
   [[nodiscard]] ir::TimescaleInfo ActiveScopeTimescale(std::optional<size_t> sidx) const noexcept;
@@ -1289,6 +1299,10 @@ class Lowerer {
                                                      std::optional<size_t> sidx,
                                                      const LocalFrameBuilder* fb,
                                                      const std::string& pkg_ctx) const;
+  [[nodiscard]] OuterPackedDim ResolveOuterPackedDimUncached(const lang::Expr& base,
+                                                             std::optional<size_t> sidx,
+                                                             const LocalFrameBuilder* fb,
+                                                             const std::string& pkg_ctx) const;
   [[nodiscard]] ir::IrExprPtr BuildPackedBitLsbExpr(ir::IrExprPtr base_idx,
                                                     const OuterPackedDim& dim, int64_t elem_off,
                                                     SourceLoc loc) const;
@@ -1772,6 +1786,126 @@ class Lowerer {
   mutable HierCacheEpoch hier_base_cache_epoch_{};
   mutable std::unordered_map<uint32_t, lang::ResolvedType> sub_return_type_cache_;
   mutable std::deque<lang::ResolvedType> cached_cast_struct_types_;
+
+  // Depth- and context-scoped read-only expression resolution memo (`lower_expr_memo.cpp`).
+  struct ExprResolveContext {
+    uint32_t pass_epoch = 0u;
+    uint64_t ctx_epoch = 0u;
+    size_t scopes_size = 0u;
+    size_t signals_size = 0u;
+    size_t arrays_size = 0u;
+    size_t classes_size = 0u;
+    size_t class_field_types_size = 0u;
+    size_t pkg_signals_size = 0u;
+    size_t pkg_arrays_size = 0u;
+    size_t clockings_size = 0u;
+    size_t subprograms_size = 0u;
+    size_t iface_scopes_size = 0u;
+    size_t aliases_size = 0u;
+    size_t sidx = SIZE_MAX;
+    uint32_t current_class_raw = ClassId::Invalid().raw;
+    const lang::GenerateContext* active_gen_ctx = nullptr;
+    size_t active_gen_scope = SIZE_MAX;
+    const std::vector<lang::ImportDecl>* active_local_imports = nullptr;
+    size_t active_local_imports_size = 0u;
+    const LocalFrameBuilder* fb = nullptr;
+    uint64_t fb_id = 0u;
+    size_t fb_slots_size = 0u;
+    size_t fb_slot_names_size = 0u;
+    size_t fb_type_names_size = 0u;
+    size_t fb_static_sigs_size = 0u;
+    size_t fb_static_types_size = 0u;
+    size_t fb_static_arrs_size = 0u;
+    size_t fb_local_imports_size = 0u;
+    size_t fb_local_params_size = 0u;
+    size_t fb_local_real_params_size = 0u;
+    size_t fb_local_str_params_size = 0u;
+    size_t fb_local_array_params_size = 0u;
+    size_t fb_slot_unpacked_dims_size = 0u;
+    size_t fb_slot_ast_types_size = 0u;
+    size_t fb_static_sig_unpacked_dims_size = 0u;
+    std::string current_pkg_ctx;
+
+    bool operator==(const ExprResolveContext&) const noexcept = default;
+  };
+  struct ExprMemoAstKey {
+    const lang::Expr* expr = nullptr;
+    uint64_t content_tag = 0u;
+    bool operator==(const ExprMemoAstKey&) const noexcept = default;
+  };
+  struct ExprMemoAstKeyHash {
+    [[nodiscard]] size_t operator()(const ExprMemoAstKey& k) const noexcept {
+      uint64_t h = reinterpret_cast<std::uintptr_t>(k.expr);
+      h ^= k.content_tag + 0x9e3779b97f4a7c15ULL + (h << 6u) + (h >> 2u);
+      return static_cast<size_t>(h);
+    }
+  };
+  template <typename T>
+  struct ExprMemoEntry {
+    T value{};
+    bool touched_nonlocal = false;
+  };
+  struct ExprResolveMemo {
+    uint32_t pass_epoch = 0u;
+    uint32_t ast_depth = 0u;
+    ExprResolveContext active_ctx;
+    bool has_active_ctx = false;
+    std::string outer_dim_pkg_ctx;
+    std::unordered_map<std::string, ExprMemoEntry<const lang::ResolvedType*>> ident_struct_type;
+    std::unordered_map<std::string, ExprMemoEntry<const ir::SimClassDef*>> ident_class_def;
+    std::unordered_map<std::string, ExprMemoEntry<std::optional<size_t>>> ident_iface_scope;
+    std::unordered_map<std::string, ExprMemoEntry<OuterPackedDim>> ident_outer_dim;
+    std::unordered_map<ExprMemoAstKey, ExprMemoEntry<const lang::ResolvedType*>, ExprMemoAstKeyHash>
+        ast_struct_type;
+    std::unordered_map<ExprMemoAstKey, ExprMemoEntry<const ir::SimClassDef*>, ExprMemoAstKeyHash>
+        ast_class_def;
+    std::unordered_map<ExprMemoAstKey, ExprMemoEntry<std::optional<size_t>>, ExprMemoAstKeyHash>
+        ast_iface_scope;
+    std::unordered_map<ExprMemoAstKey, ExprMemoEntry<OuterPackedDim>, ExprMemoAstKeyHash>
+        ast_outer_dim;
+
+    void ClearAstMaps() noexcept {
+      ast_struct_type.clear();
+      ast_class_def.clear();
+      ast_iface_scope.clear();
+      ast_outer_dim.clear();
+    }
+    void ClearOuterDimMaps() noexcept {
+      ident_outer_dim.clear();
+      ast_outer_dim.clear();
+    }
+    void ClearAll() noexcept {
+      ident_struct_type.clear();
+      ident_class_def.clear();
+      ident_iface_scope.clear();
+      ident_outer_dim.clear();
+      ClearAstMaps();
+      has_active_ctx = false;
+    }
+  };
+  struct ScopedExprResolveDepth {
+    ExprResolveMemo& memo;
+    explicit ScopedExprResolveDepth(ExprResolveMemo& m) noexcept : memo(m) { ++memo.ast_depth; }
+    ~ScopedExprResolveDepth() noexcept {
+      if (memo.ast_depth > 0u) {
+        --memo.ast_depth;
+        if (memo.ast_depth == 0u) {
+          memo.ClearAstMaps();
+        }
+      }
+    }
+    ScopedExprResolveDepth(const ScopedExprResolveDepth&) = delete;
+    ScopedExprResolveDepth& operator=(const ScopedExprResolveDepth&) = delete;
+  };
+  [[nodiscard]] ExprResolveContext CaptureExprResolveContext(std::optional<size_t> sidx,
+                                                             const LocalFrameBuilder* fb) const;
+  [[nodiscard]] bool SyncExprResolveMemo(std::optional<size_t> sidx,
+                                         const LocalFrameBuilder* fb) const;
+  void InvalidateExprResolveMemo() const noexcept {
+    ++expr_resolve_memo_.pass_epoch;
+    expr_resolve_memo_.ClearAll();
+  }
+  mutable ExprResolveMemo expr_resolve_memo_;
 };
 
 /// Expands grouped transition sequence repetitions `(seq)[*m[:n]]` inside covergroup bins.

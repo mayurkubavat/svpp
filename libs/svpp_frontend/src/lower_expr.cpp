@@ -20,6 +20,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExpr(const lang::Expr& expr, std::optional<s
                                          LocalFrameBuilder* fb,
                                          const lang::ResolvedType* struct_hint,
                                          const std::string& pkg_ctx) {
+  const ScopedExprResolveDepth expr_memo_depth(expr_resolve_memo_);
   auto lookup_class_param = [&](ClassId cid, const std::string& name,
                                 SourceLoc loc) -> ir::IrExprPtr {
     if (auto param = ClassParameter(cid, name, loc)) {

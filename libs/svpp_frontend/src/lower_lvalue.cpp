@@ -18,6 +18,7 @@ namespace svpp::frontend::detail {
 
 Result<ir::IrLvalue> Lowerer::LowerLvalue(const lang::Expr& expr, std::optional<size_t> sidx,
                                           LocalFrameBuilder* fb, bool allow_const_ref) {
+  const ScopedExprResolveDepth expr_memo_depth(expr_resolve_memo_);
   if (!allow_const_ref) {
     SVPP_RETURN_IF_ERROR(CheckNotConstRefWrite(expr, fb, expr.loc));
   }

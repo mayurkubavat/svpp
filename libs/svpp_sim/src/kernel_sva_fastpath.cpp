@@ -292,7 +292,7 @@ void Kernel::Impl::CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer
   const SvaFastMeta& meta = sva_fast_meta_[aid];
   ++mon.cycle;
   const char* kstr = SvaAssertKindStr(a.kind);
-  const bool has_hook = (owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr);
+  const bool has_hook = HookWantsAssertionEvents();
   auto record_event = [&](AssertionEvent ev) {
     if (has_hook) {
       mutated_state_or_ctl = true;
@@ -305,17 +305,21 @@ void Kernel::Impl::CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer
       mon.prop_attempts.clear();
       ++assertions_disabled;
       ++MonitorAssertionStats(aid, a).disabled_count;
-      record_event(AssertionEvent{
-          .time = now,
-          .cycle = mon.cycle,
-          .scope = a.scope,
-          .label = a.label,
-          .kind = kstr,
-          .outcome = AssertionOutcome::kDisabled,
-          .is_concurrent = true,
-          .loc = a.loc,
-          .message = "disabled via disable iff",
-      });
+      if (NeedsNonFailAssertionEvent()) {
+        record_event(AssertionEvent{
+            .time = now,
+            .cycle = mon.cycle,
+            .scope = a.scope,
+            .label = a.label,
+            .kind = kstr,
+            .outcome = AssertionOutcome::kDisabled,
+            .is_concurrent = true,
+            .loc = a.loc,
+            .message = "disabled via disable iff",
+        });
+      } else {
+        ++dropped_nonfail_assertion_events_;
+      }
     }
     return;
   }
@@ -330,31 +334,39 @@ void Kernel::Impl::CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer
       if (a.kind == ir::AssertKind::kCover) {
         ++assertions_covered;
         ++stats.cover_count;
-        record_event(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .scope = a.scope,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kCover,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = fmt::format("covered (started cycle {})", start_cycle),
-        });
+        if (NeedsNonFailAssertionEvent()) {
+          record_event(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kCover,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = fmt::format("covered (started cycle {})", start_cycle),
+          });
+        } else {
+          ++dropped_nonfail_assertion_events_;
+        }
       } else {
         ++assertions_passed;
         ++stats.nonvacuous_pass_count;
-        record_event(AssertionEvent{
-            .time = now,
-            .cycle = mon.cycle,
-            .scope = a.scope,
-            .label = a.label,
-            .kind = kstr,
-            .outcome = AssertionOutcome::kPass,
-            .is_concurrent = true,
-            .loc = a.loc,
-            .message = fmt::format("passed (started cycle {})", start_cycle),
-        });
+        if (NeedsNonFailAssertionEvent()) {
+          record_event(AssertionEvent{
+              .time = now,
+              .cycle = mon.cycle,
+              .scope = a.scope,
+              .label = a.label,
+              .kind = kstr,
+              .outcome = AssertionOutcome::kPass,
+              .is_concurrent = true,
+              .loc = a.loc,
+              .message = fmt::format("passed (started cycle {})", start_cycle),
+          });
+        } else {
+          ++dropped_nonfail_assertion_events_;
+        }
       }
       if (mon.ctl.pass_nonvacuous_enabled && a.pass_stmt != nullptr) {
         ++stats.pass_action_count;
@@ -370,7 +382,10 @@ void Kernel::Impl::CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer
         ++assertions_vacuous;
         ++stats.vacuous_pass_count;
         const bool wants_vac_hook = has_hook && owner_kernel_->hook_->WantsVacuousAssertionEvents();
-        if (trace_vacuous_asserts_ || wants_vac_hook) {
+        const bool retain_vac =
+            trace_vacuous_asserts_ &&
+            retained_nonfail_assertion_events_ < kMaxRetainedNonFailAssertionEvents;
+        if (retain_vac || wants_vac_hook) {
           AssertionEvent ev{
               .time = now,
               .cycle = mon.cycle,
@@ -388,6 +403,8 @@ void Kernel::Impl::CommitFastSvaOutcome(const ir::SimDesign& design, StateBuffer
             mutated_state_or_ctl = true;
             owner_kernel_->hook_->OnAssertionEvent(ev);
           }
+        } else if (trace_vacuous_asserts_) {
+          ++dropped_nonfail_assertion_events_;
         }
         if (mon.ctl.pass_vacuous_enabled && a.pass_stmt != nullptr) {
           ++stats.pass_action_count;

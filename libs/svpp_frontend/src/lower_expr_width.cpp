@@ -123,9 +123,10 @@ const lang::ResolvedStructField* WalkStructMemberFields(
 
 }  // namespace
 
-OuterPackedDim Lowerer::ResolveOuterPackedDim(const lang::Expr& base, std::optional<size_t> sidx,
-                                              const LocalFrameBuilder* fb,
-                                              const std::string& pkg_ctx) const {
+OuterPackedDim Lowerer::ResolveOuterPackedDimUncached(const lang::Expr& base,
+                                                      std::optional<size_t> sidx,
+                                                      const LocalFrameBuilder* fb,
+                                                      const std::string& pkg_ctx) const {
   auto lookup_pkg_dim = [&](const std::string& pname,
                             const std::string& name) -> std::optional<OuterPackedDim> {
     if (pname == "$unit") {

@@ -89,7 +89,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               if (lv.type.kind == lang::BaseTypeKind::kEnum) {
                 BindLocalEnumLiterals(lrt, fb);
               }
-              fb->static_arrays.erase(lv.name);
+              fb->EraseStaticArray(lv.name);
               const uint32_t lv_udims = total_udims(lv.type, lv.unpacked_dims, lrt);
               if (sidx && lv_udims > 0u && (!lrt.struct_fields.empty() || lv_udims >= 2u) &&
                   !lv.is_automatic && !fb->subprogram) {
@@ -147,11 +147,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
                 if (lrt.packed_dims.size() >= 2u) {
                   design_.signal_packed_dims.emplace(ssid.raw, lrt.packed_dims);
                 }
-                fb->EraseLocalParam(lv.name);
-                fb->slot_by_name.erase(lv.name);
-                fb->type_by_name.erase(lv.name);
-                fb->static_signals.insert_or_assign(lv.name, ssid);
-                fb->static_types.insert_or_assign(lv.name, lrt);
+                fb->BindStaticSignal(lv.name, ssid, lrt);
                 SVPP_RETURN_IF_ERROR(CheckLocalEnum(lv.type, lrt, lv.init.get(), sidx, fb));
                 if (lv.init && std::holds_alternative<lang::StreamExpr>(lv.init->node)) {
                   SVPP_RETURN_IF_ERROR(LowerStaticStreamInit(lv, lrt, ssid, sidx, *fb, pkg_ctx));
@@ -507,12 +503,12 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
           if (fb != nullptr) {
             for (const lang::VarDecl& iv : node.init_vars) {
               const lang::ResolvedType lrt = ResolveDataTypeFull(iv.type, sidx);
-              fb->static_arrays.erase(iv.name);
+              fb->EraseStaticArray(iv.name);
               const uint32_t slot = AddLocalSlot(
                   *fb, iv.name, lrt, ComputeStructDefaultInit(&iv.type, lrt, sidx, iv.name),
                   *EffectiveUnpackedDims(iv.type, &iv.unpacked_dims, sidx), sidx);
               if (const uint32_t udims = total_udims(iv.type, iv.unpacked_dims, lrt); udims > 0u) {
-                fb->slot_unpacked_dims[slot] = udims;
+                fb->SetSlotUnpackedDims(slot, udims);
               }
               if (iv.unpacked_dims.empty()) {
                 SVPP_RETURN_IF_ERROR(CheckLocalEnum(iv.type, lrt, iv.init.get(), sidx, fb));
@@ -585,7 +581,7 @@ Result<ir::IrStmtPtr> Lowerer::LowerStmt(const lang::Stmt& stmt, std::optional<s
               const lang::ResolvedType lrt = ResolveDataTypeFull(lv.type, sidx);
               if (TryBindLocalParam(lv, lrt, *fb, sidx.value_or(scopes_.size()))) continue;
               if (lv.type.kind == lang::BaseTypeKind::kEnum) BindLocalEnumLiterals(lrt, fb);
-              fb->static_arrays.erase(lv.name);
+              fb->EraseStaticArray(lv.name);
               const uint32_t lv_udims = total_udims(lv.type, lv.unpacked_dims, lrt);
               const uint32_t slot = AddBlockLocalSlot(*fb, lv, lrt, lv_udims, sidx);
               if (lv_udims == 0u && (*fb->slots)[slot].hvl_kind == ir::HvlKind::kNone) {

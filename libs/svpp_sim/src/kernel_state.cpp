@@ -37,6 +37,8 @@ void Kernel::Impl::RecordClockingHistory(uint64_t t, const StateBuffer& st) {
 
 void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& state, SignalId sig,
                                      const Logic4& new_val, ProcessId driver) {
+  const bool from_net = in_net_commit_;
+  in_net_commit_ = false;
   if (xprop_overlay_ != nullptr) {
     RecordXPropOverlaySigWrite(design, state, sig, new_val, std::nullopt, 0u, false);
     return;
@@ -45,6 +47,7 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
     return;
   }
   const ir::SimSignal& meta = design.signals[sig.Index()];
+  if (!from_net && meta.backing_net.IsValid()) InvalidateNetDirectWrite(design, sig);
   if (!meta.four_state && !new_val.IsKnown()) {
     WarnTwoStateXLoss(design, meta.full_path, sig, std::nullopt, new_val,
                       owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
@@ -70,71 +73,69 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
   OnSignalChanged(sig, prev, cur, driver);
 }
 
-void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer& state,
-                                        NetId net_id, DriverId drv_id, const Logic4& slice_val,
-                                        ProcessId driver) {
-  const ir::SimNet& net = design.nets[net_id.Index()];
-  if (drv_id.Index() >= net.drivers.size()) return;
-  const ir::NetDriverSlot& slot = net.drivers[drv_id.Index()];
-  net_drivers[net_id.Index()][drv_id.Index()] = ResizeForAssign(slice_val, slot.width, false);
-
-  const auto nr_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
-                                            : std::chrono::steady_clock::time_point{};
-  auto finish_net_resolve = [&]() noexcept {
-    if (phase_profile_enabled_) [[unlikely]] {
-      phase_stats_.active_net_resolve_ns += static_cast<uint64_t>(
-          std::chrono::duration_cast<std::chrono::nanoseconds>(
-              std::chrono::steady_clock::now() - nr_t0)
-              .count());
-      ++phase_stats_.active_net_resolve_calls;
+void Kernel::Impl::InitNetFastPathsAndMemberTables(const ir::SimDesign& design,
+                                                   const StateBuffer& state) {
+  const size_t n_nets = design.nets.size();
+  net_disjoint_state_.assign(n_nets, 0u);
+  net_resolved_clean_.assign(n_nets, 0u);
+  std::vector<std::pair<uint32_t, uint32_t>> ranges;
+  for (size_t ni = 0u; ni < n_nets; ++ni) {
+    const ir::SimNet& net = design.nets[ni];
+    if (net.kind != NetKind::kWire || net.resolution_fn.has_value() || net.is_real ||
+        !net.signal.IsValid() || net.signal.Index() >= design.signals.size()) {
+      continue;
     }
-  };
-  if (net.resolution_fn.has_value()) {
-    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
-    const Logic4 resolved =
-        ResolveUserNettype(design, state, net, net_drivers[net_id.Index()], cur_now);
-    finish_net_resolve();
-    CommitSignalWrite(design, state, net.signal, resolved, driver);
-    return;
-  }
-  if (net.is_real) {
-    finish_net_resolve();
-    CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][drv_id.Index()],
-                      driver);
-    return;
-  }
-  if (gate_switch != nullptr &&
-      (net_id.Index() >= net_needs_gate_switch_.size() ||
-       net_needs_gate_switch_[net_id.Index()] != 0u)) {
-    const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
-    OnGateSwitchNetDriverWrite(state, net_id, drv_id, slice_val, driver, cur_now);
-    finish_net_resolve();
-    return;
-  }
-  if (net.drivers.size() == 1u && slot.bit_lsb == 0u && slot.width == net.width &&
-      net.kind == NetKind::kWire) {
-    finish_net_resolve();
-    CommitSignalWrite(design, state, net.signal, net_drivers[net_id.Index()][0], driver);
-    return;
-  }
-  std::vector<Logic4> full_drivers;
-  full_drivers.reserve(net.drivers.size());
-  for (size_t i = 0; i < net.drivers.size(); ++i) {
-    const ir::NetDriverSlot& ds = net.drivers[i];
-    if (ds.bit_lsb == 0u && ds.width == net.width) {
-      full_drivers.push_back(net_drivers[net_id.Index()][i]);
-    } else {
-      Logic4 padded = Logic4::AllZ(net.width, false);
-      const Logic4& dv = net_drivers[net_id.Index()][i];
-      for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < net.width; ++b) {
-        padded.SetBit(ds.bit_lsb + b, dv.Bit(b));
+    const bool four_s = design.signals[net.signal.Index()].four_state;
+    const Logic4 undriven = four_s ? Logic4::AllZ(net.width, false) : Logic4::Zero(net.width, false);
+    const bool starts_undriven = state.DrivenEqualsUnchecked(net.signal, undriven);
+    if (starts_undriven) net_resolved_clean_[ni] = 1u;
+    if (net.drivers.size() <= 1u) continue;
+    ranges.clear();
+    ranges.reserve(net.drivers.size());
+    bool valid = true;
+    for (const ir::NetDriverSlot& ds : net.drivers) {
+      if (ds.width == 0u || ds.bit_lsb > net.width || ds.width > net.width - ds.bit_lsb) {
+        valid = false;
+        break;
       }
-      full_drivers.push_back(std::move(padded));
+      ranges.emplace_back(ds.bit_lsb, ds.bit_lsb + ds.width);
+    }
+    if (!valid) continue;
+    std::ranges::sort(ranges);
+    for (size_t k = 1u; k < ranges.size(); ++k) {
+      if (ranges[k].first < ranges[k - 1u].second) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) net_disjoint_state_[ni] = starts_undriven ? 2u : 1u;
+  }
+  scope_non_none_member_kind_.clear();
+  for (const ir::SimScope& sc : design.scopes) {
+    for (ScopeId cid : sc.children) {
+      if (cid.IsValid() && cid.Index() < design.scopes.size())
+        scope_non_none_member_kind_.try_emplace(design.scopes[cid.Index()].name,
+                                                ir::HvlKind::kVirtualInterface);
     }
   }
-  const Logic4 resolved = Logic4::ResolveTri(full_drivers, net.width, net.kind);
-  finish_net_resolve();
-  CommitSignalWrite(design, state, net.signal, resolved, driver);
+  for (const ir::SimScope& sc : design.scopes) {
+    for (SignalId sid : sc.signals) {
+      if (!sid.IsValid() || sid.Index() >= design.signals.size()) continue;
+      const ir::SimSignal& sig = design.signals[sid.Index()];
+      if (sig.hvl_kind != ir::HvlKind::kNone && LookupScopeSignal(sc.id, sig.name) == sid)
+        scope_non_none_member_kind_.try_emplace(sig.name, sig.hvl_kind);
+    }
+  }
+  class_non_none_field_kind_.clear();
+  for (const ir::SimClassDef& cdef : design.classes) {
+    for (size_t fi = 0u; fi < cdef.fields.size(); ++fi) {
+      const ir::ClassFieldMeta& fld = cdef.fields[fi];
+      if (fld.hvl_kind == ir::HvlKind::kNone) continue;
+      if (const auto fit = cdef.field_index.find(fld.name);
+          fit != cdef.field_index.end() && fit->second == fi)
+        class_non_none_field_kind_.try_emplace(fld.name, fld.hvl_kind);
+    }
+  }
 }
 
 void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Logic4& new_val,
@@ -610,12 +611,9 @@ ir::HvlKind Kernel::Impl::ResolveLvalHvlKind(const ir::SimDesign& design,
         }
       }
     }
-    for (const ir::SimClassDef& cdef : design.classes) {
-      if (const auto fit = cdef.field_index.find(of->field_name); fit != cdef.field_index.end()) {
-        if (cdef.fields[fit->second].hvl_kind != ir::HvlKind::kNone) {
-          return cdef.fields[fit->second].hvl_kind;
-        }
-      }
+    if (const auto it = class_non_none_field_kind_.find(of->field_name);
+        it != class_non_none_field_kind_.end()) {
+      return it->second;
     }
   }
   return ir::HvlKind::kNone;

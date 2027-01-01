@@ -90,21 +90,22 @@ void GateSwitchEngine::CommitResolvedNet(StateBuffer& state, uint32_t net_idx,
                                          const std::vector<ir::StrengthBit>& new_sbits,
                                          ProcessId driver, uint64_t now) {
   const ir::SimNet& net = design_.nets[net_idx];
+  NetRuntimeState& ns = EnsureNetState(net_idx);
   const ir::NetStrengthDelayIR* nmeta = nullptr;
   if (const auto mit = net_meta_by_net_.find(net_idx); mit != net_meta_by_net_.end()) {
     nmeta = &net_meta_[mit->second];
   }
 
   if (nmeta != nullptr && nmeta->has_net_delay && delay_mode_ != GlsDelayMode::kZero) {
-    const Logic4& prev = net_last_scheduled_[net_idx];
+    const Logic4& prev = ns.last_scheduled;
     if (LogicExactEqEval(prev, new_logic)) {
-      net_resolved_[net_idx] = new_sbits;
+      ns.resolved = new_sbits;
       return;
     }
     const auto [from_b, to_b] = FirstDiffBitEval(prev, new_logic);
     const uint64_t dt =
         ComputeTransitionTicks(nmeta->net_delay, nmeta->unit_to_precision_scale, from_b, to_b);
-    net_last_scheduled_[net_idx] = new_logic;
+    ns.last_scheduled = new_logic;
     const uint64_t gen = ++net_commit_gen_[net_idx];
     if (dt > 0u) {
       const uint64_t deliver_t = now + dt;
@@ -119,11 +120,11 @@ void GateSwitchEngine::CommitResolvedNet(StateBuffer& state, uint32_t net_idx,
     }
   }
 
-  const bool strength_changed = (net_resolved_[net_idx] != new_sbits);
-  const bool logic_changed = !LogicExactEqEval(net_last_committed_[net_idx], new_logic);
-  net_resolved_[net_idx] = new_sbits;
-  net_last_committed_[net_idx] = new_logic;
-  net_last_scheduled_[net_idx] = new_logic;
+  const bool strength_changed = (ns.resolved != new_sbits);
+  const bool logic_changed = !LogicExactEqEval(ns.last_committed, new_logic);
+  ns.resolved = new_sbits;
+  ns.last_committed = new_logic;
+  ns.last_scheduled = new_logic;
 
   if (logic_changed) {
     commit_fn_(net.signal, new_logic, driver);
@@ -173,7 +174,8 @@ void GateSwitchEngine::EvalMosSwitch(StateBuffer& state, size_t sw_idx, uint64_t
     if (const auto lit = drv_last_scheduled_.find(dkey); lit != drv_last_scheduled_.end()) {
       prev = lit->second;
     } else {
-      const auto& cur_s = driver_strengths_[sw.term_a.net.Index()][sw.out_driver.Index()];
+      const NetRuntimeState& ns = EnsureNetState(sw.term_a.net.Index());
+      const auto& cur_s = ns.driver_strengths[sw.out_driver.Index()];
       for (uint32_t b = 0; b < sw.width && b < cur_s.size(); ++b) {
         prev.SetBit(b, cur_s[b].val);
       }
@@ -299,8 +301,9 @@ void GateSwitchEngine::FlushEventsAtTime(StateBuffer& state, uint64_t now) {
     for (const PendingNetCommit& ev : evs) {
       const size_t ni = ev.net.Index();
       if (ni < net_commit_gen_.size() && net_commit_gen_[ni] == ev.gen) {
-        net_resolved_[ni] = ev.sbits;
-        net_last_committed_[ni] = ev.value;
+        NetRuntimeState& ns = EnsureNetState(ni);
+        ns.resolved = ev.sbits;
+        ns.last_committed = ev.value;
         commit_fn_(design_.nets[ni].signal, ev.value, ProcessId::Invalid());
       }
     }
@@ -311,9 +314,11 @@ void GateSwitchEngine::FlushEventsAtTime(StateBuffer& state, uint64_t now) {
     pending_trireg_decays_.erase(it);
     for (const PendingTriregDecay& ev : evs) {
       const size_t ni = ev.net.Index();
-      if (ni < trireg_decay_gen_.size() && ev.bit < trireg_decay_gen_[ni].size() &&
-          trireg_is_cap_[ni][ev.bit] && trireg_decay_gen_[ni][ev.bit] == ev.gen) {
-        trireg_charge_[ni][ev.bit] = Bit4::kX;
+      if (ni < net_state_.size() && net_state_[ni] != nullptr &&
+          ev.bit < net_state_[ni]->trireg_decay_gen.size() &&
+          net_state_[ni]->trireg_is_cap[ev.bit] &&
+          net_state_[ni]->trireg_decay_gen[ev.bit] == ev.gen) {
+        net_state_[ni]->trireg_charge[ev.bit] = Bit4::kX;
         ResolveNetOrComponent(state, ev.net, ProcessId::Invalid(), now);
       }
     }
@@ -536,8 +541,10 @@ void Kernel::Impl::ApplyGateSwitchHookFlags() {
   gate_switch->CollectActiveNets(new_mask);
   for (size_t ni = 0u; ni < new_mask.size() && ni < net_drivers.size(); ++ni) {
     const bool was_active = (ni < net_needs_gate_switch_.size() && net_needs_gate_switch_[ni] != 0u);
-    if (!was_active && new_mask[ni] != 0u && (initialized || !net_needs_gate_switch_.empty()))
+    if (!was_active && new_mask[ni] != 0u && (initialized || !net_needs_gate_switch_.empty())) {
       gate_switch->SyncBypassedNetDrivers(NetId(static_cast<uint32_t>(ni)), net_drivers[ni]);
+      if (ni < net_resolved_clean_.size()) net_resolved_clean_[ni] = 0u;
+    }
   }
   net_needs_gate_switch_ = std::move(new_mask);
   if (signal_hook_flags_.empty()) return;
@@ -740,23 +747,15 @@ bool Kernel::PutGateSwitchPrimitiveDelay(size_t idx, const ir::DelayTuple& delay
                                          bool append) {
   GateSwitchEngine& eng = impl_->EnsureGateSwitchEngine(design_);
   const bool ok = eng.PutPrimitiveDelay(idx, delays, scale, append);
-  if (ok) {
-    impl_->ApplyGateSwitchHookFlags();
-  }
+  if (ok) impl_->ApplyGateSwitchHookFlags();
   return ok;
 }
 
 std::optional<std::pair<ir::DelayTuple, double>> Kernel::GetGateSwitchNetDelay(SignalId sig) const {
-  if (impl_->gate_switch != nullptr) {
-    return impl_->gate_switch->GetNetDelay(sig);
-  }
-  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) {
-    return std::nullopt;
-  }
+  if (impl_->gate_switch != nullptr) return impl_->gate_switch->GetNetDelay(sig);
+  if (!sig.IsValid() || sig.Index() >= design_.signals.size()) return std::nullopt;
   const NetId nid = design_.signals[sig.Index()].backing_net;
-  if (!nid.IsValid()) {
-    return std::nullopt;
-  }
+  if (!nid.IsValid()) return std::nullopt;
   const auto it = design_.gate_switch.net_meta_by_net.find(nid.raw);
   if (it == design_.gate_switch.net_meta_by_net.end() ||
       !design_.gate_switch.net_meta[it->second].has_net_delay) {
@@ -770,9 +769,7 @@ bool Kernel::PutGateSwitchNetDelay(SignalId sig, const ir::DelayTuple& delays, d
                                    bool append) {
   GateSwitchEngine& eng = impl_->EnsureGateSwitchEngine(design_);
   const bool ok = eng.PutNetDelay(sig, delays, scale, append);
-  if (ok) {
-    impl_->ApplyGateSwitchHookFlags();
-  }
+  if (ok) impl_->ApplyGateSwitchHookFlags();
   return ok;
 }
 

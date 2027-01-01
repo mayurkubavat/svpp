@@ -86,70 +86,29 @@ GateSwitchEngine::GateSwitchEngine(const ir::SimDesign& design, ir::MtmCorner co
       driver_meta_by_key_(design.gate_switch.driver_meta_by_key),
       driver_meta_by_proc_(design.gate_switch.driver_meta_by_proc) {
   const size_t n_nets = design_.nets.size();
-  const size_t n_sigs = design_.signals.size();
 
-  driver_strengths_.resize(n_nets);
-  net_resolved_.resize(n_nets);
-  net_last_committed_.reserve(n_nets);
-  trireg_charge_.resize(n_nets);
-  trireg_is_cap_.resize(n_nets);
-  trireg_decay_gen_.resize(n_nets);
+  // Lazily allocate per-net strength/resolved/trireg storage on demand via `EnsureNetState`
+  // so plain RTL wires incur zero per-net or per-driver heap allocations.
+  net_state_.resize(n_nets);
   net_commit_gen_.assign(n_nets, 0u);
   resolving_net_.assign(n_nets, 0u);
-  net_last_scheduled_.reserve(n_nets);
 
-  for (size_t ni = 0; ni < n_nets; ++ni) {
-    const ir::SimNet& net = design_.nets[ni];
-    driver_strengths_[ni].resize(net.drivers.size());
-    for (size_t di = 0; di < net.drivers.size(); ++di) {
-      driver_strengths_[ni][di].assign(net.drivers[di].width, ir::StrengthBit::HighZ());
-    }
-    const Logic4 init_v = (net.signal.IsValid() && net.signal.Index() < n_sigs)
-                              ? design_.signals[net.signal.Index()].init_val
-                              : Logic4::AllZ(net.width, false);
-    net_last_committed_.push_back(init_v);
-    net_last_scheduled_.push_back(init_v);
-
-    net_resolved_[ni].resize(net.width, ir::StrengthBit::HighZ());
-    ir::StrengthLevel cap_str = ir::StrengthLevel::kMedium;
-    if (const auto mit = net_meta_by_net_.find(static_cast<uint32_t>(ni));
-        mit != net_meta_by_net_.end()) {
-      cap_str = net_meta_[mit->second].charge_strength;
-    }
-    for (uint32_t b = 0; b < net.width; ++b) {
-      if (net.kind == NetKind::kSupply0) {
-        net_resolved_[ni][b] = ir::StrengthBit{.val = Bit4::kZero, .s0 = 7u, .s1 = 0u};
-      } else if (net.kind == NetKind::kSupply1) {
-        net_resolved_[ni][b] = ir::StrengthBit{.val = Bit4::kOne, .s0 = 0u, .s1 = 7u};
-      } else if (net.kind == NetKind::kTri0) {
-        net_resolved_[ni][b] = ir::StrengthBit{.val = Bit4::kZero, .s0 = 5u, .s1 = 0u};
-      } else if (net.kind == NetKind::kTri1) {
-        net_resolved_[ni][b] = ir::StrengthBit{.val = Bit4::kOne, .s0 = 0u, .s1 = 5u};
-      } else if (net.kind == NetKind::kTrireg) {
-        const auto cs = static_cast<uint8_t>(cap_str);
-        net_resolved_[ni][b] = ir::StrengthBit{.val = Bit4::kX, .s0 = cs, .s1 = cs};
-      }
-    }
-    if (net.kind == NetKind::kTrireg) {
-      trireg_charge_[ni].assign(net.width, Bit4::kX);
-      trireg_is_cap_[ni].assign(net.width, true);
-      trireg_decay_gen_[ni].assign(net.width, 0u);
-    }
-  }
-
-  // Seed permanent `pullup` / `pulldown` driver strengths.
+  // Seed permanent `pullup` / `pulldown` driver strengths (allocating only target nets).
   for (const ir::PullPrimitiveIR& pull : design_.gate_switch.pulls) {
     if (!pull.target.net.IsValid() || !pull.driver.IsValid()) {
       continue;
     }
     const size_t ni = pull.target.net.Index();
     const size_t di = pull.driver.Index();
-    if (ni < driver_strengths_.size() && di < driver_strengths_[ni].size()) {
-      const auto str_u = static_cast<uint8_t>(pull.strength);
-      const ir::StrengthBit sb = pull.is_pullup
-                                     ? ir::StrengthBit{.val = Bit4::kOne, .s0 = 0u, .s1 = str_u}
-                                     : ir::StrengthBit{.val = Bit4::kZero, .s0 = str_u, .s1 = 0u};
-      driver_strengths_[ni][di].assign(driver_strengths_[ni][di].size(), sb);
+    if (ni < net_state_.size()) {
+      NetRuntimeState& ns = EnsureNetState(ni);
+      if (di < ns.driver_strengths.size()) {
+        const auto str_u = static_cast<uint8_t>(pull.strength);
+        const ir::StrengthBit sb = pull.is_pullup
+                                       ? ir::StrengthBit{.val = Bit4::kOne, .s0 = 0u, .s1 = str_u}
+                                       : ir::StrengthBit{.val = Bit4::kZero, .s0 = str_u, .s1 = 0u};
+        ns.driver_strengths[di].assign(ns.driver_strengths[di].size(), sb);
+      }
     }
   }
 
@@ -433,7 +392,8 @@ void GateSwitchEngine::OnNetDriverWrite(StateBuffer& state, NetId net_id, Driver
     if (const auto lit = drv_last_scheduled_.find(dkey); lit != drv_last_scheduled_.end()) {
       prev = lit->second;
     } else {
-      const auto& cur_s = driver_strengths_[net_id.Index()][drv_id.Index()];
+      const NetRuntimeState& ns = EnsureNetState(net_id.Index());
+      const auto& cur_s = ns.driver_strengths[drv_id.Index()];
       for (uint32_t b = 0; b < slot.width && b < cur_s.size(); ++b) {
         prev.SetBit(b, cur_s[b].val);
       }
@@ -509,10 +469,14 @@ void GateSwitchEngine::ApplyDriverStrength(StateBuffer& state, NetId net_id, Dri
                                            ProcessId driver, uint64_t now) {
   const size_t ni = net_id.Index();
   const size_t di = drv_id.Index();
-  if (ni >= driver_strengths_.size() || di >= driver_strengths_[ni].size()) {
+  if (ni >= net_state_.size()) {
     return;
   }
-  driver_strengths_[ni][di] = sbits;
+  NetRuntimeState& ns = EnsureNetState(ni);
+  if (di >= ns.driver_strengths.size()) {
+    return;
+  }
+  ns.driver_strengths[di] = sbits;
   ResolveNetOrComponent(state, net_id, driver, now);
 }
 
@@ -543,12 +507,13 @@ void GateSwitchEngine::ResolveNetOrComponent(StateBuffer& state, NetId net_id, P
 void GateSwitchEngine::ResolveSingleNet(StateBuffer& state, uint32_t net_idx, ProcessId driver,
                                         uint64_t now) {
   const ir::SimNet& net = design_.nets[net_idx];
+  NetRuntimeState& ns = EnsureNetState(net_idx);
   const uint32_t w = net.width;
   std::vector<ir::StrengthBitAccum> acc(w);
 
   for (size_t di = 0; di < net.drivers.size(); ++di) {
     const ir::NetDriverSlot& ds = net.drivers[di];
-    const auto& sbits = driver_strengths_[net_idx][di];
+    const auto& sbits = ns.driver_strengths[di];
     for (uint32_t b = 0; b < ds.width && (ds.bit_lsb + b) < w && b < sbits.size(); ++b) {
       acc[ds.bit_lsb + b].Add(sbits[b]);
     }
@@ -569,13 +534,13 @@ void GateSwitchEngine::ResolveSingleNet(StateBuffer& state, uint32_t net_idx, Pr
     if (net.kind == NetKind::kTrireg) {
       const bool active_driven = (acc[b].any_0 > 0u || acc[b].any_1 > 0u);
       if (active_driven) {
-        trireg_charge_[net_idx][b] = sb.val;
-        trireg_is_cap_[net_idx][b] = false;
-        ++trireg_decay_gen_[net_idx][b];
+        ns.trireg_charge[b] = sb.val;
+        ns.trireg_is_cap[b] = false;
+        ++ns.trireg_decay_gen[b];
       } else {
-        if (!trireg_is_cap_[net_idx][b]) {
-          trireg_is_cap_[net_idx][b] = true;
-          const uint64_t gen = ++trireg_decay_gen_[net_idx][b];
+        if (!ns.trireg_is_cap[b]) {
+          ns.trireg_is_cap[b] = true;
+          const uint64_t gen = ++ns.trireg_decay_gen[b];
           if (nmeta != nullptr && nmeta->has_trireg_decay && delay_mode_ != GlsDelayMode::kZero) {
             const uint64_t decay_t = RoundToNonNegTicks(nmeta->trireg_decay.Select(corner_) *
                                                         nmeta->unit_to_precision_scale);
@@ -589,7 +554,7 @@ void GateSwitchEngine::ResolveSingleNet(StateBuffer& state, uint32_t net_idx, Pr
             }
           }
         }
-        const Bit4 ch = trireg_charge_[net_idx][b];
+        const Bit4 ch = ns.trireg_charge[b];
         const auto clev = static_cast<ir::StrengthLevel>(cap_str);
         sb = ir::StrengthBit::FromBit(ch, ir::DriveStrengthPair{.s0 = clev, .s1 = clev});
       }
@@ -605,6 +570,9 @@ void GateSwitchEngine::ResolveComponent(StateBuffer& state, size_t comp_idx, Pro
                                         uint64_t now) {
   const SwitchComponent& comp = components_[comp_idx];
   const size_t nn = comp.nodes.size();
+  for (uint32_t ni : comp.nets) {
+    (void)EnsureNetState(ni);
+  }
   std::vector<ir::StrengthBitAccum> acc(nn);
   std::vector<uint8_t> has_active(nn, 0u);
 
@@ -612,12 +580,13 @@ void GateSwitchEngine::ResolveComponent(StateBuffer& state, size_t comp_idx, Pro
   for (size_t vi = 0; vi < nn; ++vi) {
     const auto [ni, b] = comp.nodes[vi];
     const ir::SimNet& net = design_.nets[ni];
+    const NetRuntimeState& ns = *net_state_[ni];
     for (size_t di = 0; di < net.drivers.size(); ++di) {
       const ir::NetDriverSlot& ds = net.drivers[di];
       if (b >= ds.bit_lsb && b < ds.bit_lsb + ds.width) {
         const uint32_t off = b - ds.bit_lsb;
-        if (off < driver_strengths_[ni][di].size()) {
-          acc[vi].Add(driver_strengths_[ni][di][off]);
+        if (off < ns.driver_strengths[di].size()) {
+          acc[vi].Add(ns.driver_strengths[di][off]);
         }
       }
     }
@@ -633,7 +602,7 @@ void GateSwitchEngine::ResolveComponent(StateBuffer& state, size_t comp_idx, Pro
       if (const auto mit = net_meta_by_net_.find(ni); mit != net_meta_by_net_.end()) {
         clev = net_meta_[mit->second].charge_strength;
       }
-      acc[vi].Add(ir::StrengthBit::FromBit(trireg_charge_[ni][b],
+      acc[vi].Add(ir::StrengthBit::FromBit(ns.trireg_charge[b],
                                            ir::DriveStrengthPair{.s0 = clev, .s1 = clev}));
     }
   }
@@ -714,16 +683,17 @@ void GateSwitchEngine::ResolveComponent(StateBuffer& state, size_t comp_idx, Pro
       const NetKind eff_kind = comp.alias_net_kind[vi];
       ir::StrengthBit sb = acc[vi].Resolve(eff_kind);
       if (net.kind == NetKind::kTrireg) {
+        NetRuntimeState& ns = *net_state_[ni];
         if (has_active[vi] != 0u) {
-          trireg_charge_[ni][b] = sb.val;
-          trireg_is_cap_[ni][b] = false;
-          ++trireg_decay_gen_[ni][b];
+          ns.trireg_charge[b] = sb.val;
+          ns.trireg_is_cap[b] = false;
+          ++ns.trireg_decay_gen[b];
         } else {
           // Capacitive / charge-sharing state: capture shared charge value.
-          trireg_charge_[ni][b] = sb.val;
-          if (!trireg_is_cap_[ni][b]) {
-            trireg_is_cap_[ni][b] = true;
-            const uint64_t gen = ++trireg_decay_gen_[ni][b];
+          ns.trireg_charge[b] = sb.val;
+          if (!ns.trireg_is_cap[b]) {
+            ns.trireg_is_cap[b] = true;
+            const uint64_t gen = ++ns.trireg_decay_gen[b];
             if (nmeta != nullptr && nmeta->has_trireg_decay && delay_mode_ != GlsDelayMode::kZero) {
               const uint64_t decay_t = RoundToNonNegTicks(nmeta->trireg_decay.Select(corner_) *
                                                           nmeta->unit_to_precision_scale);
@@ -751,9 +721,9 @@ ir::StrengthBit GateSwitchEngine::ReadTerminalStrengthBit(const StateBuffer& sta
                                                           const ir::SignalBitRef& ref,
                                                           uint32_t bit_offset) const noexcept {
   const uint32_t pos = ref.lsb + bit_offset;
-  if (ref.net.IsValid() && ref.net.Index() < net_resolved_.size() &&
-      pos < net_resolved_[ref.net.Index()].size()) {
-    return net_resolved_[ref.net.Index()][pos];
+  if (ref.net.IsValid() && ref.net.Index() < net_state_.size() &&
+      net_state_[ref.net.Index()] != nullptr && pos < net_state_[ref.net.Index()]->resolved.size()) {
+    return net_state_[ref.net.Index()]->resolved[pos];
   }
   const Bit4 b = ReadTerminalBit(state, ref, bit_offset);
   return ir::StrengthBit::FromBit(b, ir::DriveStrengthPair{});
@@ -778,11 +748,17 @@ std::optional<ir::StrengthBit> GateSwitchEngine::GetSignalBitStrength(SignalId s
     return std::nullopt;
   }
   const NetId nid = design_.signals[sig.Index()].backing_net;
-  if (!nid.IsValid() || nid.Index() >= net_resolved_.size() ||
-      bit >= net_resolved_[nid.Index()].size()) {
+  if (!nid.IsValid() || nid.Index() >= net_state_.size()) {
     return std::nullopt;
   }
-  return net_resolved_[nid.Index()][bit];
+  const size_t ni = nid.Index();
+  if (bit >= design_.nets[ni].width) {
+    return std::nullopt;
+  }
+  if (net_state_[ni] != nullptr) {
+    return net_state_[ni]->resolved[bit];
+  }
+  return DefaultInitialBitStrength(ni);
 }
 
 }  // namespace svpp::sim

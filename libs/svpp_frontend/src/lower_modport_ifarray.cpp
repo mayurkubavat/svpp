@@ -651,11 +651,11 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
         val = eval_vif_expr(*p.default_value, &p, scopes_.size(), &param_fb);
       }
       if (const auto* sv = std::get_if<std::string>(&val); sv != nullptr) {
-        param_fb.local_str_params.insert_or_assign(p.name, *sv);
+        param_fb.SetLocalStrParam(p.name, *sv);
       } else if (const auto* rv = std::get_if<double>(&val); rv != nullptr) {
-        param_fb.local_real_params.insert_or_assign(p.name, *rv);
+        param_fb.SetLocalRealParam(p.name, *rv);
       } else if (const auto* lv = std::get_if<Logic4>(&val); lv != nullptr) {
-        param_fb.local_val_params.insert_or_assign(p.name, *lv);
+        param_fb.SetLocalValParam(p.name, *lv);
       }
       if (p.is_localparam) {
         continue;
@@ -689,9 +689,8 @@ std::string Lowerer::FormatVirtualInterfaceTypeQuick(const lang::DataType& dt,
   return out;
 }
 
-std::optional<size_t> Lowerer::FindInterfaceScopeForExpr(const lang::Expr& base_expr,
-                                                         std::optional<size_t> sidx,
-                                                         const LocalFrameBuilder* fb) const {
+std::optional<size_t> Lowerer::FindInterfaceScopeForExprUncached(
+    const lang::Expr& base_expr, std::optional<size_t> sidx, const LocalFrameBuilder* fb) const {
   auto by_name = [&](std::string_view raw) -> std::optional<size_t> {
     if (raw.empty()) {
       return std::nullopt;

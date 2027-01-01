@@ -510,6 +510,7 @@ const LocalFrameBuilder* GetActiveLocalFrame() noexcept {
 }
 
 const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexcept {
+  (void)BumpExprMemoContextEpoch();
   const LocalFrameBuilder* prev = g_active_local_frame;
   g_active_local_frame = fb;
   return prev;
@@ -518,6 +519,7 @@ const LocalFrameBuilder* SetActiveLocalFrame(const LocalFrameBuilder* fb) noexce
 void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang::ImportDecl>& imps,
                           const std::vector<lang::ImportDecl>*& active_imps,
                           std::unordered_map<std::string, lang::ResolvedType>* block_tds) {
+  (void)BumpExprMemoContextEpoch();
   auto* st = new SavedBlockFrameState();
   st->fb = fb;
   st->imp_slot = &active_imps;
@@ -551,6 +553,7 @@ void* PushBlockFrameGuard(LocalFrameBuilder* fb, const lang::CompactVector<lang:
 }
 
 void PopBlockFrameGuard(void* raw) noexcept {
+  (void)BumpExprMemoContextEpoch();
   auto* st = static_cast<SavedBlockFrameState*>(raw);
   if (st == nullptr) {
     return;

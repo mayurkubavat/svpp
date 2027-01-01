@@ -396,15 +396,7 @@ Result<ir::IrExprPtr> Lowerer::LowerExprCall(const lang::CallExpr& node, std::op
 namespace {
 
 void EraseLocalNameConflicts(LocalFrameBuilder& fb, const std::string& name) {
-  fb.slot_by_name.erase(name);
-  fb.type_by_name.erase(name);
-  fb.static_signals.erase(name);
-  fb.static_types.erase(name);
-  fb.static_arrays.erase(name);
-  fb.local_val_params.erase(name);
-  fb.local_real_params.erase(name);
-  fb.local_str_params.erase(name);
-  fb.local_array_params.erase(name);
+  fb.EraseAllLocalBindings(name);
 }
 
 }  // namespace
@@ -428,7 +420,7 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
       return false;
     }
     EraseLocalNameConflicts(fb, lv.name);
-    fb.local_array_params.insert_or_assign(lv.name, std::move(*arr));
+    fb.SetLocalArrayParam(lv.name, std::move(*arr));
     return true;
   }
 
@@ -436,7 +428,7 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
   if (lrt.kind == lang::BaseTypeKind::kReal) {
     if (auto rv = EvalStaticReal(*lv.init, eval_sidx, &fb); rv.has_value()) {
       EraseLocalNameConflicts(fb, lv.name);
-      fb.local_real_params.insert_or_assign(lv.name, *rv);
+      fb.SetLocalRealParam(lv.name, *rv);
       return true;
     }
     return false;
@@ -446,12 +438,12 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
   if (lrt.kind == lang::BaseTypeKind::kString) {
     if (auto sv = EvalStaticString(*lv.init, eval_sidx, &fb); sv.has_value()) {
       EraseLocalNameConflicts(fb, lv.name);
-      fb.local_str_params.insert_or_assign(lv.name, std::move(*sv));
+      fb.SetLocalStrParam(lv.name, std::move(*sv));
       return true;
     }
     if (auto cv = EvalStaticLogic(*lv.init, eval_sidx, &fb); cv.has_value()) {
       EraseLocalNameConflicts(fb, lv.name);
-      fb.local_str_params.insert_or_assign(lv.name, UnpackLogicToString(*cv));
+      fb.SetLocalStrParam(lv.name, UnpackLogicToString(*cv));
       return true;
     }
     return false;
@@ -459,10 +451,9 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
   if (auto sv = EvalStaticString(*lv.init, eval_sidx, &fb); sv.has_value()) {
     EraseLocalNameConflicts(fb, lv.name);
     if (IsExplicitIntegralParamType(lv.type, opt_sidx)) {
-      fb.local_val_params.insert_or_assign(
-          lv.name, PackStringLiteralToLogic4(*sv, lrt.width, lrt.is_signed));
+      fb.SetLocalValParam(lv.name, PackStringLiteralToLogic4(*sv, lrt.width, lrt.is_signed));
     } else {
-      fb.local_str_params.insert_or_assign(lv.name, std::move(*sv));
+      fb.SetLocalStrParam(lv.name, std::move(*sv));
     }
     return true;
   }
@@ -485,7 +476,7 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
         }
       }
       EraseLocalNameConflicts(fb, lv.name);
-      fb.local_val_params.insert_or_assign(lv.name, std::move(coerced));
+      fb.SetLocalValParam(lv.name, std::move(coerced));
       return true;
     }
   }
@@ -505,13 +496,13 @@ bool Lowerer::TryBindLocalParam(const lang::VarDecl& lv, const lang::ResolvedTyp
       }
     }
     EraseLocalNameConflicts(fb, lv.name);
-    fb.local_val_params.insert_or_assign(lv.name, std::move(coerced));
+    fb.SetLocalValParam(lv.name, std::move(coerced));
     return true;
   }
   if (is_untyped) {
     if (auto rv = EvalStaticReal(*lv.init, eval_sidx, &fb); rv.has_value()) {
       EraseLocalNameConflicts(fb, lv.name);
-      fb.local_real_params.insert_or_assign(lv.name, *rv);
+      fb.SetLocalRealParam(lv.name, *rv);
       return true;
     }
   }

@@ -485,6 +485,16 @@ Result<sim::DpiArgVal> DpiRuntime::CallImport(const ir::SimSubprogram& sub,
   detail::ScopedDpiScopeGuard scope_guard(call_scope);
 
   if (const auto bit = builtins_.find(sub.dpi_c_name); bit != builtins_.end()) {
+    for (size_t i = 0u; i < sub.args.size() && i < args.size(); ++i) {
+      if (args[i].is_open_array && args[i].open_array.has_flat_buf) {
+        detail::UnmarshalCToFixedArray(sub.args[i],
+                                       reinterpret_cast<const uint8_t*>(args[i].open_array.flat_buf.data()),
+                                       args[i].open_array.flat_byte_size, args[i].open_array);
+        args[i].open_array.has_flat_buf = false;
+        args[i].open_array.flat_buf.clear();
+        args[i].open_array.flat_byte_size = 0u;
+      }
+    }
     return bit->second(scope_path, args);
   }
   SVPP_ASSIGN_OR_RETURN(void* sym, ResolveImportSymbol(sub.dpi_c_name));

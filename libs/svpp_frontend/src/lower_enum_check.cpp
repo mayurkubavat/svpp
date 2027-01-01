@@ -90,17 +90,12 @@ void Lowerer::BindLocalEnumLiterals(const lang::ResolvedType& type, LocalFrameBu
   }
   (void)RegisterEnumType(type);
   for (const auto& [mname, mval] : type.enum_members) {
-    fb->EraseLocalParam(mname);
-    fb->slot_by_name.erase(mname);
-    fb->type_by_name.erase(mname);
-    fb->static_signals.erase(mname);
-    fb->static_types.erase(mname);
-    fb->static_arrays.erase(mname);
+    fb->EraseAllLocalBindings(mname);
     Logic4 val = mval.Resize(std::max<uint32_t>(1u, type.width), type.is_signed);
     if (!type.four_state) {
       val = val.ToTwoState();
     }
-    fb->local_val_params.insert_or_assign(mname, std::move(val));
+    fb->SetLocalValParam(mname, std::move(val));
   }
 }
 
