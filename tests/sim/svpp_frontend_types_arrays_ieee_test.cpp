@@ -3474,4 +3474,164 @@ endmodule
   EXPECT_EQ(res->stdout_text, "REEXP=234 CRV=1,1234\n");
 }
 
+TEST(SvppFrontendTypesArraysIeeeTest, StructFieldPackedDimsPeelingAssignPatterns) {
+  auto res = CompileAndRun(R"sv(
+module top;
+  typedef struct packed {
+    logic [7:0] a;
+    logic [7:0] b;
+  } sub_t;
+
+  typedef struct packed {
+    sub_t [3:0] sub_arr;
+  } pkt_t;
+
+  typedef struct {
+    sub_t [1:0] mat [2];
+  } holder_t;
+
+  typedef struct packed {
+    logic [1:0][3:0][7:0] bytes;
+  } frame_t;
+
+  pkt_t pkt;
+  pkt_t pkt_cont;
+  sub_t echoed;
+  holder_t h;
+  frame_t f;
+
+  assign pkt_cont.sub_arr[1] = '{a: 8'h9A, b: 8'hBC};
+
+  initial begin
+    pkt = '0;
+    pkt.sub_arr[1] = '{a: 8'h12, b: 8'h34};
+    echoed = (pkt.sub_arr[0] = '{a: 8'hDE, b: 8'hAD});
+
+    h.mat[0][0] = '{a: 8'h11, b: 8'h22};
+    h.mat[0][1] = '{a: 8'h56, b: 8'h78};
+    h.mat[1][0] = '{a: 8'h33, b: 8'h44};
+
+    f = '0;
+    f.bytes[0] = '{8'h01, 8'h02, 8'h03, 8'h04};
+
+    #1;
+    $display("PKT=%02h,%02h,%02h,%02h,%02h,%02h,%04h",
+             pkt.sub_arr[1].a, pkt.sub_arr[1].b,
+             pkt.sub_arr[0].a, pkt.sub_arr[0].b,
+             echoed.a, echoed.b,
+             pkt.sub_arr[2]);
+    $display("CONT=%02h,%02h", pkt_cont.sub_arr[1].a, pkt_cont.sub_arr[1].b);
+    $display("MAT=%02h,%02h,%02h,%02h,%02h,%02h",
+             h.mat[0][0].a, h.mat[0][0].b,
+             h.mat[0][1].a, h.mat[0][1].b,
+             h.mat[1][0].a, h.mat[1][0].b);
+    $display("BYTES=%02h,%02h,%02h,%02h,%08h",
+             f.bytes[0][3], f.bytes[0][2], f.bytes[0][1], f.bytes[0][0],
+             f.bytes[1]);
+    $finish;
+  end
+endmodule
+)sv");
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text,
+            "PKT=12,34,de,ad,de,ad,0000\n"
+            "CONT=9a,bc\n"
+            "MAT=11,22,56,78,33,44\n"
+            "BYTES=01,02,03,04,00000000\n");
+}
+
+TEST(SvppFrontendTypesArraysIeeeTest, CompatClockingDrivenUndrivenParentLogicCoercion) {
+  const std::string src = R"sv(
+module drv_wire_child(input logic clk, input wire [7:0] d);
+  clocking cb @(posedge clk);
+    output #0 d;
+  endclocking
+  initial begin
+    @(cb);
+    cb.d <= 8'hAA;
+  end
+endmodule
+
+interface drv_logic_if(input logic clk, input logic [7:0] d);
+  clocking cb @(posedge clk);
+    output #0 d;
+  endclocking
+  initial begin
+    @(cb);
+    cb.d <= 8'h5A;
+  end
+endinterface
+
+interface drv_var_if(input logic clk, input var logic [7:0] d);
+  clocking cb @(posedge clk);
+    output #0 d;
+  endclocking
+  initial begin
+    @(cb);
+    cb.d <= 8'h6B;
+  end
+endinterface
+
+module out_src_child(output logic [7:0] y);
+  initial y = 8'h77;
+endmodule
+
+module top;
+  logic clk = 0;
+  logic [7:0] bus;
+  logic [7:0] if_bus;
+  logic [7:0] if_var_bus;
+  logic [7:0] init_d = 8'h55;
+  logic [7:0] proc_d;
+  logic [7:0] child_out_d;
+  logic [7:0] xmr_d;
+
+  drv_wire_child u_undriven(.clk(clk), .d(bus));
+  drv_logic_if u_if(.clk(clk), .d(if_bus));
+  drv_var_if u_var_if(.clk(clk), .d(if_var_bus));
+  drv_wire_child u_init(.clk(clk), .d(init_d));
+  drv_wire_child u_proc(.clk(clk), .d(proc_d));
+  out_src_child u_out(.y(child_out_d));
+  drv_wire_child u_child_out(.clk(clk), .d(child_out_d));
+  drv_wire_child u_xmr(.clk(clk), .d(xmr_d));
+
+  always #5 clk = ~clk;
+
+  initial begin
+    proc_d = 8'h33;
+    top.xmr_d = 8'h44;
+    #20;
+    $display("BUS=%02h IF=%02h IFV=%02h INIT=%02h PROC=%02h COUT=%02h XMR=%02h",
+             bus, if_bus, if_var_bus, init_d, proc_d, child_out_d, xmr_d);
+    $finish;
+  end
+endmodule
+)sv";
+
+  // Strict IEEE 1800-2023 §23.3.3.2 / §23.3.3.7.1 mode: parent `logic` variables never collapse.
+  svpp::frontend::CompileOptions strict_opts;
+  strict_opts.vcs_compat_ops = false;
+  auto strict_res = CompileAndRun(src, strict_opts);
+  ASSERT_TRUE(strict_res.has_value()) << strict_res.error().Format();
+  EXPECT_EQ(strict_res->stdout_text, "BUS=xx IF=xx IFV=xx INIT=55 PROC=33 COUT=77 XMR=44\n");
+
+  // Compatibility mode (`vcs_compat_ops`): provably undriven parent `logic` coerces cleanly,
+  // while initialized, procedurally driven, child-output-driven, and XMR-driven variables do not.
+  svpp::frontend::CompileOptions compat_opts;
+  compat_opts.vcs_compat_ops = true;
+  auto compat_design = svpp::frontend::CompileString("compat_clk_coercion.sv", src, compat_opts);
+  ASSERT_TRUE(compat_design.has_value()) << compat_design.error().Format();
+  const auto if_var_sid = compat_design->FindSignal("top.if_var_bus");
+  ASSERT_TRUE(if_var_sid.has_value());
+  EXPECT_EQ(compat_design->signals[if_var_sid->Index()].net_kind, svpp::NetKind::kVar);
+  const auto bus_sid = compat_design->FindSignal("top.bus");
+  ASSERT_TRUE(bus_sid.has_value());
+  EXPECT_EQ(compat_design->signals[bus_sid->Index()].net_kind, svpp::NetKind::kWire);
+
+  svpp::sim::Kernel kernel(*compat_design);
+  auto compat_res = kernel.Run();
+  ASSERT_TRUE(compat_res.has_value()) << compat_res.error().Format();
+  EXPECT_EQ(compat_res->stdout_text, "BUS=aa IF=5a IFV=6b INIT=55 PROC=33 COUT=77 XMR=44\n");
+}
+
 }  // namespace

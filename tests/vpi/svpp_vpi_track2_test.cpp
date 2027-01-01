@@ -1030,4 +1030,233 @@ TEST(SvppVpiTrack2Test, AssertionVpiMultiInstanceScopingAndIeee1735Protection) {
   }
 }
 
+TEST(SvppVpiTrack2Test, VpiSessionPhaseHookCapabilitiesAndParallelValueChange) {
+  std::string sv = R"(
+    module tile_stage (
+      input  logic        clk,
+      input  logic        rst_n,
+      input  logic [15:0] seed,
+      output logic [15:0] out_q
+    );
+      logic [15:0] a, b, c;
+      always_comb begin
+        logic [15:0] t;
+        t = out_q ^ seed;
+        for (int k = 0; k < 6; k++) t = (t << 1) ^ (t >> 2) ^ 16'(k + 3);
+        a = t;
+      end
+      always_comb b = a + 16'h0101;
+      always_comb c = b ^ 16'h0F0F;
+      always_ff @(posedge clk) begin
+        if (!rst_n) out_q <= seed;
+        else        out_q <= c;
+      end
+    endmodule
+
+    module top;
+      logic clk = 0;
+      logic rst_n = 0;
+      logic [7:0] mem [0:3];
+      always #5 clk = ~clk;
+
+      p_rst_ok: assert property (@(posedge clk) rst_n |-> (q_0 !== 16'hx));
+  )";
+
+  for (int i = 0; i < 48; ++i) {
+    sv += "      logic [15:0] q_" + std::to_string(i) + ";\n";
+    sv += "      tile_stage u_" + std::to_string(i) + " (.clk(clk), .rst_n(rst_n), .seed(16'd" +
+          std::to_string(100 + i * 7) + "), .out_q(q_" + std::to_string(i) + "));\n";
+  }
+
+  sv += R"(
+      initial begin
+        mem[0] = 8'h10;
+        mem[1] = 8'h20;
+        #12 rst_n = 1'b1;
+        repeat (10) begin
+          @(posedge clk);
+          mem[0] <= mem[0] + 8'h03;
+        end
+        #2 $finish;
+      end
+    endmodule
+  )";
+
+  auto design = svpp::frontend::CompileString("vpi_phase_cap_par.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // 1. Capability toggle checks on VpiSession::Impl PhaseHook (0 watchers -> sig VC -> array VC ->
+  //    assertion cb -> all removed).
+  {
+    svpp::sim::Kernel kernel(*design);
+    svpp::vpi::VpiSession vpi(*design, kernel);
+    svpp::sim::PhaseHook* hook = kernel.GetPhaseHook();
+    ASSERT_NE(hook, nullptr);
+
+    EXPECT_FALSE(hook->WantsSignalChanges());
+    EXPECT_FALSE(hook->WantsDeltaEvents());
+
+    // Registering a non-value-change callback (cbStartOfSimulation) keeps both false.
+    auto noop_cb = [](p_cb_data /*data*/) -> PLI_INT32 { return 0; };
+    s_cb_data start_cbd{};
+    start_cbd.reason = cbStartOfSimulation;
+    start_cbd.cb_rtn = noop_cb;
+    vpiHandle cb_start = vpi_register_cb(&start_cbd);
+    ASSERT_NE(cb_start, nullptr);
+    EXPECT_FALSE(hook->WantsSignalChanges());
+    EXPECT_FALSE(hook->WantsDeltaEvents());
+    EXPECT_EQ(vpi_remove_cb(cb_start), 1);
+
+    // Registering cbValueChange on a signal flips both to true.
+    vpiHandle q0_h = vpi_handle_by_name("top.q_0", nullptr);
+    ASSERT_NE(q0_h, nullptr);
+    s_vpi_value vc_val{};
+    vc_val.format = vpiIntVal;
+    s_cb_data sig_cbd{};
+    sig_cbd.reason = cbValueChange;
+    sig_cbd.cb_rtn = noop_cb;
+    sig_cbd.obj = q0_h;
+    sig_cbd.value = &vc_val;
+    vpiHandle cb_sig = vpi_register_cb(&sig_cbd);
+    ASSERT_NE(cb_sig, nullptr);
+    EXPECT_TRUE(hook->WantsSignalChanges());
+    EXPECT_TRUE(hook->WantsDeltaEvents());
+
+    // Registering cbValueChange on an array word keeps both true until both are removed.
+    vpiHandle mem_h = vpi_handle_by_name("top.mem", nullptr);
+    ASSERT_NE(mem_h, nullptr);
+    vpiHandle mem0_h = vpi_handle_by_index(mem_h, 0);
+    ASSERT_NE(mem0_h, nullptr);
+    s_cb_data arr_cbd{};
+    arr_cbd.reason = cbValueChange;
+    arr_cbd.cb_rtn = noop_cb;
+    arr_cbd.obj = mem0_h;
+    arr_cbd.value = &vc_val;
+    vpiHandle cb_arr = vpi_register_cb(&arr_cbd);
+    ASSERT_NE(cb_arr, nullptr);
+    EXPECT_TRUE(hook->WantsSignalChanges());
+    EXPECT_TRUE(hook->WantsDeltaEvents());
+
+    EXPECT_EQ(vpi_remove_cb(cb_sig), 1);
+    EXPECT_TRUE(hook->WantsSignalChanges());
+    EXPECT_TRUE(hook->WantsDeltaEvents());
+
+    EXPECT_EQ(vpi_remove_cb(cb_arr), 1);
+    EXPECT_FALSE(hook->WantsSignalChanges());
+    EXPECT_FALSE(hook->WantsDeltaEvents());
+    EXPECT_EQ(vpi_free_object(mem0_h), 1);
+
+    // Registering a VPI assertion callback flips both to true, removing flips both back to false.
+    vpiHandle assert_h = vpi_handle_by_name("top.p_rst_ok", nullptr);
+    ASSERT_NE(assert_h, nullptr);
+    auto noop_assert = [](PLI_INT32 /*r*/, p_vpi_time /*t*/, vpiHandle /*a*/,
+                          p_vpi_attempt_info /*i*/, PLI_BYTE8* /*u*/) -> PLI_INT32 { return 0; };
+    vpiHandle cb_a = vpi_register_assertion_cb(assert_h, cbAssertionSuccess, noop_assert, nullptr);
+    ASSERT_NE(cb_a, nullptr);
+    EXPECT_TRUE(hook->WantsSignalChanges());
+    EXPECT_TRUE(hook->WantsDeltaEvents());
+
+    EXPECT_EQ(vpi_remove_cb(cb_a), 1);
+    EXPECT_FALSE(hook->WantsSignalChanges());
+    EXPECT_FALSE(hook->WantsDeltaEvents());
+    EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+    EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+  }
+
+  // 2. Idle VpiSession (0 VC/assertion callbacks) under parallel backend keeps fast-env/levelized
+  //    delta count identical to no-VPI parallel baseline.
+  svpp::sim::RunOptions par_opts;
+  par_opts.backend = svpp::sim::BackendKind::kCpuParallel;
+  par_opts.threads = 4u;
+  uint64_t baseline_par_deltas = 0u;
+  {
+    svpp::sim::Kernel base_k(*design, par_opts);
+    auto res = base_k.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    baseline_par_deltas = res->delta_count;
+  }
+  {
+    svpp::sim::Kernel vpi_k(*design, par_opts);
+    svpp::vpi::VpiSession vpi(*design, vpi_k);
+    auto res = vpi.Run();
+    ASSERT_TRUE(res.has_value()) << res.error().Format();
+    EXPECT_EQ(res->delta_count, baseline_par_deltas)
+        << "Idle VpiSession must preserve levelized parallel comb delta count";
+  }
+
+  // 3. Active cbValueChange callbacks fire identically on scalar and parallel (4-thread) backends.
+  struct VcTrace {
+    std::vector<int32_t> q0_vals;
+    std::vector<int32_t> q47_vals;
+    std::vector<int32_t> mem0_vals;
+  };
+  auto run_vc_trace = [&](svpp::sim::BackendKind bk, uint32_t threads) -> VcTrace {
+    svpp::sim::RunOptions opts;
+    opts.backend = bk;
+    opts.threads = threads;
+    svpp::sim::Kernel k(*design, opts);
+    svpp::vpi::VpiSession vpi(*design, k);
+    VcTrace tr;
+
+    auto record_vec = [](p_cb_data data) -> PLI_INT32 {
+      if (data != nullptr && data->user_data != nullptr && data->value != nullptr) {
+        auto* vec = reinterpret_cast<std::vector<int32_t>*>(data->user_data);
+        vec->push_back(data->value->value.integer);
+      }
+      return 0;
+    };
+
+    vpiHandle q0_h = vpi_handle_by_name("top.q_0", nullptr);
+    vpiHandle q47_h = vpi_handle_by_name("top.q_47", nullptr);
+    vpiHandle mem_h = vpi_handle_by_name("top.mem", nullptr);
+    vpiHandle mem0_h = vpi_handle_by_index(mem_h, 0);
+    EXPECT_NE(q0_h, nullptr);
+    EXPECT_NE(q47_h, nullptr);
+    EXPECT_NE(mem0_h, nullptr);
+
+    s_vpi_value vfmt{};
+    vfmt.format = vpiIntVal;
+    auto reg = [&](vpiHandle target, std::vector<int32_t>* sink) -> vpiHandle {
+      s_cb_data cbd{};
+      cbd.reason = cbValueChange;
+      cbd.cb_rtn = record_vec;
+      cbd.obj = target;
+      cbd.value = &vfmt;
+      cbd.user_data = reinterpret_cast<PLI_BYTE8*>(sink);
+      return vpi_register_cb(&cbd);
+    };
+
+    vpiHandle c0 = reg(q0_h, &tr.q0_vals);
+    vpiHandle c1 = reg(q47_h, &tr.q47_vals);
+    vpiHandle c2 = reg(mem0_h, &tr.mem0_vals);
+    EXPECT_NE(c0, nullptr);
+    EXPECT_NE(c1, nullptr);
+    EXPECT_NE(c2, nullptr);
+    EXPECT_TRUE(k.GetPhaseHook()->WantsSignalChanges());
+
+    auto res = vpi.Run();
+    EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().Format());
+
+    EXPECT_EQ(vpi_remove_cb(c0), 1);
+    EXPECT_EQ(vpi_remove_cb(c1), 1);
+    EXPECT_EQ(vpi_remove_cb(c2), 1);
+    EXPECT_EQ(vpi_free_object(mem0_h), 1);
+    EXPECT_FALSE(k.GetPhaseHook()->WantsSignalChanges());
+    EXPECT_FALSE(k.GetPhaseHook()->WantsDeltaEvents());
+    EXPECT_EQ(vpi.ActiveCallbackCount(), 0u);
+    EXPECT_EQ(vpi.ActiveTransientHandleCount(), 0u);
+    return tr;
+  };
+
+  const VcTrace scalar_tr = run_vc_trace(svpp::sim::BackendKind::kCpuScalar, 1u);
+  const VcTrace parallel_tr = run_vc_trace(svpp::sim::BackendKind::kCpuParallel, 4u);
+
+  EXPECT_GE(scalar_tr.q0_vals.size(), 10u);
+  EXPECT_GE(scalar_tr.q47_vals.size(), 10u);
+  EXPECT_GE(scalar_tr.mem0_vals.size(), 10u);
+  EXPECT_EQ(parallel_tr.q0_vals, scalar_tr.q0_vals);
+  EXPECT_EQ(parallel_tr.q47_vals, scalar_tr.q47_vals);
+  EXPECT_EQ(parallel_tr.mem0_vals, scalar_tr.mem0_vals);
+}
+
 }  // namespace

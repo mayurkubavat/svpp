@@ -274,8 +274,18 @@ Status WaveDumpManager::OpenEntryNow(DatabaseEntry& entry, uint64_t current_time
           ErrorCode::kIo, fmt::format("VCD write error initializing '{}'", entry.path.string())));
     }
   }
-  entry.state = start_paused ? DbState::kPaused : DbState::kStreaming;
+  SetEntryState(entry, start_paused ? DbState::kPaused : DbState::kStreaming);
   return OkStatus();
+}
+
+void WaveDumpManager::SetEntryState(DatabaseEntry& entry, DbState next) noexcept {
+  if (entry.state == DbState::kStreaming && streaming_count_ > 0u) {
+    --streaming_count_;
+  }
+  entry.state = next;
+  if (entry.state == DbState::kStreaming) {
+    ++streaming_count_;
+  }
 }
 
 void WaveDumpManager::ResyncFstEntry(DatabaseEntry& entry, uint64_t current_time,
@@ -321,7 +331,7 @@ void WaveDumpManager::ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t 
       return;
     case DbState::kPending:
       if (!enabled) {
-        entry.state = DbState::kPaused;
+        SetEntryState(entry, DbState::kPaused);
       }
       return;
     case DbState::kPaused:
@@ -329,7 +339,7 @@ void WaveDumpManager::ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t 
         return;
       }
       if (!entry.IsWriterOpen()) {
-        entry.state = DbState::kPending;
+        SetEntryState(entry, DbState::kPending);
         return;
       }
       if (entry.format == DumpFormat::kFst) {
@@ -340,7 +350,7 @@ void WaveDumpManager::ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t 
       } else {
         entry.vcd_writer.SetDumpEnabled(true, current_time, state);
       }
-      entry.state = DbState::kStreaming;
+      SetEntryState(entry, DbState::kStreaming);
       return;
     case DbState::kStreaming:
       if (enabled) {
@@ -351,7 +361,7 @@ void WaveDumpManager::ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t 
       } else {
         entry.vcd_writer.SetDumpEnabled(false, current_time, state);
       }
-      entry.state = DbState::kPaused;
+      SetEntryState(entry, DbState::kPaused);
       return;
   }
 }
@@ -440,7 +450,7 @@ Status WaveDumpManager::CloseDatabase(std::string_view db_name) {
       }
     }
   }
-  entry->state = DbState::kClosed;
+  SetEntryState(*entry, DbState::kClosed);
   if (default_db_ == entry->name) {
     default_db_.clear();
     for (const auto& other : entries_) {
@@ -472,7 +482,7 @@ Status WaveDumpManager::CloseAll() {
         }
       }
     }
-    entry->state = DbState::kClosed;
+    SetEntryState(*entry, DbState::kClosed);
   }
   default_db_.clear();
   return first_err;

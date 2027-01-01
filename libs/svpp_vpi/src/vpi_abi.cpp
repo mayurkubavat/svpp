@@ -603,6 +603,7 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
          entry.watch_kind == svpp::vpi::HandleKind::kStructMember) &&
         entry.watch_primary < ctx->sig_vc_watchers.size()) {
       ctx->sig_vc_watchers[entry.watch_primary].push_back(cb_idx);
+      ++ctx->active_vc_watchers_;
       if (entry.watch_kind == svpp::vpi::HandleKind::kBitSelect ||
           entry.watch_kind == svpp::vpi::HandleKind::kStructMember) {
         if (ctx->last_watched_sig_val.find(entry.watch_primary) ==
@@ -618,6 +619,7 @@ vpiHandle vpi_register_cb(p_cb_data cb_data_p) {
                entry.watch_primary < ctx->design.arrays.size()) {
       const uint64_t key = svpp::vpi::MakeArrayWatchKey(entry.watch_primary, entry.watch_secondary);
       ctx->arr_vc_watchers[key].push_back(cb_idx);
+      ++ctx->active_vc_watchers_;
     }
   } else if (cb_data_p->reason == cbStartOfSimulation || cb_data_p->reason == cbEndOfSimulation) {
     ctx->lifecycle_cbs.push_back(cb_idx);

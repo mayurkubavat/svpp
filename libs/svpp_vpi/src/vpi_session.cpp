@@ -269,10 +269,11 @@ void VpiSession::Impl::UnregisterWatcher(uint32_t cb_idx) {
   }
   const RegisteredCb& cb = callbacks[cb_idx];
   if (cb.reason == cbValueChange) {
+    size_t removed = 0u;
     if (cb.watch_kind == HandleKind::kSignal || cb.watch_kind == HandleKind::kBitSelect ||
         cb.watch_kind == HandleKind::kStructMember) {
       if (cb.watch_primary < sig_vc_watchers.size()) {
-        EraseCbFromVec(sig_vc_watchers[cb.watch_primary], cb_idx);
+        removed = std::erase(sig_vc_watchers[cb.watch_primary], cb_idx);
         if (sig_vc_watchers[cb.watch_primary].empty()) {
           last_watched_sig_val.erase(cb.watch_primary);
         }
@@ -280,12 +281,13 @@ void VpiSession::Impl::UnregisterWatcher(uint32_t cb_idx) {
     } else if (cb.watch_kind == HandleKind::kArrayWord) {
       const uint64_t key = MakeArrayWatchKey(cb.watch_primary, cb.watch_secondary);
       if (auto it = arr_vc_watchers.find(key); it != arr_vc_watchers.end()) {
-        EraseCbFromVec(it->second, cb_idx);
+        removed = std::erase(it->second, cb_idx);
         if (it->second.empty()) {
           arr_vc_watchers.erase(it);
         }
       }
     }
+    active_vc_watchers_ = (active_vc_watchers_ >= removed) ? (active_vc_watchers_ - removed) : 0u;
   } else if (cb.reason == cbStartOfSimulation || cb.reason == cbEndOfSimulation) {
     EraseCbFromVec(lifecycle_cbs, cb_idx);
   } else if (cb.reason == cbForce || cb.reason == cbRelease) {

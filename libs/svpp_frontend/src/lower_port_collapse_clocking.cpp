@@ -210,6 +210,61 @@ bool Lowerer::IsParentSignalInClocking(size_t parent_ctx_idx, const std::string&
   return false;
 }
 
+bool Lowerer::IsProvablyUndrivenParentVar(size_t parent_ctx_idx, const std::string& parent_name,
+                                          SignalId psig_id) const noexcept {
+  if (preserve_port_signals_ || parent_ctx_idx >= scopes_.size() || !psig_id.IsValid() ||
+      psig_id.Index() >= design_.signals.size()) {
+    return false;
+  }
+  const ir::SimSignal& psig = design_.signals[psig_id.Index()];
+  if (psig.is_const || psig.is_real || psig.hvl_kind != ir::HvlKind::kNone ||
+      psig.is_user_nettype || !psig.embedded_handle_offsets.empty() || !psig.scope.IsValid() ||
+      psig.scope.Index() >= scopes_.size() || scopes_[psig.scope.Index()].scope_id != psig.scope) {
+    return false;
+  }
+  auto check_undriven_in = [&](const ScopeContext& sc, const std::string& nm) noexcept -> bool {
+    if (nm.empty() || sc.elab == nullptr || sc.elab->decl == nullptr) {
+      return false;
+    }
+    if (sc.signals_with_init.contains(nm) ||
+        HasKeyName(port_collapse_.body_written_local_names, sc.elab->decl, nm) ||
+        HasKeyName(port_collapse_.xmr_written_inst_signals, sc.elab, nm) ||
+        port_collapse_.xmr_written_leaf_names.contains(nm) ||
+        HasKeyName(port_collapse_.forced_local_names, sc.elab->decl, nm) ||
+        HasKeyName(port_collapse_.forced_inst_signals, sc.elab, nm) ||
+        port_collapse_.forced_xmr_leaf_names.contains(nm) ||
+        sc.child_non_input_port_writers.contains(nm)) {
+      return false;
+    }
+    return true;
+  };
+  const ScopeContext& pctx = scopes_[parent_ctx_idx];
+  const ScopeContext& owner_ctx = scopes_[psig.scope.Index()];
+  if (!check_undriven_in(owner_ctx, psig.name)) {
+    return false;
+  }
+  if (const size_t dot = psig.name.rfind('.'); dot != std::string::npos) {
+    const std::string leaf = psig.name.substr(dot + 1u);
+    if (!check_undriven_in(owner_ctx, leaf)) {
+      return false;
+    }
+  }
+  if (!parent_name.empty() && (psig.scope != pctx.scope_id || parent_name != psig.name)) {
+    if (!check_undriven_in(pctx, parent_name)) {
+      return false;
+    }
+  }
+  if (owner_ctx.parent_ctx_idx.has_value() && owner_ctx.elab != nullptr) {
+    for (const lang::ElaboratedSignal& pp : owner_ctx.elab->Ports()) {
+      if (pp.name == psig.name &&
+          (pp.port_dir == lang::PortDir::kInput || pp.port_dir == lang::PortDir::kInout)) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
+
 SignalId Lowerer::FollowCanonicalClockingSignal(SignalId sid) const {
   std::unordered_set<uint32_t> visited;
   while (sid.IsValid() && sid.Index() < design_.signals.size() &&

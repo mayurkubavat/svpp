@@ -284,6 +284,7 @@ struct VpiSession::Impl final : public sim::PhaseHook,
   size_t active_callbacks = 0;
   std::vector<std::vector<uint32_t>> sig_vc_watchers;  ///< Indexed by SignalId
   std::unordered_map<uint64_t, std::vector<uint32_t>> arr_vc_watchers;
+  size_t active_vc_watchers_ = 0u;
   std::unordered_map<uint32_t, Logic4> last_watched_sig_val;
   std::vector<uint32_t> lifecycle_cbs;      ///< StartOfSim / EndOfSim
   std::vector<uint32_t> force_release_cbs;  ///< cbForce / cbRelease
@@ -377,6 +378,13 @@ struct VpiSession::Impl final : public sim::PhaseHook,
                      ProcessId driver) override;
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
+  [[nodiscard]] bool WantsSignalChanges() const noexcept override {
+    return active_vc_watchers_ > 0u || has_vpi_assertion_cbs_ ||
+           (prev_hook != nullptr && prev_hook->WantsSignalChanges());
+  }
+  [[nodiscard]] bool WantsDeltaEvents() const noexcept override {
+    return WantsSignalChanges() || (prev_hook != nullptr && prev_hook->WantsDeltaEvents());
+  }
   [[nodiscard]] bool WantsBranchDecisions() const noexcept override {
     return prev_hook != nullptr && prev_hook->WantsBranchDecisions();
   }

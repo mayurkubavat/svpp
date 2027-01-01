@@ -595,7 +595,10 @@ namespace {
                                         std::vector<BcSigBinding>& out_bindings) {
   const auto sig_map = design.ProcessSigTable(proc);
   const size_t base_sz = out_bindings.size();
-  out_bindings.reserve(base_sz + prog.template_sig_refs.size());
+  const size_t need = base_sz + prog.template_sig_refs.size();
+  if (need > out_bindings.capacity()) {
+    out_bindings.reserve(std::max(need, out_bindings.capacity() * 2u));
+  }
   for (size_t k = 0u; k < prog.template_sig_refs.size(); ++k) {
     const SignalId rs = ir::ResolveTemplateSignal(prog.template_sig_refs[k], sig_map);
     if (!rs.IsValid() || rs.Index() >= state.SignalCount()) {
@@ -635,6 +638,16 @@ void TemplateBytecodeRuntime::Build(const ir::SimDesign& design, const StateBuff
   compiled_process_count_ = 0u;
 
   if (!cert.valid || !CertCoversSignalPlanes(cert, state)) return;
+
+  size_t elig_count = 0u;
+  for (size_t i = 0u; i < design.processes.size(); ++i) {
+    if ((i < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[i]) ||
+        (i < plan.four_state_narrow_cone_eligible.size() &&
+         plan.four_state_narrow_cone_eligible[i])) {
+      ++elig_count;
+    }
+  }
+  all_bindings_.reserve(elig_count * 4u);
 
   std::vector<uint8_t> template_attempted(design.process_templates.size(), 0u);
   for (size_t i = 0u; i < design.processes.size(); ++i) {

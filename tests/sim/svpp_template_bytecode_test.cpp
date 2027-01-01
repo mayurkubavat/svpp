@@ -1602,4 +1602,261 @@ endmodule
   ExpectSnapshotsMatch(*design, interp, par4, "ew_cyc interp vs parallel_4t");
 }
 
+// =============================================================================
+// 11. TemplateBytecodeRuntime::Build Linear-Time Scale Regression (4,000+ Procs)
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, TemplateBytecodeBuildScale4096ProcessesLinearTime) {
+  const std::string sv = R"(
+module wide_tile (
+  input  logic [31:0] a,
+  input  logic [31:0] b,
+  input  logic [31:0] c,
+  input  logic [31:0] d,
+  input  logic [31:0] e,
+  input  logic [31:0] f,
+  output logic [31:0] y0,
+  output logic [31:0] y1,
+  output logic [31:0] y2,
+  output logic [31:0] y3
+);
+  always_comb begin
+    y0 = (a + b) ^ (c - d);
+    y1 = (b + c) ^ (d - e);
+    y2 = (c + d) ^ (e - f);
+    y3 = (y0 ^ y1) + (y2 ^ a);
+  end
+endmodule
+
+module top;
+  logic [31:0] a0 = 32'h1, b0 = 32'h2, c0 = 32'h3, d0 = 32'h4, e0 = 32'h5, f0 = 32'h6;
+  logic [31:0] a1 = 32'h7, b1 = 32'h8, c1 = 32'h9, d1 = 32'hA, e1 = 32'hB, f1 = 32'hC;
+  logic [31:0] y0_0, y1_0, y2_0, y3_0;
+  logic [31:0] y0_1, y1_1, y2_1, y3_1;
+  wide_tile u0 (.a(a0), .b(b0), .c(c0), .d(d0), .e(e0), .f(f0),
+                .y0(y0_0), .y1(y1_0), .y2(y2_0), .y3(y3_0));
+  wide_tile u1 (.a(a1), .b(b1), .c(c1), .d(d1), .e(e1), .f(f1),
+                .y0(y0_1), .y1(y1_1), .y2(y2_1), .y3(y3_1));
+  initial #1 $finish;
+endmodule
+)";
+
+  auto design = CompileString("bc_scale_4096.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+
+  // Locate a template-backed eligible combinational process with 10 signal bindings so
+  // replicating it to 4,500+ processes exercises both pre-reserve and 2x geometric growth.
+  size_t seed_idx = design->processes.size();
+  for (size_t i = 0u; i < design->processes.size(); ++i) {
+    const auto& p = design->processes[i];
+    const bool elig =
+        (i < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[i]) ||
+        (i < plan.four_state_narrow_cone_eligible.size() &&
+         plan.four_state_narrow_cone_eligible[i]);
+    if (elig && p.template_id.IsValid()) {
+      seed_idx = i;
+      break;
+    }
+  }
+  ASSERT_LT(seed_idx, design->processes.size()) << "Expected a template-backed eligible process";
+
+  const svpp::ScopeId seed_scope = design->processes[seed_idx].scope;
+  const svpp::ir::TemplateId seed_template_id = design->processes[seed_idx].template_id;
+  const svpp::ir::SimProcessKind seed_kind = design->processes[seed_idx].kind;
+  const bool seed_is_reactive = design->processes[seed_idx].is_reactive;
+  const bool seed_is_var_init = design->processes[seed_idx].is_var_init;
+  const std::vector<SignalId> seed_reads = design->processes[seed_idx].read_signals;
+  const std::vector<SignalId> seed_writes = design->processes[seed_idx].write_signals;
+  const bool seed_elig2 =
+      seed_idx < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[seed_idx];
+  const bool seed_elig4 = seed_idx < plan.four_state_narrow_cone_eligible.size() &&
+                          plan.four_state_narrow_cone_eligible[seed_idx];
+
+  constexpr size_t kTargetEligibleProcs = 4500u;
+  design->processes.reserve(design->processes.size() + kTargetEligibleProcs);
+  plan.two_state_cone_eligible.resize(design->processes.size(), false);
+  plan.four_state_narrow_cone_eligible.resize(design->processes.size(), false);
+  for (size_t k = 0u; k < kTargetEligibleProcs; ++k) {
+    svpp::ir::SimProcess clone;
+    clone.id = svpp::ProcessId(static_cast<uint32_t>(design->processes.size()));
+    clone.scope = seed_scope;
+    clone.template_id = seed_template_id;
+    clone.kind = seed_kind;
+    clone.is_reactive = seed_is_reactive;
+    clone.is_var_init = seed_is_var_init;
+    clone.read_signals = seed_reads;
+    clone.write_signals = seed_writes;
+    design->processes.push_back(std::move(clone));
+    plan.two_state_cone_eligible.push_back(seed_elig2);
+    plan.four_state_narrow_cone_eligible.push_back(seed_elig4);
+  }
+
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+
+  TemplateBytecodeRuntime bc_rt;
+  const auto t0 = std::chrono::steady_clock::now();
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+  const auto t1 = std::chrono::steady_clock::now();
+  const double build_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+  EXPECT_GE(bc_rt.CompiledProcessCount(), static_cast<uint32_t>(kTargetEligibleProcs));
+  EXPECT_EQ(bc_rt.CompiledTemplateProgramCount(), 1u);
+  EXPECT_LT(build_ms, 500.0)
+      << "TemplateBytecodeRuntime::Build took " << build_ms << " ms for "
+      << bc_rt.CompiledProcessCount() << " processes (expected linear-time < 500 ms)";
+}
+
+// =============================================================================
+// 12. PhaseHook Capability Relaxation (WantsSignalChanges / WantsDeltaEvents / DPI)
+// =============================================================================
+
+namespace {
+
+class ConfigurableCapabilityHook final : public PhaseHook {
+ public:
+  ConfigurableCapabilityHook(bool wants_sig, bool wants_delta)
+      : wants_sig_(wants_sig), wants_delta_(wants_delta) {}
+
+  [[nodiscard]] bool WantsSignalChanges() const noexcept override { return wants_sig_; }
+  [[nodiscard]] bool WantsDeltaEvents() const noexcept override { return wants_delta_; }
+
+  void OnValueChange(uint64_t /*time*/, uint32_t /*delta*/, SignalId /*sig*/,
+                     const Logic4& /*value*/, svpp::ProcessId /*driver*/) override {
+    ++value_changes;
+  }
+
+  uint64_t value_changes = 0u;
+
+ private:
+  bool wants_sig_ = true;
+  bool wants_delta_ = true;
+};
+
+class IdleDpiDispatcher final : public svpp::sim::DpiDispatcher {
+ public:
+  svpp::Result<svpp::sim::DpiArgVal> CallImport(const svpp::ir::SimSubprogram& /*sub*/,
+                                                std::string_view /*scope_path*/,
+                                                std::vector<svpp::sim::DpiArgVal>& /*args*/)
+      override {
+    return svpp::sim::DpiArgVal{};
+  }
+};
+
+}  // namespace
+
+TEST(SvppTemplateBytecodeTest, FastEnvAndLevelizationHonorPhaseHookCapabilitiesAndDpi) {
+  constexpr int kTiles = 64;
+  std::string sv = R"(
+module level_tile (
+  input  logic        clk,
+  input  logic        rst_n,
+  input  logic [31:0] seed,
+  output logic [31:0] q_out
+);
+  logic [31:0] s0, s1, s2, s3;
+  always_comb begin
+    logic [31:0] acc;
+    acc = q_out ^ seed;
+    for (int k = 0; k < 8; k++) acc = (acc << 1) ^ (acc >> 3) ^ 32'(k * 17 + 5);
+    s0 = acc;
+  end
+  always_comb s1 = (s0 + 32'h1357_9BDF) ^ (s0 >> 5);
+  always_comb s2 = (s1 ^ 32'h2468_ACE1) + (s1 << 2);
+  always_comb s3 = (s2 + s0) ^ 32'h55AA_33CC;
+  always_ff @(posedge clk) begin
+    if (!rst_n) q_out <= seed;
+    else        q_out <= s3;
+  end
+endmodule
+
+module top;
+  logic clk = 0;
+  logic rst_n = 0;
+  always #5 clk = ~clk;
+)";
+
+  for (int i = 0; i < kTiles; ++i) {
+    sv += fmt::format(
+        "  logic [31:0] q_{0};\n"
+        "  level_tile u_{0} (.clk(clk), .rst_n(rst_n), .seed(32'h{1:08x}), .q_out(q_{0}));\n",
+        i, static_cast<uint32_t>(0x1020'3040u + static_cast<uint32_t>(i) * 0x0103'0507u));
+  }
+
+  sv += R"(
+  initial begin
+    #12 rst_n = 1'b1;
+    repeat (25) @(posedge clk);
+    #1;
+    $display("LVL q0=%08h q31=%08h q63=%08h", q_0, q_31, q_63);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_hook_cap_levelize.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  EXPECT_TRUE(plan.has_disjoint_parallel_commit);
+  EXPECT_GE(plan.max_comb_level, 3u) << "Expected multi-stage acyclic comb levels";
+
+  auto run_with = [&](BackendKind bk, uint32_t threads, PhaseHook* hook,
+                      svpp::sim::DpiDispatcher* dpi) -> RunSnapshot {
+    RunOptions opts;
+    opts.backend = bk;
+    opts.threads = threads;
+    Kernel k(*design, opts);
+    if (hook != nullptr) k.SetPhaseHook(hook);
+    if (dpi != nullptr) k.SetDpiDispatcher(dpi);
+    auto res = k.Run();
+    EXPECT_TRUE(res.has_value()) << (res.has_value() ? "" : res.error().Format());
+    RunSnapshot snap;
+    if (res.has_value()) snap.result = std::move(*res);
+    snap.fastpath_evals = k.FastPathEvalCount();
+    snap.signals.reserve(design->signals.size());
+    for (size_t i = 0u; i < design->signals.size(); ++i) {
+      snap.signals.push_back(
+          k.State().ReadEffective(SignalId(static_cast<uint32_t>(i))).value_or(Logic4::AllX(1)));
+    }
+    return snap;
+  };
+
+  for (BackendKind bk : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+    const uint32_t threads = (bk == BackendKind::kCpuParallel) ? 4u : 1u;
+
+    const RunSnapshot baseline = run_with(bk, threads, nullptr, nullptr);
+    EXPECT_GT(baseline.fastpath_evals, 0u);
+
+    // 1. Non-interfering PhaseHook + attached DpiDispatcher must preserve fast-env & levelization.
+    ConfigurableCapabilityHook quiet_hook(/*wants_sig=*/false, /*wants_delta=*/false);
+    IdleDpiDispatcher idle_dpi;
+    const RunSnapshot quiet_and_dpi = run_with(bk, threads, &quiet_hook, &idle_dpi);
+    ExpectSnapshotsMatch(*design, baseline, quiet_and_dpi, "baseline vs quiet_hook+dpi");
+    EXPECT_EQ(quiet_and_dpi.result.delta_count, baseline.result.delta_count)
+        << "Non-interfering PhaseHook + DpiDispatcher must keep levelized comb absorption active";
+    EXPECT_GT(quiet_and_dpi.fastpath_evals, 0u);
+    EXPECT_EQ(quiet_hook.value_changes, 0u);
+
+    // 2. Delta-sensitive hook (WantsSignalChanges=false, WantsDeltaEvents=true) disables
+    //    levelized absorption while preserving bit-exact results.
+    ConfigurableCapabilityHook delta_hook(/*wants_sig=*/false, /*wants_delta=*/true);
+    const RunSnapshot delta_run = run_with(bk, threads, &delta_hook, nullptr);
+    ExpectSnapshotsMatch(*design, baseline, delta_run, "baseline vs delta_hook");
+    EXPECT_GT(delta_run.result.delta_count, baseline.result.delta_count)
+        << "WantsDeltaEvents() == true must disable levelized comb delta absorption";
+
+    // 3. Signal-observing hook (WantsSignalChanges=true) disables fast-env & receives callbacks.
+    ConfigurableCapabilityHook sig_hook(/*wants_sig=*/true, /*wants_delta=*/false);
+    const RunSnapshot sig_run = run_with(bk, threads, &sig_hook, nullptr);
+    ExpectSnapshotsMatch(*design, baseline, sig_run, "baseline vs sig_hook");
+    EXPECT_GT(sig_run.result.delta_count, baseline.result.delta_count)
+        << "WantsSignalChanges() == true must fall back out of no_observer_fast_env";
+    EXPECT_GT(sig_hook.value_changes, 0u);
+  }
+}
+
 }  // namespace

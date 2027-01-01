@@ -466,20 +466,19 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
   const bool can_filter_comb = CanFilterParallelUnchangedWrites();
   const bool no_observer_fast_env =
-      owner_kernel_ != nullptr && owner_kernel_->hook_ == nullptr &&
-      owner_kernel_->code_cov_ == nullptr && owner_kernel_->vpi_ckpt_hook_ == nullptr &&
-      owner_kernel_->uvm_hdl_hook_ == nullptr && owner_kernel_->dpi_ == nullptr &&
-      owner_kernel_->lp_ == nullptr && lp_prev_state.empty() && !vcd.IsOpen() &&
-      !debugger.HasActiveBreakpoints() && gls_timing == nullptr && gate_switch == nullptr &&
-      proc_assigns.empty() && xprop_overlay_ == nullptr && active_hdl_mirrors_.empty() &&
+      owner_kernel_ != nullptr && !HookWantsSignalChanges() && !record_branches &&
+      owner_kernel_->code_cov_ == nullptr && owner_kernel_->lp_ == nullptr &&
+      lp_prev_state.empty() && !vcd.IsOpen() && !debugger.HasActiveBreakpoints() &&
+      gls_timing == nullptr && gate_switch == nullptr && proc_assigns.empty() &&
+      xprop_overlay_ == nullptr && active_hdl_mirrors_.empty() &&
       !owner_kernel_->options_.xprop.warn_two_state && !state.HasAnyActiveForce();
   const bool can_disjoint_commit =
       no_observer_fast_env && plan.has_disjoint_parallel_commit &&
       plan.signal_disjoint_commit_safe.size() == design.signals.size() && !state.HasDirtyTracking();
   const bool can_levelize =
-      allow_levelized_absorb && no_observer_fast_env && plan.max_comb_level > 0u &&
-      plan.comb_level.size() == design.processes.size() && (now > 0u || current_delta > 1u) &&
-      active_queue.empty() && pending_ff_batches_.empty();
+      allow_levelized_absorb && no_observer_fast_env && !HookWantsDeltaEvents() &&
+      plan.max_comb_level > 0u && plan.comb_level.size() == design.processes.size() &&
+      (now > 0u || current_delta > 1u) && active_queue.empty() && pending_ff_batches_.empty();
 
   auto run_single_pass = [&](std::vector<ProcessId>& batch) -> Status {
     if (batch.empty()) {

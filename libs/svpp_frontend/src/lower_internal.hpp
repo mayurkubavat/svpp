@@ -1631,6 +1631,9 @@ class Lowerer {
   [[nodiscard]] std::optional<Result<ir::IrLvalue>> TryLowerIfaceMemberArrayWholeLval(
       const lang::MemberExpr& mem, std::optional<size_t> sidx, LocalFrameBuilder* fb,
       SourceLoc loc);
+  [[nodiscard]] bool IsProvablyUndrivenParentVar(size_t parent_ctx_idx,
+                                                 const std::string& parent_name,
+                                                 SignalId psig_id) const noexcept;
   [[nodiscard]] bool TryBindClockingDrivenInputWire(
       size_t ctx_idx, size_t parent_ctx_idx, const lang::ElaboratedInstance& inst,
       const lang::ElaboratedSignal& port, NetKind eff_net_kind,

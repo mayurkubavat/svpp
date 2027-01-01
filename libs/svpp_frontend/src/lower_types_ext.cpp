@@ -701,18 +701,42 @@ std::optional<lang::ResolvedType> Lowerer::InferLhsStructTypeOwned(
       base = inner->base.get();
     }
     if (const auto chain = TryResolveStructMemberChain(*base, sidx, fb);
-        chain.has_value() && chain->leaf_field != nullptr &&
-        depth <= chain->leaf_field->unpacked_dims.size() &&
-        chain->leaf_field->packed_elem_width > 0u &&
-        (!chain->leaf_field->sub_fields.empty() ||
-         (chain->leaf_field->is_packed && !chain->leaf_field->packed_dims.empty()))) {
-      lang::ResolvedType rt = make_field_rt(*chain->leaf_field, chain->leaf_field->packed_elem_width);
-      if (depth < chain->leaf_field->unpacked_dims.size()) {
-        rt.unpacked_dims.assign(
-            chain->leaf_field->unpacked_dims.begin() + static_cast<std::ptrdiff_t>(depth),
-            chain->leaf_field->unpacked_dims.end());
+        chain.has_value() && chain->leaf_field != nullptr) {
+      const lang::ResolvedStructField& lf = *chain->leaf_field;
+      const size_t urank = lf.unpacked_dims.size();
+      const size_t prank = lf.packed_dims.size();
+      if (depth > urank + prank || (urank > 0u && lf.packed_elem_width == 0u)) {
+        return std::nullopt;
       }
-      return rt;
+      const uint32_t packed_root_w = (urank > 0u) ? lf.packed_elem_width : lf.width;
+      lang::ResolvedType rt = make_field_rt(lf, packed_root_w);
+      if (depth < urank) {
+        rt.unpacked_dims.assign(lf.unpacked_dims.begin() + static_cast<std::ptrdiff_t>(depth),
+                                lf.unpacked_dims.end());
+      } else if (depth > urank) {
+        rt.unpacked_dims.clear();
+        const size_t peel = depth - urank;
+        for (size_t i = 0u; i < peel; ++i) {
+          const auto [hi, lo] = rt.packed_dims.front();
+          const auto span = static_cast<uint32_t>(
+              std::llabs(static_cast<int64_t>(hi) - static_cast<int64_t>(lo)) + 1);
+          rt.packed_dims.erase(rt.packed_dims.begin());
+          if (span > 0u) {
+            rt.width /= span;
+          }
+        }
+      }
+      rt.packed_elem_width = 0u;
+      if (!rt.packed_dims.empty()) {
+        const auto [nhi, nlo] = rt.packed_dims.front();
+        const auto nspan = static_cast<uint32_t>(
+            std::llabs(static_cast<int64_t>(nhi) - static_cast<int64_t>(nlo)) + 1);
+        rt.packed_elem_width = (nspan > 0u) ? (rt.width / nspan) : 0u;
+      }
+      if (!rt.struct_fields.empty() || (rt.is_packed && !rt.packed_dims.empty())) {
+        return rt;
+      }
+      return std::nullopt;
     }
     if (const lang::ResolvedType* base_rt = InferBaseStructType(lhs, sidx, fb);
         base_rt != nullptr && !base_rt->struct_fields.empty()) {

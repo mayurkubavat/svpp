@@ -52,11 +52,15 @@ bool Lowerer::TryBindClockingDrivenInputWire(
     size_t ctx_idx, size_t parent_ctx_idx, const lang::ElaboratedInstance& inst,
     const lang::ElaboratedSignal& port, NetKind eff_net_kind,
     const std::unordered_map<std::string, PortConnEntry>& port_conn_map) {
-  if (port.port_dir != lang::PortDir::kInput || eff_net_kind == NetKind::kVar || inst.is_checker ||
+  const bool allow_iface_input_var =
+      vcs_compat_ops_ && inst.is_interface && eff_net_kind == NetKind::kVar;
+  if (port.port_dir != lang::PortDir::kInput ||
+      (eff_net_kind == NetKind::kVar && !allow_iface_input_var) || inst.is_checker ||
       port.is_untyped || (inst.decl != nullptr && inst.decl->is_primitive)) {
     return false;
   }
   if (!port.unpacked_dims.empty() || !port.type.unpacked_dims.empty() ||
+      port.type.kind == lang::BaseTypeKind::kReal ||
       ClassifyHvlKind(port.type, port.unpacked_dims, ctx_idx) != ir::HvlKind::kNone) {
     return false;
   }
@@ -77,6 +81,13 @@ bool Lowerer::TryBindClockingDrivenInputWire(
   if (cit->second.expr == nullptr && (inst.is_bind || vcs_compat_ops_) &&
       cit->second.from_wildcard && !ParentHasWildcardPortMatch(parent_ctx_idx, port.name)) {
     return false;
+  }
+  std::string parent_name;
+  if (cit->second.expr == nullptr) {
+    parent_name = port.name;
+  } else if (const auto* pid = std::get_if<lang::IdentExpr>(&cit->second.expr->node);
+             pid != nullptr && pid->package_scope.empty() && pid->scope_chain.empty()) {
+    parent_name = pid->name;
   }
   std::vector<InoutSlice> slices;
   const uint32_t expected_w =
@@ -110,21 +121,32 @@ bool Lowerer::TryBindClockingDrivenInputWire(
   }
   uint32_t total_w = 0u;
   for (const InoutSlice& sl : slices) {
-    if (!sl.phys_sig.IsValid() || sl.phys_sig.Index() >= design_.signals.size() ||
-        design_.signals[sl.phys_sig.Index()].net_kind == NetKind::kVar) {
+    if (!sl.phys_sig.IsValid() || sl.phys_sig.Index() >= design_.signals.size()) {
       return false;
+    }
+    const ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+    if (psig.net_kind == NetKind::kVar) {
+      const bool single_whole_sig = slices.size() == 1u && sl.phys_lsb == 0u &&
+                                    sl.child_lsb == 0u && sl.width == psig.width &&
+                                    sl.width == port.type.width;
+      if (!vcs_compat_ops_ || !single_whole_sig ||
+          !IsProvablyUndrivenParentVar(parent_ctx_idx, parent_name, sl.phys_sig)) {
+        return false;
+      }
     }
     total_w += sl.width;
   }
   if (total_w != port.type.width) {
     return false;
   }
-  for (const InoutSlice& sl : slices) {
-    ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
-    const NetKind merged = MergeNetKind(psig.net_kind, eff_net_kind);
-    psig.net_kind = merged;
-    const NetId nid = EnsureBackingNet(sl.phys_sig);
-    design_.nets[nid.Index()].kind = merged;
+  if (eff_net_kind != NetKind::kVar) {
+    for (const InoutSlice& sl : slices) {
+      ir::SimSignal& psig = design_.signals[sl.phys_sig.Index()];
+      const NetKind merged = MergeNetKind(psig.net_kind, eff_net_kind);
+      psig.net_kind = merged;
+      const NetId nid = EnsureBackingNet(sl.phys_sig);
+      design_.nets[nid.Index()].kind = merged;
+    }
   }
   if (slices.size() == 1u && slices[0].phys_lsb == 0u && slices[0].child_lsb == 0u &&
       slices[0].width == design_.signals[slices[0].phys_sig.Index()].width) {

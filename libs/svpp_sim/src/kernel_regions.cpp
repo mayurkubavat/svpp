@@ -775,7 +775,7 @@ Status Kernel::ExternalWriteStringSignal(SignalId sig, std::string val) {
   }
   const bool changed = (impl_->string_signals[sig.Index()] != val);
   impl_->string_signals[sig.Index()] = std::move(val);
-  if (changed && hook_ != nullptr) {
+  if (changed && hook_ != nullptr && hook_->WantsSignalChanges()) {
     const Logic4 cur = state_.ReadEffective(sig).value_or(Logic4::Zero(64, false));
     hook_->OnValueChange(now_, impl_->current_delta, sig, cur, ProcessId::Invalid());
   }

@@ -1087,11 +1087,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   [[nodiscard]] bool CanFilterParallelUnchangedWrites() const noexcept {
     return gls_timing == nullptr && gate_switch == nullptr && proc_assigns.empty() &&
            xprop_overlay_ == nullptr && active_hdl_mirrors_.empty() &&
-           !signal_unique_writer_flags_.empty() &&
-           (owner_kernel_ == nullptr ||
-            (owner_kernel_->hook_ == nullptr && owner_kernel_->vpi_ckpt_hook_ == nullptr &&
-             owner_kernel_->uvm_hdl_hook_ == nullptr && owner_kernel_->dpi_ == nullptr &&
-             owner_kernel_->lp_ == nullptr));
+           !signal_unique_writer_flags_.empty() && !HookWantsSignalChanges() &&
+           (owner_kernel_ == nullptr || owner_kernel_->lp_ == nullptr);
   }
 
   [[nodiscard]] bool CanDropUnchangedParallelSigWrite(const StateBuffer& state, SignalId sig,
@@ -1141,6 +1138,16 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   }
   bool pre_timestep_ran_at_now = false;
   bool active_slice_interactive = false;
+
+  [[nodiscard]] bool HookWantsSignalChanges() const noexcept {
+    return owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
+           owner_kernel_->hook_->WantsSignalChanges();
+  }
+
+  [[nodiscard]] bool HookWantsDeltaEvents() const noexcept {
+    return owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
+           owner_kernel_->hook_->WantsDeltaEvents();
+  }
 
   [[nodiscard]] bool WantsBranchDecisions() const noexcept {
     return owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&

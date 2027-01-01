@@ -256,6 +256,19 @@ class WaveDumpManager final : public sim::PhaseHook {
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
 
+  /// @brief Reports whether any managed waveform database is actively streaming or `chained_`
+  ///        observes signal changes.
+  /// @return True when at least one database is streaming or `chained_->WantsSignalChanges()`.
+  [[nodiscard]] bool WantsSignalChanges() const noexcept override {
+    return streaming_count_ > 0u || (chained_ != nullptr && chained_->WantsSignalChanges());
+  }
+
+  /// @brief Reports whether the optional upstream chained hook observes exact delta boundaries.
+  /// @return True iff `chained_` is attached and wants delta events; `false` otherwise.
+  [[nodiscard]] bool WantsDeltaEvents() const noexcept override {
+    return chained_ != nullptr && chained_->WantsDeltaEvents();
+  }
+
   /// @brief Reports whether the optional upstream chained hook requests branch decisions.
   /// @return True iff `chained_` is attached and wants branch decisions; `false` otherwise.
   [[nodiscard]] bool WantsBranchDecisions() const noexcept override {
@@ -315,12 +328,14 @@ class WaveDumpManager final : public sim::PhaseHook {
   [[nodiscard]] DatabaseEntry* ResolveEntry(std::string_view db_name);
   void ApplyEnabled(DatabaseEntry& entry, bool enabled, uint64_t current_time,
                     const StateBuffer* state);
+  void SetEntryState(DatabaseEntry& entry, DbState next) noexcept;
   void ResyncFstEntry(DatabaseEntry& entry, uint64_t current_time, const StateBuffer& state);
 
   const ir::SimDesign& design_;
   sim::Kernel* kernel_ = nullptr;
   sim::PhaseHook* chained_ = nullptr;
   std::vector<std::unique_ptr<DatabaseEntry>> entries_;
+  size_t streaming_count_ = 0u;
   std::vector<std::string> external_paths_;
   std::string default_db_;
   uint32_t next_auto_id_ = 1;

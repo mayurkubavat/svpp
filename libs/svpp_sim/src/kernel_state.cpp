@@ -146,10 +146,11 @@ void Kernel::Impl::OnSignalChanged(SignalId sig, const Logic4& old_val, const Lo
   if (sig.Index() < lp_prev_state.size()) {
     lp_prev_state[sig.Index()] = new_val;
   }
-  if (owner_kernel_ != nullptr && (owner_kernel_->hook_ != nullptr || vcd.IsOpen())) {
+  if (const bool want_vc = HookWantsSignalChanges();
+      owner_kernel_ != nullptr && (want_vc || vcd.IsOpen())) {
     const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
-    if (owner_kernel_->hook_ != nullptr) {
+    if (want_vc) {
       owner_kernel_->hook_->OnValueChange(owner_kernel_->now_, current_delta, sig, new_val, driver);
     }
     if (vcd.IsOpen()) {
@@ -546,13 +547,14 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
 void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
                                           const Logic4& after_val) {
   InvalidateSimArrayViews(arr);
-  if (owner_kernel_ != nullptr && (vcd.IsOpen() || owner_kernel_->hook_ != nullptr)) {
+  if (const bool want_vc = HookWantsSignalChanges();
+      owner_kernel_ != nullptr && (vcd.IsOpen() || want_vc)) {
     const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
     if (vcd.IsOpen()) {
       vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, after_val);
     }
-    if (owner_kernel_->hook_ != nullptr) {
+    if (want_vc) {
       owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
                                                after_val, ProcessId::Invalid());
     }

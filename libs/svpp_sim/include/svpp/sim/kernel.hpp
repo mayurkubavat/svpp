@@ -403,6 +403,30 @@ class PhaseHook {
     (void)driver;
   }
 
+  /// @brief Returns true iff this hook consumes `OnValueChange` or `OnArrayValueChange` callbacks.
+  ///
+  /// Defaults to `true` for backward compatibility so existing `PhaseHook` subclasses continue
+  /// receiving every signal and array change unchanged. Hooks that do not currently observe signal
+  /// changes (such as a VPI session with zero active value-change or assertion callbacks, or a
+  /// waveform dump manager with no streaming databases) can override this to return `false` so
+  /// `Kernel` keeps unchanged-write filtering and narrow fast-commit paths active; forwarding
+  /// adapters delegate to their chained hook.
+  ///
+  /// @return True when `Kernel` must dispatch signal or array value-change notifications to this
+  ///         hook.
+  [[nodiscard]] virtual bool WantsSignalChanges() const noexcept { return true; }
+
+  /// @brief Returns true iff this hook observes exact per-delta combinational wave boundaries.
+  ///
+  /// Defaults to `true` for backward compatibility so delta-accurate recorders preserve every
+  /// intermediate delta cycle. Hooks that only inspect timestamp-level state or have no active
+  /// delta-sensitive listeners can override this to return `false` so `Kernel` may absorb acyclic
+  /// combinational levels within a single pass; forwarding adapters delegate to their chained hook.
+  ///
+  /// @return True when `Kernel` must preserve per-delta combinational wave boundaries for this
+  ///         hook.
+  [[nodiscard]] virtual bool WantsDeltaEvents() const noexcept { return true; }
+
   /// @brief Returns true iff this hook consumes `OnBranchDecision` callbacks.
   ///
   /// Defaults to `false` so waveform-only hooks avoid branch string formatting

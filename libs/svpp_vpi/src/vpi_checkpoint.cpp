@@ -149,16 +149,23 @@ Status VpiSession::Impl::RestoreMetadata(std::span<const uint8_t> data,
     }
   }
 
-  // Re-synchronize `last_watched_sig_val` against the restored `StateBuffer` so active
-  // `cbValueChange` watchers resume cleanly from the checkpointed values without false edges.
+  // Re-synchronize `last_watched_sig_val` and `active_vc_watchers_` against the restored
+  // `StateBuffer` so active `cbValueChange` watchers resume cleanly without false edges or drift.
   last_watched_sig_val.clear();
+  size_t vc_count = 0u;
   for (uint32_t sig_idx = 0; sig_idx < sig_vc_watchers.size(); ++sig_idx) {
+    vc_count += sig_vc_watchers[sig_idx].size();
     if (!sig_vc_watchers[sig_idx].empty()) {
       if (const auto cur = kernel.State().ReadEffective(SignalId(sig_idx)); cur.has_value()) {
         last_watched_sig_val[sig_idx] = *cur;
       }
     }
   }
+  for (const auto& [arr_key, vec] : arr_vc_watchers) {
+    (void)arr_key;
+    vc_count += vec.size();
+  }
+  active_vc_watchers_ = vc_count;
   return OkStatus();
 }
 

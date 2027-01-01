@@ -190,6 +190,21 @@ class FstRecorder final : public sim::PhaseHook {
   void OnArrayValueChange(uint64_t time, uint32_t delta, ArrayId arr, uint32_t linear_idx,
                           const Logic4& value, ProcessId driver) override;
 
+  /// @brief Reports whether `writer_` is actively recording signal changes or `chained_`
+  ///        observes signal changes.
+  /// @return True when `writer_` is open and dumping (before any dump limit) or
+  ///         `chained_->WantsSignalChanges()`.
+  [[nodiscard]] bool WantsSignalChanges() const noexcept override {
+    return (writer_.IsOpen() && writer_.IsDumpingEnabled() && !writer_.HitDumpLimit()) ||
+           (chained_ != nullptr && chained_->WantsSignalChanges());
+  }
+
+  /// @brief Reports whether the optional chained hook observes exact delta boundaries.
+  /// @return True iff `chained_` is attached and wants delta events; `false` otherwise.
+  [[nodiscard]] bool WantsDeltaEvents() const noexcept override {
+    return chained_ != nullptr && chained_->WantsDeltaEvents();
+  }
+
   /// @brief Reports whether the optional chained hook requests procedural branch decisions.
   /// @return True iff `chained_` is attached and wants branch decisions; `false` otherwise.
   [[nodiscard]] bool WantsBranchDecisions() const noexcept override {

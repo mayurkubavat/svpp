@@ -524,9 +524,17 @@ bool TryEvalTemplateBytecodeProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
   return true;
 }
 
+template <typename Vec>
+inline void ReserveGeometric(Vec& vec, size_t add) {
+  const size_t need = vec.size() + add;
+  if (need > vec.capacity()) {
+    vec.reserve(std::max(need, vec.capacity() * 2u));
+  }
+}
+
 void FlushNarrowBlockingToDirect(NarrowWriteLog& nlog, SimWriteLog& log) {
   if (nlog.narrow_blocking_writes.empty()) return;
-  log.direct_writes.reserve(log.direct_writes.size() + nlog.narrow_blocking_writes.size());
+  ReserveGeometric(log.direct_writes, nlog.narrow_blocking_writes.size());
   for (const NarrowWrite64& w : nlog.narrow_blocking_writes) {
     log.direct_writes.push_back(SimWriteLog::DirectWrite{
         .proc = w.driver,
@@ -541,7 +549,7 @@ void FlushNarrowBlockingToDirect(NarrowWriteLog& nlog, SimWriteLog& log) {
 
 void FlushNarrowNbaToBoxed(NarrowWriteLog& nlog, SimWriteLog& log) {
   if (nlog.narrow_nba_writes.empty()) return;
-  log.nba_sig_writes.reserve(log.nba_sig_writes.size() + nlog.narrow_nba_writes.size());
+  ReserveGeometric(log.nba_sig_writes, nlog.narrow_nba_writes.size());
   for (const NarrowWrite64& w : nlog.narrow_nba_writes) {
     log.nba_sig_writes.push_back(SimWriteLog::NbaSigEntry{
         .proc = w.driver,
@@ -628,9 +636,8 @@ void Kernel::Impl::CommitNarrow64Write(const ir::SimDesign& design, StateBuffer&
 
   const bool no_observers =
       !phase_profile_enabled_ && lp_prev_state.empty() && !debugger.HasActiveBreakpoints() &&
-      (owner_kernel_ == nullptr ||
-       (owner_kernel_->hook_ == nullptr && owner_kernel_->code_cov_ == nullptr)) &&
-      !vcd.IsOpen();
+      !HookWantsSignalChanges() &&
+      (owner_kernel_ == nullptr || owner_kernel_->code_cov_ == nullptr) && !vcd.IsOpen();
   if (no_observers && (hflags & ~kHookStaticFanout) == 0u) [[likely]] {
     if ((hflags & kHookStaticFanout) != 0u) {
       for (ProcessId pid : static_fanout[sidx]) {
@@ -658,7 +665,7 @@ void Kernel::Impl::FlushWorkerNarrowNbaLogs(uint32_t active_workers) {
       add_total += parallel_narrow_logs[p].narrow_nba_writes.size();
     }
     if (add_total > 0u) {
-      narrow_nba_queue.reserve(narrow_nba_queue.size() + add_total);
+      ReserveGeometric(narrow_nba_queue, add_total);
       for (uint32_t p = 0u; p < active_workers && p < parallel_narrow_logs.size(); ++p) {
         const auto& src = parallel_narrow_logs[p].narrow_nba_writes;
         narrow_nba_queue.insert(narrow_nba_queue.end(), src.begin(), src.end());
