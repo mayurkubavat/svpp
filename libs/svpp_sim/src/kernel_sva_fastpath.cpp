@@ -33,6 +33,7 @@
 #include <vector>
 
 #include "kernel_fastpath_4s.hpp"
+#include "kernel_sva_fastpath_expr.hpp"
 #include "kernel_sva_internal.hpp"
 #include "svpp/sim/parallel_wave_pool.hpp"
 
@@ -44,107 +45,7 @@ namespace {
 
 constexpr size_t kMinParallelSvaTicks = 32u;
 
-enum class DisablePredKind : uint8_t { kNone = 0, kActiveHigh, kLogNot, kBitNot };
 enum class DisablePrefilterRes : uint8_t { kUnknown = 0, kDisabled, kNotDisabled };
-
-struct SimpleDisablePred {
-  SignalId sig = SignalId::Invalid();
-  DisablePredKind kind = DisablePredKind::kNone;
-};
-
-[[nodiscard]] const ir::IrExpr* UnwrapSameWidthCast(const ir::IrExpr* expr,
-                                                    const ir::SimDesign& design) noexcept {
-  while (expr != nullptr) {
-    const auto* c = std::get_if<ir::CastIrExpr>(&expr->node);
-    if (c == nullptr || c->to_two_state || c->to_real || c->from_real_to_int || c->to_string ||
-        c->to_string_id || c->operand == nullptr) {
-      break;
-    }
-    if (c->target_width != 0u || c->target_signed.has_value()) {
-      const auto* sr = std::get_if<ir::SignalReadExpr>(&c->operand->node);
-      if (sr == nullptr || !sr->signal.IsValid() || sr->signal.Index() >= design.signals.size()) {
-        break;
-      }
-      const ir::SimSignal& s = design.signals[sr->signal.Index()];
-      if ((c->target_width != 0u && s.width != c->target_width) ||
-          (c->target_signed.has_value() && s.is_signed != *c->target_signed)) {
-        break;
-      }
-    }
-    expr = c->operand.get();
-  }
-  return expr;
-}
-
-[[nodiscard]] const ir::SimSignal* TryGetNarrowSignalRead(const ir::IrExpr* expr,
-                                                          const ir::SimDesign& design,
-                                                          SignalId& out_sig) noexcept {
-  expr = UnwrapSameWidthCast(expr, design);
-  const auto* sr = (expr != nullptr) ? std::get_if<ir::SignalReadExpr>(&expr->node) : nullptr;
-  if (sr == nullptr || !sr->signal.IsValid() || sr->signal.Index() >= design.signals.size()) {
-    return nullptr;
-  }
-  const ir::SimSignal& s = design.signals[sr->signal.Index()];
-  if (s.hvl_kind != ir::HvlKind::kNone || !s.embedded_handle_offsets.empty() || s.is_real ||
-      s.width == 0u || s.width > 64u) {
-    return nullptr;
-  }
-  out_sig = sr->signal;
-  return &s;
-}
-
-/// Classifies single-signal reset `disable iff` predicates so shared resets across many
-/// assertions are evaluated once per tick.
-[[nodiscard]] SimpleDisablePred ClassifySimpleDisableExpr(const ir::IrExpr* expr,
-                                                          const ir::SimDesign& design) noexcept {
-  expr = UnwrapSameWidthCast(expr, design);
-  if (expr == nullptr) return {};
-  SignalId sig = SignalId::Invalid();
-  if (TryGetNarrowSignalRead(expr, design, sig) != nullptr) {
-    return {.sig = sig, .kind = DisablePredKind::kActiveHigh};
-  }
-  if (const auto* un = std::get_if<ir::UnaryIrExpr>(&expr->node);
-      un != nullptr && TryGetNarrowSignalRead(un->operand.get(), design, sig) != nullptr) {
-    if (un->op == ir::IrUnaryOp::kLogNot || un->op == ir::IrUnaryOp::kRedNor) {
-      return {.sig = sig, .kind = DisablePredKind::kLogNot};
-    }
-    if (un->op == ir::IrUnaryOp::kBitNot) return {.sig = sig, .kind = DisablePredKind::kBitNot};
-    if (un->op == ir::IrUnaryOp::kRedOr || un->op == ir::IrUnaryOp::kPlus) {
-      return {.sig = sig, .kind = DisablePredKind::kActiveHigh};
-    }
-    return {};
-  }
-  if (const auto* bin = std::get_if<ir::BinaryIrExpr>(&expr->node);
-      bin != nullptr && (bin->op == ir::IrBinaryOp::kEq || bin->op == ir::IrBinaryOp::kNeq ||
-                         bin->op == ir::IrBinaryOp::kCaseEq)) {
-    const ir::SimSignal* meta = TryGetNarrowSignalRead(bin->lhs.get(), design, sig);
-    const ir::ConstExpr* c =
-        (meta != nullptr && bin->rhs != nullptr) ? std::get_if<ir::ConstExpr>(&bin->rhs->node) : nullptr;
-    if (meta == nullptr && (meta = TryGetNarrowSignalRead(bin->rhs.get(), design, sig)) != nullptr) {
-      c = (bin->lhs != nullptr) ? std::get_if<ir::ConstExpr>(&bin->lhs->node) : nullptr;
-    }
-    if (meta == nullptr || c == nullptr || c->is_real) return {};
-    const bool is_zero =
-        c->is_unsized_fill ? (c->fill_bit == Bit4::kZero)
-                           : (c->value.IsKnown() && c->value.Width() <= 64u &&
-                              c->value.ToU64().value_or(1u) == 0u);
-    if (is_zero) {
-      return {.sig = sig,
-              .kind = (bin->op == ir::IrBinaryOp::kNeq) ? DisablePredKind::kActiveHigh
-                                                        : DisablePredKind::kLogNot};
-    }
-    const bool is_one =
-        c->is_unsized_fill
-            ? (c->fill_bit == Bit4::kOne && meta->width == 1u)
-            : (c->value.IsKnown() && c->value.Width() <= 64u && c->value.ToU64().value_or(0u) == 1u);
-    if (is_one && meta->width == 1u && !meta->is_signed) {
-      return {.sig = sig,
-              .kind = (bin->op == ir::IrBinaryOp::kNeq) ? DisablePredKind::kLogNot
-                                                        : DisablePredKind::kActiveHigh};
-    }
-  }
-  return {};
-}
 
 /// Stack-resident 64-entry direct-mapped cache evaluating each unique reset signal at most once
 /// per Observed tick (O(1) init/clear via `valid_mask`).
@@ -158,40 +59,42 @@ struct ResetBatchCache {
 
   void Clear() noexcept { valid_mask = 0u; }
 
-  [[nodiscard]] bool EvalPred(const SimpleDisablePred& pred, const StateBuffer& state) noexcept {
-    const uint32_t slot = pred.sig.Index() & 63u;
+  [[nodiscard]] bool EvalPred(SignalId sig, DisablePredKind kind, const StateBuffer& state,
+                              bool has_force) noexcept {
+    const uint32_t slot = sig.Index() & 63u;
     const uint64_t bit = uint64_t{1} << slot;
-    if ((valid_mask & bit) == 0u || entries[slot].sig_raw != pred.sig.raw) {
-      const SignalLayout& lay = state.LayoutUnchecked(pred.sig);
-      const StateBuffer::WordPair64 wp = state.HasAnyActiveForce()
-                                             ? state.ReadEffectiveU64Unchecked(pred.sig)
-                                             : state.ReadUnforcedU64Unchecked(pred.sig);
+    if ((valid_mask & bit) == 0u || entries[slot].sig_raw != sig.raw) {
+      const SignalLayout& lay = state.LayoutUnchecked(sig);
+      const StateBuffer::WordPair64 wp = has_force ? state.ReadEffectiveU64Unchecked(sig)
+                                                   : state.ReadUnforcedU64Unchecked(sig);
       const uint64_t m = Fast4Mask64(lay.width);
       const uint64_t v = wp.val & m;
       const uint64_t x = wp.xz & m;
       const auto f = static_cast<uint8_t>((((v & ~x) != 0u) ? 1u : 0u) |
                                           ((v == 0u && x == 0u) ? 2u : 0u) |
                                           ((((~v & ~x) & m) != 0u) ? 4u : 0u));
-      entries[slot] = Entry{.sig_raw = pred.sig.raw, .flags = f};
+      entries[slot] = Entry{.sig_raw = sig.raw, .flags = f};
       valid_mask |= bit;
     }
     const uint8_t f = entries[slot].flags;
-    return (pred.kind == DisablePredKind::kActiveHigh) ? ((f & 1u) != 0u)
-           : (pred.kind == DisablePredKind::kLogNot)   ? ((f & 2u) != 0u)
-           : (pred.kind == DisablePredKind::kBitNot)   ? ((f & 4u) != 0u)
-                                                       : false;
+    return (kind == DisablePredKind::kActiveHigh) ? ((f & 1u) != 0u)
+           : (kind == DisablePredKind::kLogNot)   ? ((f & 2u) != 0u)
+           : (kind == DisablePredKind::kBitNot)   ? ((f & 4u) != 0u)
+                                                  : false;
   }
 };
 
-[[nodiscard]] DisablePrefilterRes EvalDisablePrefilter(const ir::SimDesign& design,
-                                                       const StateBuffer& state,
+[[nodiscard]] DisablePrefilterRes EvalDisablePrefilter(const StateBuffer& state,
                                                        const SvaFastMeta& meta,
-                                                       ResetBatchCache& cache) noexcept {
-  if (!meta.disable_fast || meta.disable_expr == nullptr) return DisablePrefilterRes::kUnknown;
-  const SimpleDisablePred pred = ClassifySimpleDisableExpr(meta.disable_expr, design);
-  if (pred.kind == DisablePredKind::kNone) return DisablePrefilterRes::kUnknown;
-  return cache.EvalPred(pred, state) ? DisablePrefilterRes::kDisabled
-                                     : DisablePrefilterRes::kNotDisabled;
+                                                       ResetBatchCache& cache,
+                                                       bool has_force) noexcept {
+  if (!meta.disable_fast || meta.disable_pred_kind == 0u || !meta.disable_sig.IsValid()) {
+    return DisablePrefilterRes::kUnknown;
+  }
+  return cache.EvalPred(meta.disable_sig, static_cast<DisablePredKind>(meta.disable_pred_kind),
+                        state, has_force)
+             ? DisablePrefilterRes::kDisabled
+             : DisablePrefilterRes::kNotDisabled;
 }
 
 [[nodiscard]] const ir::SvaPropNode* UnwrapSingleClockProp(const ir::SvaPropNode* prop,
@@ -206,21 +109,32 @@ struct ResetBatchCache {
   return prop;
 }
 
-[[nodiscard]] const ir::IrExpr* ExtractPureBoolSeqExpr(const ir::SvaSeqNode* seq,
-                                                       const ir::SimDesign& design,
-                                                       const ir::SimConcurrentAssert& a) noexcept {
+struct CertifiedSeqExpr {
+  const ir::IrExpr* expr = nullptr;
+  bool uses_ext = false;
+  bool uses_history = false;
+};
+
+[[nodiscard]] CertifiedSeqExpr ExtractCertifiedBoolSeqExpr(const ir::SvaSeqNode* seq,
+                                                           const SvaFastCertEnv& env,
+                                                           const ir::SimConcurrentAssert& a) noexcept {
   while (seq != nullptr && seq->kind == ir::SvaSeqNode::Kind::kClocked) {
     if (seq->clock.IsValid() &&
         (seq->clock.sig != a.clock_sig || seq->clock.edge != a.clock_edge)) {
-      return nullptr;
+      return {};
     }
     seq = seq->lhs.get();
   }
   if (seq == nullptr || seq->kind != ir::SvaSeqNode::Kind::kBool || seq->expr == nullptr ||
       !seq->match_items.empty()) {
-    return nullptr;
+    return {};
   }
-  return IsFast4PureExpr(seq->expr.get(), design) ? seq->expr.get() : nullptr;
+  const SvaFastCertResult cert =
+      CertifySvaFastExpr(seq->expr.get(), env, /*reading_preponed=*/true);
+  if (cert.width == 0u) {
+    return {};
+  }
+  return {.expr = seq->expr.get(), .uses_ext = cert.uses_ext, .uses_history = cert.uses_history};
 }
 
 /// Conservatively determines whether an SVA action statement could mutate live
@@ -278,21 +192,55 @@ struct ResetBatchCache {
          !mon.prop_attempts[0].expect_waiter.IsValid();
 }
 
+struct SvaEvalShared {
+  const ir::SimDesign* design = nullptr;
+  const StateBuffer* live_state = nullptr;
+  const StateBuffer* prep_state = nullptr;
+  const std::unordered_map<uint64_t, SvaHistoryRing>* clock_history = nullptr;
+  const SvaSampledSnapshot* initial_snapshot = nullptr;
+  const std::unordered_map<uint32_t, uint32_t>* tracked_sig_to_slot = nullptr;
+  bool live_has_force = false;
+  bool prep_has_force = false;
+};
+
 /// Strictly read-only evaluation of one fast-certified SVA monitor slot.
-[[nodiscard]] StagedSvaOutcome EvalFastSvaSlot(const ir::SimDesign& design,
-                                               const StateBuffer& live_state,
-                                               const StateBuffer& prep_state,
-                                               const DesignLayoutCertificate& cert,
-                                               const SvaFastMeta& meta,
+[[nodiscard]] StagedSvaOutcome EvalFastSvaSlot(const SvaEvalShared& sh, const SvaFastMeta& meta,
                                                const SvaRuntimeState::SvaMonitorState& mon,
                                                bool disable_already_false = false) noexcept {
   StagedSvaOutcome out{};
   out.evaluated = true;
   const bool has_pending = !mon.prop_attempts.empty();
 
-  // `disable iff` always evaluates against LIVE `state` (IEEE 1800-2023 §16.12.1).
+  const SvaSampledSnapshot* prev_snap = sh.initial_snapshot;
+  if (meta.uses_history && sh.clock_history != nullptr) {
+    if (const auto it = sh.clock_history->find(meta.clock_key);
+        it != sh.clock_history->end() && !it->second.empty()) {
+      prev_snap = it->second.back().get();
+    }
+  }
+  const SvaFastEvalEnv ext_env{
+      .design = *sh.design,
+      .live_state = *sh.live_state,
+      .prep_state = *sh.prep_state,
+      .live_has_force = sh.live_has_force,
+      .prep_has_force = sh.prep_has_force,
+      .prev_snap = prev_snap,
+      .tracked_sig_to_slot = sh.tracked_sig_to_slot,
+  };
+  const auto eval_live = [&](const ir::IrExpr& e, bool pure_narrow) noexcept -> bool {
+    return Fast4IsTrue(pure_narrow ? EvalFast4ExprTrusted(e, *sh.live_state, sh.live_has_force)
+                                   : EvalSvaFastExpr(e, ext_env, /*use_live_root=*/true));
+  };
+  const auto eval_prep = [&](const ir::IrExpr& e) noexcept -> bool {
+    return Fast4IsTrue(!meta.uses_sva_ext_expr
+                           ? EvalFast4ExprTrusted(e, *sh.prep_state, sh.prep_has_force)
+                           : EvalSvaFastExpr(e, ext_env, /*use_live_root=*/false));
+  };
+
+  // `disable iff` always evaluates against LIVE `state` (IEEE 1800-2023 §16.12.1);
+  // nested `$sampled(...)` inside `disable iff` switches to `prep_state` (§16.9.3).
   if (!disable_already_false && meta.disable_expr != nullptr) {
-    if (Fast4IsTrue(EvalFast4Expr(meta.disable_expr, design, live_state, cert))) {
+    if (eval_live(*meta.disable_expr, meta.disable_fast)) {
       out.disabled = true;
       out.disabled_aborted_pending = has_pending;
       return out;
@@ -304,7 +252,7 @@ struct ResetBatchCache {
   if (has_pending) {
     out.resolved_pending = true;
     out.pending_start_cycle = mon.prop_attempts[0].start_cycle;
-    out.pending_passed = Fast4IsTrue(EvalFast4Expr(meta.conseq_expr, design, prep_state, cert));
+    out.pending_passed = eval_prep(*meta.conseq_expr);
   }
 
   // Step 2: Evaluate fresh attempt for this tick against `preponed_state` if enabled.
@@ -314,23 +262,23 @@ struct ResetBatchCache {
 
   switch (meta.kind) {
     case SvaFastKind::kBoolProp: {
-      const bool ok = Fast4IsTrue(EvalFast4Expr(meta.ante_expr, design, prep_state, cert));
+      const bool ok = eval_prep(*meta.ante_expr);
       out.fresh =
           ok ? StagedSvaOutcome::FreshOutcome::kPass : StagedSvaOutcome::FreshOutcome::kFail;
       break;
     }
     case SvaFastKind::kOverlapBoolImpl: {
-      if (!Fast4IsTrue(EvalFast4Expr(meta.ante_expr, design, prep_state, cert))) {
+      if (!eval_prep(*meta.ante_expr)) {
         out.fresh = StagedSvaOutcome::FreshOutcome::kVacuousPass;
       } else {
-        const bool ok = Fast4IsTrue(EvalFast4Expr(meta.conseq_expr, design, prep_state, cert));
+        const bool ok = eval_prep(*meta.conseq_expr);
         out.fresh =
             ok ? StagedSvaOutcome::FreshOutcome::kPass : StagedSvaOutcome::FreshOutcome::kFail;
       }
       break;
     }
     case SvaFastKind::kNonOverlapBoolImpl: {
-      if (!Fast4IsTrue(EvalFast4Expr(meta.ante_expr, design, prep_state, cert))) {
+      if (!eval_prep(*meta.ante_expr)) {
         out.fresh = StagedSvaOutcome::FreshOutcome::kVacuousPass;
       } else {
         out.fresh = StagedSvaOutcome::FreshOutcome::kSpawnPendingNonOverlap;
@@ -345,10 +293,7 @@ struct ResetBatchCache {
 }
 
 struct SvaParallelEvalCtx {
-  const ir::SimDesign* design = nullptr;
-  const StateBuffer* live_state = nullptr;
-  const StateBuffer* prep_state = nullptr;
-  const DesignLayoutCertificate* cert = nullptr;
+  SvaEvalShared shared{};
   const std::vector<SvaFastMeta>* meta = nullptr;
   const std::vector<SvaRuntimeState::SvaMonitorState>* monitors = nullptr;
   const std::vector<uint32_t>* ticks = nullptr;
@@ -372,30 +317,67 @@ void ParallelSvaEvalWorker(void* raw, uint32_t worker_idx) noexcept {
       continue;
     }
     const uint32_t aid = (*ctx->ticks)[i];
-    (*ctx->outcomes)[i] =
-        EvalFastSvaSlot(*ctx->design, *ctx->live_state, *ctx->prep_state, *ctx->cert,
-                        (*ctx->meta)[aid], (*ctx->monitors)[aid], /*disable_already_false=*/tag == 3u);
+    (*ctx->outcomes)[i] = EvalFastSvaSlot(ctx->shared, (*ctx->meta)[aid], (*ctx->monitors)[aid],
+                                          /*disable_already_false=*/tag == 3u);
   }
 }
 
 }  // namespace
 
+bool Kernel::IsSvaFastEligible(uint32_t assertion_idx) const noexcept {
+  return impl_ != nullptr && assertion_idx < impl_->sva_fast_meta_.size() &&
+         impl_->sva_fast_meta_[assertion_idx].Eligible();
+}
+
 void Kernel::Impl::BuildSvaFastMeta(const ir::SimDesign& design) {
   sva_fast_meta_.assign(design.assertions.size(), SvaFastMeta{});
+  const bool use_sel_sigs =
+      UseSelectivePreponedSignals(design.signals.size(), design.arrays.size());
   for (size_t aid = 0u; aid < design.assertions.size(); ++aid) {
     const ir::SimConcurrentAssert& a = design.assertions[aid];
     SvaFastMeta& meta = sva_fast_meta_[aid];
+    meta.clock_key = MakeSampleClockKey(a.clock_sig, a.clock_edge);
 
-    if (a.disable_iff != nullptr && IsFast4PureExpr(a.disable_iff.get(), design)) {
-      meta.disable_fast = true;
-      meta.disable_expr = a.disable_iff.get();
+    const SvaFastCertEnv cert_env{
+        .design = design,
+        .assert_clk = a.clock_sig,
+        .assert_edge = a.clock_edge,
+        .needs_preponed_arrays = needs_preponed_arrays,
+        .preponed_all_arrays = preponed_all_arrays_,
+        .preponed_needed_arrays = preponed_needed_arrays_,
+        .needs_preponed_signals = needs_preponed_signals,
+        .preponed_all_signals = preponed_all_signals_,
+        .use_selective_preponed_signals = use_sel_sigs,
+        .preponed_needed_signals = preponed_needed_signals_,
+        .history_needs_full_signals = sva_history_needs_full_signals_,
+        .history_needs_full_arrays = sva_history_needs_full_arrays_,
+        .tracked_sig_to_slot = &sva_tracked_sig_to_slot_,
+        .history_arrays = sva_history_arrays_,
+    };
+
+    if (a.disable_iff != nullptr) {
+      if (IsFast4PureExpr(a.disable_iff.get(), design)) {
+        meta.disable_fast = true;
+        meta.disable_sva_fast = true;
+        meta.disable_expr = a.disable_iff.get();
+        const SimpleDisablePred pred = ClassifySimpleDisableExpr(meta.disable_expr, design);
+        meta.disable_sig = pred.sig;
+        meta.disable_pred_kind = static_cast<uint8_t>(pred.kind);
+      } else if (const SvaFastCertResult dis_cert =
+                     CertifySvaFastExpr(a.disable_iff.get(), cert_env, /*reading_preponed=*/false);
+                 dis_cert.width > 0u) {
+        meta.disable_sva_fast = true;
+        meta.disable_expr = a.disable_iff.get();
+        meta.uses_sva_ext_expr = true;
+        meta.uses_history = meta.uses_history || dis_cert.uses_history;
+      }
     }
     meta.pass_action_mutates = ActionStmtMayMutateStateOrCtl(a.pass_stmt.get(), design);
     meta.fail_action_mutates = ActionStmtMayMutateStateOrCtl(a.fail_stmt.get(), design);
 
     if (!a.local_vars.empty() || a.is_expect || a.kind == ir::AssertKind::kExpect ||
         !a.extra_clocks.empty() || a.event_sequence != nullptr || a.root_prop == nullptr ||
-        (a.disable_iff != nullptr && !meta.disable_fast)) {
+        (a.disable_iff != nullptr && !meta.disable_sva_fast)) {
       continue;
     }
 
@@ -405,32 +387,37 @@ void Kernel::Impl::BuildSvaFastMeta(const ir::SimDesign& design) {
     }
 
     if (root->kind == ir::SvaPropNode::Kind::kSequence) {
-      const ir::IrExpr* expr = ExtractPureBoolSeqExpr(root->seq.get(), design, a);
-      if (expr != nullptr) {
+      const CertifiedSeqExpr ante = ExtractCertifiedBoolSeqExpr(root->seq.get(), cert_env, a);
+      if (ante.expr != nullptr) {
         meta.kind = SvaFastKind::kBoolProp;
-        meta.ante_expr = expr;
+        meta.ante_expr = ante.expr;
+        meta.uses_sva_ext_expr = meta.uses_sva_ext_expr || ante.uses_ext;
+        meta.uses_history = meta.uses_history || ante.uses_history;
       }
       continue;
     }
 
     if (root->kind == ir::SvaPropNode::Kind::kOverlapImpl ||
         root->kind == ir::SvaPropNode::Kind::kNonOverlapImpl) {
-      const ir::IrExpr* ante = ExtractPureBoolSeqExpr(root->seq.get(), design, a);
+      const CertifiedSeqExpr ante = ExtractCertifiedBoolSeqExpr(root->seq.get(), cert_env, a);
       const ir::SvaPropNode* rhs = UnwrapSingleClockProp(root->rhs.get(), a);
-      if (ante == nullptr || rhs == nullptr || rhs->kind != ir::SvaPropNode::Kind::kSequence) {
+      if (ante.expr == nullptr || rhs == nullptr ||
+          rhs->kind != ir::SvaPropNode::Kind::kSequence) {
         continue;
       }
       if (root->kind == ir::SvaPropNode::Kind::kNonOverlapImpl && rhs->is_strong) {
         // Strong non-overlapping consequents require end-of-sim strong failure reporting.
         continue;
       }
-      const ir::IrExpr* conseq = ExtractPureBoolSeqExpr(rhs->seq.get(), design, a);
-      if (conseq != nullptr) {
+      const CertifiedSeqExpr conseq = ExtractCertifiedBoolSeqExpr(rhs->seq.get(), cert_env, a);
+      if (conseq.expr != nullptr) {
         meta.kind = (root->kind == ir::SvaPropNode::Kind::kOverlapImpl)
                         ? SvaFastKind::kOverlapBoolImpl
                         : SvaFastKind::kNonOverlapBoolImpl;
-        meta.ante_expr = ante;
-        meta.conseq_expr = conseq;
+        meta.ante_expr = ante.expr;
+        meta.conseq_expr = conseq.expr;
+        meta.uses_sva_ext_expr = meta.uses_sva_ext_expr || ante.uses_ext || conseq.uses_ext;
+        meta.uses_history = meta.uses_history || ante.uses_history || conseq.uses_history;
       }
     }
   }
@@ -650,6 +637,16 @@ void Kernel::Impl::EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, Sta
   const bool fast_global_ok = fast_env_ok() && CertCoversSignalPlanes(layout_cert, state) &&
                               CertCoversSignalPlanes(layout_cert, preponed_state);
   ResetBatchCache reset_cache;
+  SvaEvalShared eval_shared{
+      .design = &design,
+      .live_state = &state,
+      .prep_state = &preponed_state,
+      .clock_history = &clock_sva_history,
+      .initial_snapshot = sva_initial_snapshot.get(),
+      .tracked_sig_to_slot = &sva_tracked_sig_to_slot_,
+      .live_has_force = state.HasAnyActiveForce(),
+      .prep_has_force = preponed_state.HasAnyActiveForce(),
+  };
 
   bool ran_parallel = false;
   if (fast_global_ok && owner_kernel_ != nullptr &&
@@ -674,7 +671,7 @@ void Kernel::Impl::EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, Sta
         }
         pending_sva_tick_queued_[aid] = 1u;
         const DisablePrefilterRes pf =
-            EvalDisablePrefilter(design, state, sva_fast_meta_[aid], reset_cache);
+            EvalDisablePrefilter(state, sva_fast_meta_[aid], reset_cache, eval_shared.live_has_force);
         if (pf == DisablePrefilterRes::kDisabled && design.assertions[aid].extra_clocks.empty() &&
             (sva_monitors[aid].prop_attempts.empty() ||
              CanEvalFastSvaMonitor(sva_fast_meta_[aid], sva_monitors[aid]))) {
@@ -697,10 +694,7 @@ void Kernel::Impl::EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, Sta
         const uint32_t active_workers = std::min<uint32_t>(
             max_w, std::max<uint32_t>(1u, static_cast<uint32_t>(ticks.size() / 8u)));
         SvaParallelEvalCtx pctx{
-            .design = &design,
-            .live_state = &state,
-            .prep_state = &preponed_state,
-            .cert = &layout_cert,
+            .shared = eval_shared,
             .meta = &sva_fast_meta_,
             .monitors = &sva_monitors,
             .ticks = &ticks,
@@ -742,13 +736,14 @@ void Kernel::Impl::EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, Sta
       if (slot_mutated) {
         dirty_live_state_or_ctl = true;
         reset_cache.Clear();
+        eval_shared.live_has_force = state.HasAnyActiveForce();
       }
       continue;
     }
     if (fast_global_ok && fast_env_ok() && CertCoversSignalPlanes(layout_cert, state) &&
         aid < sva_fast_meta_.size()) {
       const DisablePrefilterRes pf =
-          EvalDisablePrefilter(design, state, sva_fast_meta_[aid], reset_cache);
+          EvalDisablePrefilter(state, sva_fast_meta_[aid], reset_cache, eval_shared.live_has_force);
       if (pf == DisablePrefilterRes::kDisabled && design.assertions[aid].extra_clocks.empty()) {
         if (sva_monitors[aid].prop_attempts.empty() ||
             CanEvalFastSvaMonitor(sva_fast_meta_[aid], sva_monitors[aid])) {
@@ -756,18 +751,20 @@ void Kernel::Impl::EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, Sta
           if (slot_mutated) {
             dirty_live_state_or_ctl = true;
             reset_cache.Clear();
+            eval_shared.live_has_force = state.HasAnyActiveForce();
           }
           continue;
         }
       }
       if (CanEvalFastSvaMonitor(sva_fast_meta_[aid], sva_monitors[aid])) {
         const StagedSvaOutcome out = EvalFastSvaSlot(
-            design, state, preponed_state, layout_cert, sva_fast_meta_[aid], sva_monitors[aid],
+            eval_shared, sva_fast_meta_[aid], sva_monitors[aid],
             /*disable_already_false=*/pf == DisablePrefilterRes::kNotDisabled);
         CommitFastSvaOutcome(design, state, aid, out, now, slot_mutated);
         if (slot_mutated) {
           dirty_live_state_or_ctl = true;
           reset_cache.Clear();
+          eval_shared.live_has_force = state.HasAnyActiveForce();
         }
         continue;
       }
@@ -776,6 +773,7 @@ void Kernel::Impl::EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, Sta
     if (slot_mutated) {
       dirty_live_state_or_ctl = true;
       reset_cache.Clear();
+      eval_shared.live_has_force = state.HasAnyActiveForce();
     }
   }
 }

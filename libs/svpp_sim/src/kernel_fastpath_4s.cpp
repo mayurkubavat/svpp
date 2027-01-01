@@ -105,271 +105,293 @@ Fast4TypeInfo InferFast4Type(const Fast4ReadView& ctx, const ir::IrExpr& expr) n
   if (expr.cached_width > 0u) {
     return {.width = expr.cached_width, .is_signed = expr.cached_signed};
   }
-  return std::visit(
-      [&](const auto& node) -> Fast4TypeInfo {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::ConstExpr>) {
-          return {.width = node.is_unsized_fill ? 1u : node.value.Width(),
-                  .is_signed = node.is_unsized_fill ? false : node.value.IsSigned()};
-        } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
-          const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
-          return {.width = lay.width, .is_signed = lay.is_signed};
-        } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
-          if (ctx.local_metas != nullptr && node.slot < ctx.local_metas->size()) {
-            const ir::LocalSlotMeta& lm = (*ctx.local_metas)[node.slot];
-            return {.width = lm.width, .is_signed = lm.is_signed};
-          }
-          return {.width = node.width, .is_signed = node.is_signed};
-        } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          return {.width = node.width, .is_signed = node.result_signed};
-        } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
-          uint32_t sum = 0u;
-          for (const ir::IrExprPtr& p : node.parts) sum += InferFast4Type(ctx, *p).width;
-          return {.width = std::max<uint32_t>(1u, sum), .is_signed = false};
-        } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
-          uint32_t unit_w = 0u;
-          for (const ir::IrExprPtr& p : node.parts) unit_w += InferFast4Type(ctx, *p).width;
-          return {.width = std::max<uint32_t>(1u, unit_w * node.count), .is_signed = false};
-        } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
-          return (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
-                  node.op == ir::IrUnaryOp::kBitNot)
-                     ? InferFast4Type(ctx, *node.operand)
-                     : Fast4TypeInfo{.width = 1u, .is_signed = false};
-        } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
-          switch (node.op) {
-            case ir::IrBinaryOp::kLogAnd:
-            case ir::IrBinaryOp::kLogOr:
-            case ir::IrBinaryOp::kImplies:
-            case ir::IrBinaryOp::kIff:
-            case ir::IrBinaryOp::kEq:
-            case ir::IrBinaryOp::kNeq:
-            case ir::IrBinaryOp::kCaseEq:
-            case ir::IrBinaryOp::kCaseNeq:
-            case ir::IrBinaryOp::kWildEq:
-            case ir::IrBinaryOp::kWildNeq:
-            case ir::IrBinaryOp::kLt:
-            case ir::IrBinaryOp::kLe:
-            case ir::IrBinaryOp::kGt:
-            case ir::IrBinaryOp::kGe:
-              return {.width = 1u, .is_signed = false};
-            case ir::IrBinaryOp::kShl:
-            case ir::IrBinaryOp::kShr:
-            case ir::IrBinaryOp::kAShl:
-            case ir::IrBinaryOp::kAShr:
-              return InferFast4Type(ctx, *node.lhs);
-            default: {
-              const Fast4TypeInfo li = InferFast4Type(ctx, *node.lhs);
-              const Fast4TypeInfo ri = InferFast4Type(ctx, *node.rhs);
-              return {.width = std::max(li.width, ri.width),
-                      .is_signed = li.is_signed && ri.is_signed};
-            }
-          }
-        } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-          const Fast4TypeInfo ti = InferFast4Type(ctx, *node.then_expr);
-          const Fast4TypeInfo ei = InferFast4Type(ctx, *node.else_expr);
-          return {.width = std::max(ti.width, ei.width), .is_signed = ti.is_signed && ei.is_signed};
-        } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-          const Fast4TypeInfo inner = InferFast4Type(ctx, *node.operand);
-          return {.width = (node.target_width > 0u) ? node.target_width : inner.width,
-                  .is_signed = node.target_signed.value_or(inner.is_signed)};
-        } else {
-          return {.width = 32u, .is_signed = false};
+  switch (expr.node.index()) {
+    case kExprIdx<ir::ConstExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ConstExpr>>(expr.node);
+      return {.width = node.is_unsized_fill ? 1u : node.value.Width(),
+              .is_signed = node.is_unsized_fill ? false : node.value.IsSigned()};
+    }
+    case kExprIdx<ir::SignalReadExpr>: {
+      const auto& node = std::get<kExprIdx<ir::SignalReadExpr>>(expr.node);
+      const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+      const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
+      return {.width = lay.width, .is_signed = lay.is_signed};
+    }
+    case kExprIdx<ir::LocalReadExpr>: {
+      const auto& node = std::get<kExprIdx<ir::LocalReadExpr>>(expr.node);
+      if (ctx.local_metas != nullptr && node.slot < ctx.local_metas->size()) {
+        const ir::LocalSlotMeta& lm = (*ctx.local_metas)[node.slot];
+        return {.width = lm.width, .is_signed = lm.is_signed};
+      }
+      return {.width = node.width, .is_signed = node.is_signed};
+    }
+    case kExprIdx<ir::SliceIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::SliceIrExpr>>(expr.node);
+      return {.width = node.width, .is_signed = node.result_signed};
+    }
+    case kExprIdx<ir::ConcatIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ConcatIrExpr>>(expr.node);
+      uint32_t sum = 0u;
+      for (const ir::IrExprPtr& p : node.parts) sum += InferFast4Type(ctx, *p).width;
+      return {.width = std::max<uint32_t>(1u, sum), .is_signed = false};
+    }
+    case kExprIdx<ir::ReplicateIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ReplicateIrExpr>>(expr.node);
+      uint32_t unit_w = 0u;
+      for (const ir::IrExprPtr& p : node.parts) unit_w += InferFast4Type(ctx, *p).width;
+      return {.width = std::max<uint32_t>(1u, unit_w * node.count), .is_signed = false};
+    }
+    case kExprIdx<ir::UnaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::UnaryIrExpr>>(expr.node);
+      return (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
+              node.op == ir::IrUnaryOp::kBitNot)
+                 ? InferFast4Type(ctx, *node.operand)
+                 : Fast4TypeInfo{.width = 1u, .is_signed = false};
+    }
+    case kExprIdx<ir::BinaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::BinaryIrExpr>>(expr.node);
+      switch (node.op) {
+        case ir::IrBinaryOp::kLogAnd:
+        case ir::IrBinaryOp::kLogOr:
+        case ir::IrBinaryOp::kImplies:
+        case ir::IrBinaryOp::kIff:
+        case ir::IrBinaryOp::kEq:
+        case ir::IrBinaryOp::kNeq:
+        case ir::IrBinaryOp::kCaseEq:
+        case ir::IrBinaryOp::kCaseNeq:
+        case ir::IrBinaryOp::kWildEq:
+        case ir::IrBinaryOp::kWildNeq:
+        case ir::IrBinaryOp::kLt:
+        case ir::IrBinaryOp::kLe:
+        case ir::IrBinaryOp::kGt:
+        case ir::IrBinaryOp::kGe:
+          return {.width = 1u, .is_signed = false};
+        case ir::IrBinaryOp::kShl:
+        case ir::IrBinaryOp::kShr:
+        case ir::IrBinaryOp::kAShl:
+        case ir::IrBinaryOp::kAShr:
+          return InferFast4Type(ctx, *node.lhs);
+        default: {
+          const Fast4TypeInfo li = InferFast4Type(ctx, *node.lhs);
+          const Fast4TypeInfo ri = InferFast4Type(ctx, *node.rhs);
+          return {.width = std::max(li.width, ri.width), .is_signed = li.is_signed && ri.is_signed};
         }
-      },
-      expr.node);
+      }
+    }
+    case kExprIdx<ir::TernaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::TernaryIrExpr>>(expr.node);
+      const Fast4TypeInfo ti = InferFast4Type(ctx, *node.then_expr);
+      const Fast4TypeInfo ei = InferFast4Type(ctx, *node.else_expr);
+      return {.width = std::max(ti.width, ei.width), .is_signed = ti.is_signed && ei.is_signed};
+    }
+    case kExprIdx<ir::CastIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::CastIrExpr>>(expr.node);
+      const Fast4TypeInfo inner = InferFast4Type(ctx, *node.operand);
+      return {.width = (node.target_width > 0u) ? node.target_width : inner.width,
+              .is_signed = node.target_signed.value_or(inner.is_signed)};
+    }
+    default:
+      return {.width = 32u, .is_signed = false};
+  }
 }
 
 template <bool HasForce>
 Fast4Val EvalFast4ExprImpl(const Fast4ReadView& ctx, const ir::IrExpr& expr,
                            std::optional<uint32_t> ctx_width = std::nullopt,
                            std::optional<bool> ctx_signed = std::nullopt) noexcept {
-  return std::visit(
-      [&](const auto& node) -> Fast4Val {
-        using T = std::decay_t<decltype(node)>;
-        if constexpr (std::is_same_v<T, ir::ConstExpr>) {
-          if (node.is_unsized_fill && ctx_width.has_value()) {
-            return MakeFillFast4(*ctx_width, node.fill_bit, false);
-          }
-          return UnpackLogic4ToFast4(node.value);
-        } else if constexpr (std::is_same_v<T, ir::SignalReadExpr>) {
-          const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
-          const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
-          if (const Fast4OverlayEntry* ov = ctx.FindOverlay(rs); ov != nullptr) {
-            if constexpr (HasForce) {
-              const StateBuffer::WordPair64 bl =
-                  ctx.state.BlendForcedU64Unchecked(rs, ov->val, ov->xz);
-              return MakeFast4(bl.val, bl.xz, lay.width, lay.is_signed);
-            }
-            return MakeFast4(ov->val, ov->xz, lay.width, lay.is_signed);
-          }
-          const StateBuffer::WordPair64 raw = HasForce ? ctx.state.ReadEffectiveU64Unchecked(rs)
-                                                       : ctx.state.ReadUnforcedU64Unchecked(rs);
-          return MakeFast4(raw.val, raw.xz, lay.width, lay.is_signed);
-        } else if constexpr (std::is_same_v<T, ir::LocalReadExpr>) {
-          return (ctx.locals != nullptr && node.slot < ctx.locals->size())
-                     ? UnpackLogic4ToFast4((*ctx.locals)[node.slot])
-                     : MakeAllXFast4(node.width, node.is_signed);
-        } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
-          if (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
-              node.op == ir::IrUnaryOp::kBitNot) {
-            const Fast4TypeInfo oi = InferFast4Type(ctx, *node.operand);
-            const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
-            const bool sg = ctx_signed.value_or(oi.is_signed);
-            const Fast4Val op = EvalFast4ExprImpl<HasForce>(ctx, *node.operand, w, sg);
-            const uint32_t eff_w = std::max(w, op.width);
-            const Fast4Val rv = ResizeFast4(op, eff_w, sg);
-            if (node.op == ir::IrUnaryOp::kPlus) return rv;
-            if (node.op == ir::IrUnaryOp::kMinus) {
-              return Fast4IsKnown(rv) ? MakeFast4(uint64_t{0} - rv.val, 0u, eff_w, sg)
-                                      : MakeAllXFast4(eff_w, sg);
-            }
-            return MakeFast4(~rv.val & ~rv.xz, rv.xz, eff_w, sg);
-          }
-          return EvalUnarySelfDetFast4(node.op, EvalFast4ExprImpl<HasForce>(ctx, *node.operand));
-        } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
-          if (node.op == ir::IrBinaryOp::kLogAnd || node.op == ir::IrBinaryOp::kLogOr ||
-              node.op == ir::IrBinaryOp::kImplies || node.op == ir::IrBinaryOp::kIff) {
-            const Fast4Val l = EvalFast4ExprImpl<HasForce>(ctx, *node.lhs);
-            const Fast4Val r = EvalFast4ExprImpl<HasForce>(ctx, *node.rhs);
-            return EvalLogicalBinaryFast4(node.op, l, r);
-          }
-          if (node.op == ir::IrBinaryOp::kShl || node.op == ir::IrBinaryOp::kShr ||
-              node.op == ir::IrBinaryOp::kAShl || node.op == ir::IrBinaryOp::kAShr) {
-            const Fast4TypeInfo li = InferFast4Type(ctx, *node.lhs);
-            const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
-            const bool sg = ctx_signed.value_or(li.is_signed);
-            const Fast4Val l = EvalFast4ExprImpl<HasForce>(ctx, *node.lhs, w, sg);
-            const Fast4Val r = EvalFast4ExprImpl<HasForce>(ctx, *node.rhs);
-            const uint32_t eff_w = std::max(w, l.width);
-            return EvalShiftFast4(node.op, ResizeFast4(l, eff_w, sg), r, eff_w, sg);
-          }
-          const bool is_cmp =
-              (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kNeq ||
-               node.op == ir::IrBinaryOp::kCaseEq || node.op == ir::IrBinaryOp::kCaseNeq ||
-               node.op == ir::IrBinaryOp::kWildEq || node.op == ir::IrBinaryOp::kWildNeq ||
-               node.op == ir::IrBinaryOp::kLt || node.op == ir::IrBinaryOp::kLe ||
-               node.op == ir::IrBinaryOp::kGt || node.op == ir::IrBinaryOp::kGe);
-          const Fast4TypeInfo li = InferFast4Type(ctx, *node.lhs);
-          const Fast4TypeInfo ri = InferFast4Type(ctx, *node.rhs);
-          const uint32_t w = is_cmp ? std::max(li.width, ri.width)
-                                    : std::max({ctx_width.value_or(0u), li.width, ri.width});
-          const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
-                                 : ctx_signed.value_or(li.is_signed && ri.is_signed);
-          const Fast4Val la =
-              ResizeFast4(EvalFast4ExprImpl<HasForce>(ctx, *node.lhs, w, sg), w, sg);
-          const Fast4Val rb =
-              ResizeFast4(EvalFast4ExprImpl<HasForce>(ctx, *node.rhs, w, sg), w, sg);
-          return is_cmp ? EvalCmpFast4(node.op, la, rb, w, sg)
-                        : EvalArithBitFast4(node.op, la, rb, w, sg);
-        } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
-          const Fast4Val c = EvalFast4ExprImpl<HasForce>(ctx, *node.cond);
-          const Fast4TypeInfo ti = InferFast4Type(ctx, *node.then_expr);
-          const Fast4TypeInfo ei = InferFast4Type(ctx, *node.else_expr);
-          const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
-          const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
-          if (Fast4IsTrue(c) || Fast4IsKnown(c)) {
-            const Fast4Val res = EvalFast4ExprImpl<HasForce>(
-                ctx, Fast4IsTrue(c) ? *node.then_expr : *node.else_expr, w, sg);
-            return ResizeFast4(res, std::max(w, res.width), sg);
-          }
-          const Fast4Val tv = EvalFast4ExprImpl<HasForce>(ctx, *node.then_expr, w, sg);
-          const Fast4Val ev = EvalFast4ExprImpl<HasForce>(ctx, *node.else_expr, w, sg);
-          const uint32_t eff_w = std::max({w, tv.width, ev.width});
-          const Fast4Val st = ResizeFast4(tv, eff_w, sg);
-          const Fast4Val se = ResizeFast4(ev, eff_w, sg);
-          const uint64_t same_known = (~st.xz & ~se.xz) & ~(st.val ^ se.val);
-          return MakeFast4(st.val & same_known, ~same_known, eff_w, sg);
-        } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          int64_t raw_idx = 0;
-          if (node.lsb_expr != nullptr) {
-            const Fast4Val idx = EvalFast4ExprImpl<HasForce>(ctx, *node.lsb_expr);
-            if (!Fast4IsKnown(idx)) {
-              return node.four_state ? MakeAllXFast4(node.width, node.result_signed)
-                                     : MakeFast4(0u, 0u, node.width, node.result_signed);
-            }
-            raw_idx = idx.is_signed ? Fast4SignExtend64(idx.val, idx.width)
-                                    : static_cast<int64_t>(idx.val);
-          }
-          const int64_t adj = AddI64Wrap(raw_idx, static_cast<int64_t>(node.index_offset));
-          const int64_t phys_lsb =
-              node.raw_zero_based
-                  ? adj
-                  : (node.base_descending ? SubI64Wrap(adj, static_cast<int64_t>(node.base_lsb))
-                                          : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj));
-          const Fast4Val base = EvalFast4ExprImpl<HasForce>(ctx, *node.base);
-          Fast4Val out = node.four_state ? MakeAllXFast4(node.width, node.result_signed)
-                                         : MakeFast4(0u, 0u, node.width, node.result_signed);
-          if (const auto cl =
-                  ClipSliceWrite(phys_lsb, node.width, 0, static_cast<int64_t>(base.width));
-              cl.has_value()) {
-            const uint64_t wm = Fast4Mask64(cl->write_width);
-            const uint64_t dm = wm << cl->src_bit_offset;
-            out.val =
-                (out.val & ~dm) | (((base.val >> cl->dst_bit_offset) & wm) << cl->src_bit_offset);
-            out.xz =
-                (out.xz & ~dm) | (((base.xz >> cl->dst_bit_offset) & wm) << cl->src_bit_offset);
-          }
-          return out;
-        } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
-          uint64_t ov = 0u;
-          uint64_t ox = 0u;
-          uint32_t total_w = 0u;
-          for (const ir::IrExprPtr& p : node.parts) {
-            const Fast4Val pv = EvalFast4ExprImpl<HasForce>(ctx, *p);
-            if (pv.width >= 64u) {
-              ov = pv.val;
-              ox = pv.xz;
-            } else {
-              const uint64_t pm = Fast4Mask64(pv.width);
-              ov = (ov << pv.width) | (pv.val & pm);
-              ox = (ox << pv.width) | (pv.xz & pm);
-            }
-            total_w += pv.width;
-          }
-          return MakeFast4(ov, ox, std::max<uint32_t>(1u, total_w), false);
-        } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
-          uint64_t uv = 0u;
-          uint64_t ux = 0u;
-          uint32_t unit_w = 0u;
-          for (const ir::IrExprPtr& p : node.parts) {
-            const Fast4Val pv = EvalFast4ExprImpl<HasForce>(ctx, *p);
-            if (pv.width >= 64u) {
-              uv = pv.val;
-              ux = pv.xz;
-            } else {
-              const uint64_t pm = Fast4Mask64(pv.width);
-              uv = (uv << pv.width) | (pv.val & pm);
-              ux = (ux << pv.width) | (pv.xz & pm);
-            }
-            unit_w += pv.width;
-          }
-          uint64_t ov = 0u;
-          uint64_t ox = 0u;
-          const uint64_t um = Fast4Mask64(unit_w);
-          for (uint32_t k = 0u; k < node.count; ++k) {
-            ov = (unit_w >= 64u) ? (uv & um) : ((ov << unit_w) | (uv & um));
-            ox = (unit_w >= 64u) ? (ux & um) : ((ox << unit_w) | (ux & um));
-          }
-          return MakeFast4(ov, ox, std::max<uint32_t>(1u, unit_w * node.count), false);
-        } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
-          const std::optional<uint32_t> hint =
-              (!node.self_determined_operand && node.target_width > 0u)
-                  ? std::optional<uint32_t>(node.target_width)
-                  : std::nullopt;
-          Fast4Val op = EvalFast4ExprImpl<HasForce>(ctx, *node.operand, hint, std::nullopt);
-          const uint32_t tw = (node.target_width > 0u) ? node.target_width : op.width;
-          op = ResizeForAssignFast4(op, tw, node.target_signed.value_or(op.is_signed));
-          if (node.to_two_state) {
-            op.val &= ~op.xz;
-            op.xz = 0u;
-          }
-          return op;
-        } else {
-          return MakeAllXFast4(1u, false);
+  switch (expr.node.index()) {
+    case kExprIdx<ir::ConstExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ConstExpr>>(expr.node);
+      if (node.is_unsized_fill && ctx_width.has_value()) {
+        return MakeFillFast4(*ctx_width, node.fill_bit, false);
+      }
+      return UnpackLogic4ToFast4(node.value);
+    }
+    case kExprIdx<ir::SignalReadExpr>: {
+      const auto& node = std::get<kExprIdx<ir::SignalReadExpr>>(expr.node);
+      const SignalId rs = ir::ResolveTemplateSignal(node.signal, ctx.sig_map);
+      const SignalLayout& lay = ctx.state.LayoutUnchecked(rs);
+      if (const Fast4OverlayEntry* ov = ctx.FindOverlay(rs); ov != nullptr) {
+        if constexpr (HasForce) {
+          const StateBuffer::WordPair64 bl = ctx.state.BlendForcedU64Unchecked(rs, ov->val, ov->xz);
+          return MakeFast4(bl.val, bl.xz, lay.width, lay.is_signed);
         }
-      },
-      expr.node);
+        return MakeFast4(ov->val, ov->xz, lay.width, lay.is_signed);
+      }
+      const StateBuffer::WordPair64 raw = HasForce ? ctx.state.ReadEffectiveU64Unchecked(rs)
+                                                   : ctx.state.ReadUnforcedU64Unchecked(rs);
+      return MakeFast4(raw.val, raw.xz, lay.width, lay.is_signed);
+    }
+    case kExprIdx<ir::LocalReadExpr>: {
+      const auto& node = std::get<kExprIdx<ir::LocalReadExpr>>(expr.node);
+      return (ctx.locals != nullptr && node.slot < ctx.locals->size())
+                 ? UnpackLogic4ToFast4((*ctx.locals)[node.slot])
+                 : MakeAllXFast4(node.width, node.is_signed);
+    }
+    case kExprIdx<ir::UnaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::UnaryIrExpr>>(expr.node);
+      if (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
+          node.op == ir::IrUnaryOp::kBitNot) {
+        const Fast4TypeInfo oi = InferFast4Type(ctx, *node.operand);
+        const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
+        const bool sg = ctx_signed.value_or(oi.is_signed);
+        const Fast4Val op = EvalFast4ExprImpl<HasForce>(ctx, *node.operand, w, sg);
+        const uint32_t eff_w = std::max(w, op.width);
+        const Fast4Val rv = ResizeFast4(op, eff_w, sg);
+        if (node.op == ir::IrUnaryOp::kPlus) return rv;
+        if (node.op == ir::IrUnaryOp::kMinus) {
+          return Fast4IsKnown(rv) ? MakeFast4(uint64_t{0} - rv.val, 0u, eff_w, sg)
+                                  : MakeAllXFast4(eff_w, sg);
+        }
+        return MakeFast4(~rv.val & ~rv.xz, rv.xz, eff_w, sg);
+      }
+      return EvalUnarySelfDetFast4(node.op, EvalFast4ExprImpl<HasForce>(ctx, *node.operand));
+    }
+    case kExprIdx<ir::BinaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::BinaryIrExpr>>(expr.node);
+      if (node.op == ir::IrBinaryOp::kLogAnd || node.op == ir::IrBinaryOp::kLogOr ||
+          node.op == ir::IrBinaryOp::kImplies || node.op == ir::IrBinaryOp::kIff) {
+        return EvalLogicalBinaryFast4(node.op, EvalFast4ExprImpl<HasForce>(ctx, *node.lhs),
+                                      EvalFast4ExprImpl<HasForce>(ctx, *node.rhs));
+      }
+      if (node.op == ir::IrBinaryOp::kShl || node.op == ir::IrBinaryOp::kShr ||
+          node.op == ir::IrBinaryOp::kAShl || node.op == ir::IrBinaryOp::kAShr) {
+        const Fast4TypeInfo li = InferFast4Type(ctx, *node.lhs);
+        const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
+        const bool sg = ctx_signed.value_or(li.is_signed);
+        const Fast4Val l = EvalFast4ExprImpl<HasForce>(ctx, *node.lhs, w, sg);
+        const Fast4Val r = EvalFast4ExprImpl<HasForce>(ctx, *node.rhs);
+        const uint32_t eff_w = std::max(w, l.width);
+        return EvalShiftFast4(node.op, ResizeFast4(l, eff_w, sg), r, eff_w, sg);
+      }
+      const bool is_cmp =
+          (node.op == ir::IrBinaryOp::kEq || node.op == ir::IrBinaryOp::kNeq ||
+           node.op == ir::IrBinaryOp::kCaseEq || node.op == ir::IrBinaryOp::kCaseNeq ||
+           node.op == ir::IrBinaryOp::kWildEq || node.op == ir::IrBinaryOp::kWildNeq ||
+           node.op == ir::IrBinaryOp::kLt || node.op == ir::IrBinaryOp::kLe ||
+           node.op == ir::IrBinaryOp::kGt || node.op == ir::IrBinaryOp::kGe);
+      const Fast4TypeInfo li = InferFast4Type(ctx, *node.lhs);
+      const Fast4TypeInfo ri = InferFast4Type(ctx, *node.rhs);
+      const uint32_t w = is_cmp ? std::max(li.width, ri.width)
+                                : std::max({ctx_width.value_or(0u), li.width, ri.width});
+      const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
+                             : ctx_signed.value_or(li.is_signed && ri.is_signed);
+      const Fast4Val la = ResizeFast4(EvalFast4ExprImpl<HasForce>(ctx, *node.lhs, w, sg), w, sg);
+      const Fast4Val rb = ResizeFast4(EvalFast4ExprImpl<HasForce>(ctx, *node.rhs, w, sg), w, sg);
+      return is_cmp ? EvalCmpFast4(node.op, la, rb, w, sg)
+                    : EvalArithBitFast4(node.op, la, rb, w, sg);
+    }
+    case kExprIdx<ir::TernaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::TernaryIrExpr>>(expr.node);
+      const Fast4Val c = EvalFast4ExprImpl<HasForce>(ctx, *node.cond);
+      const Fast4TypeInfo ti = InferFast4Type(ctx, *node.then_expr);
+      const Fast4TypeInfo ei = InferFast4Type(ctx, *node.else_expr);
+      const uint32_t w = std::max({ctx_width.value_or(0u), ti.width, ei.width});
+      const bool sg = ctx_signed.value_or(ti.is_signed && ei.is_signed);
+      if (Fast4IsTrue(c) || Fast4IsKnown(c)) {
+        const Fast4Val res = EvalFast4ExprImpl<HasForce>(
+            ctx, Fast4IsTrue(c) ? *node.then_expr : *node.else_expr, w, sg);
+        return ResizeFast4(res, std::max(w, res.width), sg);
+      }
+      const Fast4Val tv = EvalFast4ExprImpl<HasForce>(ctx, *node.then_expr, w, sg);
+      const Fast4Val ev = EvalFast4ExprImpl<HasForce>(ctx, *node.else_expr, w, sg);
+      const uint32_t eff_w = std::max({w, tv.width, ev.width});
+      const Fast4Val st = ResizeFast4(tv, eff_w, sg);
+      const Fast4Val se = ResizeFast4(ev, eff_w, sg);
+      const uint64_t same_known = (~st.xz & ~se.xz) & ~(st.val ^ se.val);
+      return MakeFast4(st.val & same_known, ~same_known, eff_w, sg);
+    }
+    case kExprIdx<ir::SliceIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::SliceIrExpr>>(expr.node);
+      int64_t raw_idx = 0;
+      if (node.lsb_expr != nullptr) {
+        const Fast4Val idx = EvalFast4ExprImpl<HasForce>(ctx, *node.lsb_expr);
+        if (!Fast4IsKnown(idx)) {
+          return node.four_state ? MakeAllXFast4(node.width, node.result_signed)
+                                 : MakeFast4(0u, 0u, node.width, node.result_signed);
+        }
+        raw_idx =
+            idx.is_signed ? Fast4SignExtend64(idx.val, idx.width) : static_cast<int64_t>(idx.val);
+      }
+      const int64_t adj = AddI64Wrap(raw_idx, static_cast<int64_t>(node.index_offset));
+      const int64_t phys_lsb =
+          node.raw_zero_based
+              ? adj
+              : (node.base_descending ? SubI64Wrap(adj, static_cast<int64_t>(node.base_lsb))
+                                      : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj));
+      const Fast4Val base = EvalFast4ExprImpl<HasForce>(ctx, *node.base);
+      Fast4Val out = node.four_state ? MakeAllXFast4(node.width, node.result_signed)
+                                     : MakeFast4(0u, 0u, node.width, node.result_signed);
+      if (const auto cl =
+              ClipSliceWrite(phys_lsb, node.width, 0, static_cast<int64_t>(base.width));
+          cl.has_value()) {
+        const uint64_t wm = Fast4Mask64(cl->write_width);
+        const uint64_t dm = wm << cl->src_bit_offset;
+        out.val = (out.val & ~dm) | (((base.val >> cl->dst_bit_offset) & wm) << cl->src_bit_offset);
+        out.xz = (out.xz & ~dm) | (((base.xz >> cl->dst_bit_offset) & wm) << cl->src_bit_offset);
+      }
+      return out;
+    }
+    case kExprIdx<ir::ConcatIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ConcatIrExpr>>(expr.node);
+      uint64_t ov = 0u, ox = 0u;
+      uint32_t total_w = 0u;
+      for (const ir::IrExprPtr& p : node.parts) {
+        const Fast4Val pv = EvalFast4ExprImpl<HasForce>(ctx, *p);
+        if (pv.width >= 64u) {
+          ov = pv.val;
+          ox = pv.xz;
+        } else {
+          const uint64_t pm = Fast4Mask64(pv.width);
+          ov = (ov << pv.width) | (pv.val & pm);
+          ox = (ox << pv.width) | (pv.xz & pm);
+        }
+        total_w += pv.width;
+      }
+      return MakeFast4(ov, ox, std::max<uint32_t>(1u, total_w), false);
+    }
+    case kExprIdx<ir::ReplicateIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ReplicateIrExpr>>(expr.node);
+      uint64_t uv = 0u, ux = 0u;
+      uint32_t unit_w = 0u;
+      for (const ir::IrExprPtr& p : node.parts) {
+        const Fast4Val pv = EvalFast4ExprImpl<HasForce>(ctx, *p);
+        if (pv.width >= 64u) {
+          uv = pv.val;
+          ux = pv.xz;
+        } else {
+          const uint64_t pm = Fast4Mask64(pv.width);
+          uv = (uv << pv.width) | (pv.val & pm);
+          ux = (ux << pv.width) | (pv.xz & pm);
+        }
+        unit_w += pv.width;
+      }
+      uint64_t ov = 0u, ox = 0u;
+      const uint64_t um = Fast4Mask64(unit_w);
+      for (uint32_t k = 0u; k < node.count; ++k) {
+        ov = (unit_w >= 64u) ? (uv & um) : ((ov << unit_w) | (uv & um));
+        ox = (unit_w >= 64u) ? (ux & um) : ((ox << unit_w) | (ux & um));
+      }
+      return MakeFast4(ov, ox, std::max<uint32_t>(1u, unit_w * node.count), false);
+    }
+    case kExprIdx<ir::CastIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::CastIrExpr>>(expr.node);
+      const std::optional<uint32_t> hint =
+          (!node.self_determined_operand && node.target_width > 0u)
+              ? std::optional<uint32_t>(node.target_width)
+              : std::nullopt;
+      Fast4Val op = EvalFast4ExprImpl<HasForce>(ctx, *node.operand, hint, std::nullopt);
+      const uint32_t tw = (node.target_width > 0u) ? node.target_width : op.width;
+      op = ResizeForAssignFast4(op, tw, node.target_signed.value_or(op.is_signed));
+      if (node.to_two_state) {
+        op.val &= ~op.xz;
+        op.xz = 0u;
+      }
+      return op;
+    }
+    default:
+      return MakeAllXFast4(1u, false);
+  }
 }
 
 template <bool HasForce>
@@ -672,13 +694,8 @@ void EvalFast4Stmt(Fast4EvalCtx& ctx, const ir::IrStmt& stmt) {
 
 }  // namespace
 
-Fast4Val EvalFast4Expr(const ir::IrExpr* expr, const ir::SimDesign& design,
-                       const StateBuffer& state, const DesignLayoutCertificate& cert,
-                       const Fast4Context* ctx) noexcept {
-  (void)design;
-  if (expr == nullptr || !CertCoversSignalPlanes(cert, state)) {
-    return MakeAllXFast4(1u, false);
-  }
+Fast4Val EvalFast4ExprTrusted(const ir::IrExpr& expr, const StateBuffer& state, bool has_force,
+                              const Fast4Context* ctx) noexcept {
   const Fast4ReadView view{
       .state = state,
       .locals = (ctx != nullptr) ? ctx->locals : nullptr,
@@ -686,8 +703,17 @@ Fast4Val EvalFast4Expr(const ir::IrExpr* expr, const ir::SimDesign& design,
       .sig_map = (ctx != nullptr) ? ctx->sig_map : std::span<const SignalId>{},
       .sig_overlay = nullptr,
   };
-  return state.HasAnyActiveForce() ? EvalFast4ExprImpl<true>(view, *expr)
-                                   : EvalFast4ExprImpl<false>(view, *expr);
+  return has_force ? EvalFast4ExprImpl<true>(view, expr) : EvalFast4ExprImpl<false>(view, expr);
+}
+
+Fast4Val EvalFast4Expr(const ir::IrExpr* expr, const ir::SimDesign& design,
+                       const StateBuffer& state, const DesignLayoutCertificate& cert,
+                       const Fast4Context* ctx) noexcept {
+  (void)design;
+  if (expr == nullptr || !CertCoversSignalPlanes(cert, state)) {
+    return MakeAllXFast4(1u, false);
+  }
+  return EvalFast4ExprTrusted(*expr, state, state.HasAnyActiveForce(), ctx);
 }
 
 bool TryEvalFourStateFastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,

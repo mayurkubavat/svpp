@@ -30,6 +30,28 @@
 
 namespace svpp::sim::detail {
 
+/// Compile-time alternative index of type @p T inside `std::variant` @p Variant.
+template <typename T, typename Variant>
+struct VariantIndex;
+
+template <typename T, typename... Ts>
+struct VariantIndex<T, std::variant<Ts...>> {
+  static constexpr size_t value = []() constexpr {
+    constexpr std::array<bool, sizeof...(Ts)> kMatch{std::is_same_v<T, Ts>...};
+    for (size_t i = 0u; i < kMatch.size(); ++i) {
+      if (kMatch[i]) {
+        return i;
+      }
+    }
+    return kMatch.size();
+  }();
+  static_assert(value < sizeof...(Ts), "T is not an alternative of Variant");
+};
+
+/// Compile-time index of expression node @p T inside `ir::IrExprVariant`.
+template <typename T>
+inline constexpr size_t kExprIdx = VariantIndex<T, ir::IrExprVariant>::value;
+
 /// Register-sized 4-state packed value (`<= 64` bits) in planar `(val, xz)` encoding.
 struct Fast4Val {
   uint64_t val = 0;
@@ -511,6 +533,14 @@ struct Fast4Context {
                                           const ir::SimDesign& design) noexcept {
   return CheckFast4PureExprWidth(expr, design) > 0u;
 }
+
+/// Evaluates a statically certified pure narrow (`<= 64`-bit) 4-state
+/// expression directly in `(val, xz)` registers when the caller has already
+/// verified `CertCoversSignalPlanes(cert, state)` and sampled @p has_force.
+/// Safe to call concurrently from read-only worker threads.
+[[nodiscard]] Fast4Val EvalFast4ExprTrusted(const ir::IrExpr& expr, const StateBuffer& state,
+                                            bool has_force,
+                                            const Fast4Context* ctx = nullptr) noexcept;
 
 /// Evaluates a statically certified pure narrow (`<= 64`-bit) 4-state
 /// expression directly in `(val, xz)` registers using unchecked planar reads

@@ -1246,6 +1246,11 @@ class Kernel {
   /// @return Cumulative fast-path evaluation count.
   [[nodiscard]] uint64_t FastPathEvalCount() const noexcept;
 
+  /// @brief Returns true if concurrent assertion @p assertion_idx is certified for the SVA fast path.
+  /// @param assertion_idx Zero-based index into `SimDesign::assertions`.
+  /// @return True when @p assertion_idx uses the certified SVA fast-path evaluator.
+  [[nodiscard]] bool IsSvaFastEligible(uint32_t assertion_idx) const noexcept;
+
   /// @brief Returns the accumulated per-assertion SVA coverage statistics for this kernel.
   /// @return Read-only span of `AssertionStats` entries collected during simulation.
   [[nodiscard]] std::span<const AssertionStats> GetAssertionStats() const noexcept;

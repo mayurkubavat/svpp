@@ -86,11 +86,19 @@ enum class SvaFastKind : uint8_t {
 struct SvaFastMeta {
   SvaFastKind kind = SvaFastKind::kNone;
   bool disable_fast = false;         ///< `disable_iff` is non-null and `IsFast4PureExpr`.
+  bool disable_sva_fast = false;     ///< `disable_iff` is non-null and certified by SVA fast expr.
   bool pass_action_mutates = false;  ///< `pass_stmt` may mutate live state or assertion control.
   bool fail_action_mutates = false;  ///< `fail_stmt` may mutate live state or assertion control.
+  bool uses_sva_ext_expr = false;    ///< True when any expr uses the extended SVA fast evaluator.
+  bool uses_history = false;         ///< True when any expr reads previous-cycle SVA history.
+  uint8_t disable_pred_kind = 0u;    ///< Cached `DisablePredKind` for single-signal reset batching.
+  SignalId disable_sig = SignalId::Invalid();  ///< Cached reset signal for `disable_pred_kind`.
+  uint64_t clock_key = 0u;           ///< Packed `(clock_sig, clock_edge)` key for history lookup.
   const ir::IrExpr* disable_expr = nullptr;
   const ir::IrExpr* ante_expr = nullptr;    ///< Boolean expression (sole expr for `kBoolProp`).
   const ir::IrExpr* conseq_expr = nullptr;  ///< Consequent boolean expression (`|->`/`|=>`).
+
+  [[nodiscard]] bool Eligible() const noexcept { return kind != SvaFastKind::kNone; }
 };
 
 /// Compact 16-byte staged outcome written by a read-only parallel SVA worker for

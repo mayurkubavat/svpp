@@ -664,6 +664,21 @@ void EvalFast4WideStmt(Fast4WideEvalCtx& ctx, const ir::IrStmt& stmt) {
 
 }  // namespace
 
+Fast4Val256 EvalFast4WideExpr(const ir::IrExpr& expr, const StateBuffer& state, bool has_force,
+                              bool& bailout, const Fast4Context* ctx) noexcept {
+  bailout = false;
+  const Fast4WideReadView view{
+      .state = state,
+      .locals = (ctx != nullptr) ? ctx->locals : nullptr,
+      .local_metas = (ctx != nullptr) ? ctx->local_metas : nullptr,
+      .sig_map = (ctx != nullptr) ? ctx->sig_map : std::span<const SignalId>{},
+      .sig_overlay = nullptr,
+      .bailout = &bailout,
+  };
+  return has_force ? EvalFast4WideExprImpl<true>(view, expr)
+                   : EvalFast4WideExprImpl<false>(view, expr);
+}
+
 bool TryEvalFourStateWide256FastPathProcess(PureEvalCtx& pctx, const ir::SimProcess& proc,
                                             const DesignLayoutCertificate& cert,
                                             bool is_eligible) {

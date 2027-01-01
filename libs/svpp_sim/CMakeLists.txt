@@ -89,6 +89,8 @@ add_library(
   src/kernel_sva_prop.cpp
   src/kernel_sva_ext.cpp
   src/kernel_sva_fastpath.cpp
+  src/kernel_sva_fastpath_cert.cpp
+  src/kernel_sva_fastpath_expr.cpp
   src/kernel_sva_multiclk.cpp
   src/kernel_sva_multiclk_seq.cpp
   src/kernel_sva_control.cpp

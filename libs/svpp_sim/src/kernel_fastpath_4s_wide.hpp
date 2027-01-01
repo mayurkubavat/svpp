@@ -698,6 +698,156 @@ constexpr void AppendBitsLeft256(Fast4Val256& dst, const Fast4Val256& src) noexc
                                       prev_eff, new_eff);
 }
 
+/// Internal width checker returning self-determined width in `[1, 256]` if @p expr
+/// is certified pure 4-state wide (`<= 256`-bit, no locals/arrays/side effects), else `0`.
+[[nodiscard]] inline uint32_t CheckFast4WidePureExprWidth(const ir::IrExpr* expr,
+                                                          const ir::SimDesign& design) noexcept {
+  if (expr == nullptr || expr->cached_width > 256u) {
+    return 0u;
+  }
+  switch (expr->node.index()) {
+    case kExprIdx<ir::ConstExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ConstExpr>>(expr->node);
+      if (node.is_real) return 0u;
+      if (node.is_unsized_fill) {
+        return (node.value.Width() >= 1u && node.value.Width() <= 256u) ? 1u : 0u;
+      }
+      const uint32_t w = node.value.Width();
+      return (w >= 1u && w <= 256u) ? w : 0u;
+    }
+    case kExprIdx<ir::SignalReadExpr>: {
+      const auto& node = std::get<kExprIdx<ir::SignalReadExpr>>(expr->node);
+      if (!node.signal.IsValid() || node.signal.Index() >= design.signals.size()) return 0u;
+      const ir::SimSignal& s = design.signals[node.signal.Index()];
+      if (s.hvl_kind != ir::HvlKind::kNone || !s.embedded_handle_offsets.empty() || s.is_real ||
+          s.width == 0u || s.width > 256u) {
+        return 0u;
+      }
+      return s.width;
+    }
+    case kExprIdx<ir::UnaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::UnaryIrExpr>>(expr->node);
+      if (node.op == ir::IrUnaryOp::kPostInc || node.op == ir::IrUnaryOp::kPreInc ||
+          node.op == ir::IrUnaryOp::kPostDec || node.op == ir::IrUnaryOp::kPreDec ||
+          node.operand == nullptr) {
+        return 0u;
+      }
+      const uint32_t ow = CheckFast4WidePureExprWidth(node.operand.get(), design);
+      if (ow == 0u) return 0u;
+      return (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
+              node.op == ir::IrUnaryOp::kBitNot)
+                 ? ow
+                 : 1u;
+    }
+    case kExprIdx<ir::BinaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::BinaryIrExpr>>(expr->node);
+      if (node.op == ir::IrBinaryOp::kDiv || node.op == ir::IrBinaryOp::kMod ||
+          node.op == ir::IrBinaryOp::kPow || node.lhs == nullptr || node.rhs == nullptr) {
+        return 0u;
+      }
+      const uint32_t lw = CheckFast4WidePureExprWidth(node.lhs.get(), design);
+      const uint32_t rw = CheckFast4WidePureExprWidth(node.rhs.get(), design);
+      if (lw == 0u || rw == 0u) return 0u;
+      switch (node.op) {
+        case ir::IrBinaryOp::kLogAnd:
+        case ir::IrBinaryOp::kLogOr:
+        case ir::IrBinaryOp::kImplies:
+        case ir::IrBinaryOp::kIff:
+        case ir::IrBinaryOp::kEq:
+        case ir::IrBinaryOp::kNeq:
+        case ir::IrBinaryOp::kCaseEq:
+        case ir::IrBinaryOp::kCaseNeq:
+        case ir::IrBinaryOp::kWildEq:
+        case ir::IrBinaryOp::kWildNeq:
+        case ir::IrBinaryOp::kLt:
+        case ir::IrBinaryOp::kLe:
+        case ir::IrBinaryOp::kGt:
+        case ir::IrBinaryOp::kGe:
+          return 1u;
+        case ir::IrBinaryOp::kShl:
+        case ir::IrBinaryOp::kShr:
+        case ir::IrBinaryOp::kAShl:
+        case ir::IrBinaryOp::kAShr:
+          return lw;
+        default:
+          return std::max(lw, rw);
+      }
+    }
+    case kExprIdx<ir::TernaryIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::TernaryIrExpr>>(expr->node);
+      if (node.cond == nullptr || node.then_expr == nullptr || node.else_expr == nullptr) return 0u;
+      const uint32_t cw = CheckFast4WidePureExprWidth(node.cond.get(), design);
+      const uint32_t tw = CheckFast4WidePureExprWidth(node.then_expr.get(), design);
+      const uint32_t ew = CheckFast4WidePureExprWidth(node.else_expr.get(), design);
+      return (cw > 0u && tw > 0u && ew > 0u) ? std::max(tw, ew) : 0u;
+    }
+    case kExprIdx<ir::SliceIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::SliceIrExpr>>(expr->node);
+      if (node.tag_check != nullptr || node.is_real || node.is_string ||
+          node.hvl_kind != ir::HvlKind::kNone || node.width == 0u || node.width > 256u ||
+          node.base == nullptr || CheckFast4WidePureExprWidth(node.base.get(), design) == 0u) {
+        return 0u;
+      }
+      if (node.lsb_expr != nullptr && CheckFast4PureExprWidth(node.lsb_expr.get(), design) == 0u) {
+        return 0u;
+      }
+      return node.width;
+    }
+    case kExprIdx<ir::ConcatIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ConcatIrExpr>>(expr->node);
+      if (node.parts.empty()) return 0u;
+      uint32_t sum = 0u;
+      for (const ir::IrExprPtr& p : node.parts) {
+        if (p == nullptr) return 0u;
+        if (const auto* rep = std::get_if<ir::ReplicateIrExpr>(&p->node);
+            rep != nullptr && rep->count == 0u) {
+          return 0u;
+        }
+        const uint32_t pw = CheckFast4WidePureExprWidth(p.get(), design);
+        if (pw == 0u || pw > 256u - sum) return 0u;
+        sum += pw;
+      }
+      return (sum >= 1u && sum <= 256u) ? sum : 0u;
+    }
+    case kExprIdx<ir::ReplicateIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::ReplicateIrExpr>>(expr->node);
+      if (node.dyn_count != nullptr || node.count == 0u || node.count > 256u ||
+          node.parts.empty()) {
+        return 0u;
+      }
+      uint32_t unit_w = 0u;
+      const uint32_t max_unit = 256u / node.count;
+      for (const ir::IrExprPtr& p : node.parts) {
+        if (p == nullptr) return 0u;
+        const uint32_t pw = CheckFast4WidePureExprWidth(p.get(), design);
+        if (pw == 0u || pw > max_unit - unit_w) return 0u;
+        unit_w += pw;
+      }
+      const uint32_t total = unit_w * node.count;
+      return (total >= 1u && total <= 256u) ? total : 0u;
+    }
+    case kExprIdx<ir::CastIrExpr>: {
+      const auto& node = std::get<kExprIdx<ir::CastIrExpr>>(expr->node);
+      if (node.to_real || node.from_real_to_int || node.to_string || node.to_string_id ||
+          node.target_width > 256u || node.operand == nullptr) {
+        return 0u;
+      }
+      const uint32_t ow = CheckFast4WidePureExprWidth(node.operand.get(), design);
+      return (ow == 0u) ? 0u : ((node.target_width > 0u) ? node.target_width : ow);
+    }
+    default:
+      return 0u;
+  }
+}
+
+/// Evaluates a statically certified wide (`<= 256`-bit) 4-state pure expression
+/// using stack-resident 4-word registers. Caller must verify
+/// `CertCoversSignalPlanes(cert, state)` and sample @p has_force. Sets @p bailout
+/// to true if any unsupported node or width > 256 is encountered.
+[[nodiscard]] Fast4Val256 EvalFast4WideExpr(const ir::IrExpr& expr, const StateBuffer& state,
+                                            bool has_force, bool& bailout,
+                                            const Fast4Context* ctx = nullptr) noexcept;
+
 /// Evaluates a statically certified wide (`65..256`-bit) 4-state RTL process using
 /// stack-resident `Fast4Val256` registers, returning false to fall back to the
 /// general interpreter on any unsupported op or bailout condition.
