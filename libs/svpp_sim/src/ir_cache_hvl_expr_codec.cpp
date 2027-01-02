@@ -339,6 +339,7 @@ Status WriteHvlExpr(BinWriter& w, const ir::IrExpr& expr) {
           }
           w.U32(n->elem_width);
           w.Bool(n->elem_signed);
+          w.Bool(n->elem_four_state);
           w.Bool(n->elem_is_string);
           w.Bool(n->elem_is_handle);
           w.U8(static_cast<uint8_t>(n->elem_kind));
@@ -519,6 +520,7 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
       }
       hn.elem_width = r.U32();
       hn.elem_signed = r.Bool();
+      hn.elem_four_state = r.Bool();
       hn.elem_is_string = r.Bool();
       hn.elem_is_handle = r.Bool();
       hn.elem_kind = ReadEnum<ir::HvlKind, kMaxHvlKind>(r);

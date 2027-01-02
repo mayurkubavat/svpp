@@ -16,13 +16,17 @@
 
 #pragma once
 
+#include <algorithm>
+#include <bit>
 #include <cstdint>
+#include <cstring>
 #include <deque>
 #include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -153,13 +157,468 @@ enum class PackedElemKind : uint8_t {
   return sizeof(HvlValue);
 }
 
+/// @brief Extracts and masks the 2-state low 64 bits of @p bits for a packed element of
+///        @p elem_width bits (IEEE 1800-2023 §6.11 X/Z-to-0 coercion and sign extension).
+/// @param bits Source 4-state `Logic4` value.
+/// @param elem_width Target packed element bit-width in `[1, 64]`.
+/// @return Masked 2-state 64-bit payload.
+[[nodiscard]] inline uint64_t PackLogicToU64(const Logic4& bits, uint32_t elem_width) noexcept {
+  const auto vw = bits.ValWords();
+  const auto xw = bits.XzWords();
+  uint64_t lo = vw.empty() ? 0ULL : static_cast<uint64_t>(vw[0] & ~xw[0]);
+  if (vw.size() > 1u) {
+    lo |= static_cast<uint64_t>(vw[1] & ~xw[1]) << 32u;
+  }
+  const uint32_t sw = bits.Width();
+  if (sw > 0u && sw < elem_width && sw < 64u && bits.IsSigned() &&
+      ((lo >> (sw - 1u)) & 1ULL) != 0ULL) {
+    lo |= (~0ULL << sw);
+  }
+  if (elem_width == 0u) {
+    return 0ULL;
+  }
+  if (elem_width >= 64u) {
+    return lo;
+  }
+  return lo & ((uint64_t{1} << elem_width) - 1ULL);
+}
+
+/// @brief Direct reduction operation kind for packed 2-state containers (IEEE 1800-2023 §7.12).
+enum class PackedReduceOp : uint8_t {
+  kSum = 0,  ///< Arithmetic sum (`sum`).
+  kProduct,  ///< Arithmetic product (`product`).
+  kAnd,      ///< Bitwise AND (`and`).
+  kOr,       ///< Bitwise OR (`or`).
+  kXor,      ///< Bitwise XOR (`xor`).
+  kMin,      ///< Minimum element (`min`).
+  kMax,      ///< Maximum element (`max`).
+};
+
+/// @brief Output of a direct unboxed reduction on a packed `DynArraySlot` or `QueueSlot`.
+struct PackedReductionResult {
+  uint64_t value = 0;      ///< Masked 2-state reduced result (valid when `has_value` is true).
+  bool has_value = false;  ///< False when the container is empty.
+};
+
+/// @brief Compact power-of-two circular ring buffer for trivially copyable packed queue elements.
+///
+/// Uses a 32-byte header with zero heap allocation when empty and grows in powers of two starting
+/// from 8–32 bytes instead of `std::deque`'s 4 KiB block granularity.
+/// @tparam T Trivially copyable unsigned integer element type (`uint8_t`, `uint16_t`,
+///           `uint32_t`, or `uint64_t`).
+template <typename T>
+class PackedRingBuf {
+  static_assert(std::is_trivially_copyable_v<T>,
+                "PackedRingBuf requires a trivially copyable element type");
+
+ public:
+  /// @brief Element value type stored in the ring buffer.
+  using value_type = T;
+
+  /// @brief Minimum non-empty capacity in elements (power of two).
+  static constexpr size_t kMinCap = (sizeof(T) <= 2u) ? 8u : 4u;
+
+  /// @brief Constructs an empty ring buffer with zero heap allocation.
+  constexpr PackedRingBuf() noexcept = default;
+
+  /// @brief Deep-copies elements from @p other into a fresh linearized buffer when non-empty.
+  /// @param other Source ring buffer to copy.
+  PackedRingBuf(const PackedRingBuf& other) {
+    if (other.size_ == 0u) {
+      return;
+    }
+    const size_t new_cap = std::bit_ceil(std::max(other.size_, kMinCap));
+    data_ = std::make_unique<T[]>(new_cap);
+    other.CopyToContiguous(data_.get(), other.size_);
+    head_ = 0u;
+    size_ = other.size_;
+    cap_ = new_cap;
+  }
+
+  /// @brief Deep-copy assignment operator.
+  /// @param other Source ring buffer to copy.
+  /// @return Reference to `*this`.
+  PackedRingBuf& operator=(const PackedRingBuf& other) {
+    if (this == &other) {
+      return *this;
+    }
+    if (other.size_ == 0u) {
+      data_.reset();
+      head_ = 0u;
+      size_ = 0u;
+      cap_ = 0u;
+      return *this;
+    }
+    if (cap_ < other.size_) {
+      const size_t new_cap = std::bit_ceil(std::max(other.size_, kMinCap));
+      data_ = std::make_unique<T[]>(new_cap);
+      cap_ = new_cap;
+    }
+    other.CopyToContiguous(data_.get(), other.size_);
+    head_ = 0u;
+    size_ = other.size_;
+    return *this;
+  }
+
+  /// @brief Move constructor transferring buffer ownership in O(1).
+  /// @param other Source ring buffer left empty.
+  PackedRingBuf(PackedRingBuf&& other) noexcept
+      : data_(std::move(other.data_)),
+        head_(std::exchange(other.head_, 0u)),
+        size_(std::exchange(other.size_, 0u)),
+        cap_(std::exchange(other.cap_, 0u)) {}
+
+  /// @brief Move assignment operator transferring buffer ownership in O(1).
+  /// @param other Source ring buffer left empty.
+  /// @return Reference to `*this`.
+  PackedRingBuf& operator=(PackedRingBuf&& other) noexcept {
+    if (this != &other) {
+      data_ = std::move(other.data_);
+      head_ = std::exchange(other.head_, 0u);
+      size_ = std::exchange(other.size_, 0u);
+      cap_ = std::exchange(other.cap_, 0u);
+    }
+    return *this;
+  }
+
+  /// @brief Destructor releasing any allocated ring storage.
+  ~PackedRingBuf() = default;
+
+  /// @brief Returns the number of elements currently stored.
+  /// @return Element count.
+  [[nodiscard]] size_t size() const noexcept { return size_; }
+
+  /// @brief Returns true when zero elements are stored.
+  /// @return True iff `size() == 0`.
+  [[nodiscard]] bool empty() const noexcept { return size_ == 0u; }
+
+  /// @brief Returns the currently allocated slot capacity in elements.
+  /// @return Allocated power-of-two capacity (`0` when unallocated).
+  [[nodiscard]] size_t capacity() const noexcept { return cap_; }
+
+  /// @brief Returns the currently allocated heap storage size in bytes.
+  /// @return Allocated payload size (`capacity() * sizeof(T)`).
+  [[nodiscard]] size_t capacity_bytes() const noexcept { return cap_ * sizeof(T); }
+
+  /// @brief Returns a mutable reference to element @p i (`i < size()`).
+  /// @param i Zero-based logical element index.
+  /// @return Mutable reference to element @p i.
+  [[nodiscard]] T& operator[](size_t i) noexcept { return data_[(head_ + i) & (cap_ - 1u)]; }
+
+  /// @brief Returns a const reference to element @p i (`i < size()`).
+  /// @param i Zero-based logical element index.
+  /// @return Const reference to element @p i.
+  [[nodiscard]] const T& operator[](size_t i) const noexcept {
+    return data_[(head_ + i) & (cap_ - 1u)];
+  }
+
+  /// @brief Returns a mutable reference to the front element (`!empty()`).
+  /// @return Mutable reference to the front element.
+  [[nodiscard]] T& front() noexcept { return data_[head_]; }
+
+  /// @brief Returns a const reference to the front element (`!empty()`).
+  /// @return Const reference to the front element.
+  [[nodiscard]] const T& front() const noexcept { return data_[head_]; }
+
+  /// @brief Returns a mutable reference to the back element (`!empty()`).
+  /// @return Mutable reference to the back element.
+  [[nodiscard]] T& back() noexcept { return data_[(head_ + size_ - 1u) & (cap_ - 1u)]; }
+
+  /// @brief Returns a const reference to the back element (`!empty()`).
+  /// @return Const reference to the back element.
+  [[nodiscard]] const T& back() const noexcept { return data_[(head_ + size_ - 1u) & (cap_ - 1u)]; }
+
+  /// @brief Appends @p val to the back of the ring buffer.
+  /// @param val Element value to append.
+  void push_back(T val) {
+    if (size_ == cap_) {
+      GrowTo(size_ + 1u);
+    }
+    data_[(head_ + size_) & (cap_ - 1u)] = val;
+    ++size_;
+  }
+
+  /// @brief Prepends @p val to the front of the ring buffer.
+  /// @param val Element value to prepend.
+  void push_front(T val) {
+    if (size_ == cap_) {
+      GrowTo(size_ + 1u);
+    }
+    head_ = (head_ - 1u) & (cap_ - 1u);
+    data_[head_] = val;
+    ++size_;
+  }
+
+  /// @brief Removes the front element if non-empty.
+  void pop_front() noexcept {
+    if (size_ == 0u) {
+      return;
+    }
+    head_ = (head_ + 1u) & (cap_ - 1u);
+    --size_;
+    if (size_ == 0u) {
+      head_ = 0u;
+    }
+  }
+
+  /// @brief Removes the back element if non-empty.
+  void pop_back() noexcept {
+    if (size_ == 0u) {
+      return;
+    }
+    --size_;
+    if (size_ == 0u) {
+      head_ = 0u;
+    }
+  }
+
+  /// @brief Inserts @p val at logical index @p idx (`idx <= size()`).
+  /// @param idx Zero-based insertion position.
+  /// @param val Element value to insert.
+  void insert(size_t idx, T val) {
+    if (idx == 0u) {
+      push_front(val);
+      return;
+    }
+    if (idx >= size_) {
+      push_back(val);
+      return;
+    }
+    if (size_ == cap_) {
+      GrowTo(size_ + 1u);
+    }
+    if (idx < size_ - idx) {
+      head_ = (head_ - 1u) & (cap_ - 1u);
+      ++size_;
+      for (size_t i = 0u; i < idx; ++i) {
+        (*this)[i] = (*this)[i + 1u];
+      }
+      (*this)[idx] = val;
+    } else {
+      ++size_;
+      for (size_t i = size_ - 1u; i > idx; --i) {
+        (*this)[i] = (*this)[i - 1u];
+      }
+      (*this)[idx] = val;
+    }
+  }
+
+  /// @brief Erases the element at logical index @p idx (`idx < size()`).
+  /// @param idx Zero-based index to erase.
+  void erase(size_t idx) noexcept {
+    if (idx >= size_) {
+      return;
+    }
+    if (idx == 0u) {
+      pop_front();
+      return;
+    }
+    if (idx + 1u == size_) {
+      pop_back();
+      return;
+    }
+    if (idx < size_ - 1u - idx) {
+      for (size_t i = idx; i > 0u; --i) {
+        (*this)[i] = (*this)[i - 1u];
+      }
+      head_ = (head_ + 1u) & (cap_ - 1u);
+      --size_;
+    } else {
+      for (size_t i = idx; i + 1u < size_; ++i) {
+        (*this)[i] = (*this)[i + 1u];
+      }
+      --size_;
+    }
+  }
+
+  /// @brief Removes all elements while retaining any allocated backing storage.
+  void clear() noexcept {
+    head_ = 0u;
+    size_ = 0u;
+  }
+
+  /// @brief Ensures capacity for at least @p min_cap elements.
+  /// @param min_cap Minimum required element capacity.
+  void reserve(size_t min_cap) {
+    if (min_cap > cap_) {
+      GrowTo(min_cap);
+    }
+  }
+
+  /// @brief Resizes the ring buffer to @p n elements, filling new slots with @p fill.
+  /// @param n Target element count.
+  /// @param fill Fill value for appended slots when growing.
+  void resize(size_t n, T fill = T{}) {
+    if (n <= size_) {
+      size_ = n;
+      if (size_ == 0u) {
+        head_ = 0u;
+      }
+      return;
+    }
+    if (n > cap_) {
+      GrowTo(n);
+    }
+    const size_t mask = cap_ - 1u;
+    while (size_ < n) {
+      data_[(head_ + size_) & mask] = fill;
+      ++size_;
+    }
+  }
+
+  /// @brief Replaces contents with @p count elements copied from contiguous array @p src.
+  /// @param src Pointer to source elements (may be null when `count == 0`).
+  /// @param count Number of elements to copy.
+  void assign(const T* src, size_t count) {
+    clear();
+    AppendFromSpan(src, count);
+  }
+
+  /// @brief Copies up to @p count elements in logical order into contiguous buffer @p dst.
+  /// @param dst Destination array with space for at least `std::min(count, size())` elements.
+  /// @param count Maximum number of elements to copy.
+  void CopyToContiguous(T* dst, size_t count) const noexcept {
+    const size_t n = std::min(count, size_);
+    if (n == 0u) {
+      return;
+    }
+    const size_t first = std::min(n, cap_ - head_);
+    std::memcpy(dst, data_.get() + head_, first * sizeof(T));
+    if (n > first) {
+      std::memcpy(dst + first, data_.get(), (n - first) * sizeof(T));
+    }
+  }
+
+  /// @brief Appends @p count elements from contiguous buffer @p src using up to two `memcpy`s.
+  /// @param src Pointer to source elements (must not alias this ring's tail).
+  /// @param count Number of elements to append.
+  void AppendFromSpan(const T* src, size_t count) {
+    if (count == 0u) {
+      return;
+    }
+    if (size_ + count > cap_) {
+      GrowTo(size_ + count);
+    }
+    const size_t mask = cap_ - 1u;
+    const size_t tail = (head_ + size_) & mask;
+    const size_t first = std::min(count, cap_ - tail);
+    std::memcpy(data_.get() + tail, src, first * sizeof(T));
+    if (count > first) {
+      std::memcpy(data_.get(), src + first, (count - first) * sizeof(T));
+    }
+    size_ += count;
+  }
+
+  /// @brief Appends up to @p max_count elements from another `PackedRingBuf` (safe for self-append).
+  /// @param src Source ring buffer.
+  /// @param max_count Maximum number of elements to append.
+  void AppendFromRing(const PackedRingBuf& src,
+                      size_t max_count = std::numeric_limits<size_t>::max()) {
+    const size_t n = std::min(src.size_, max_count);
+    if (n == 0u) {
+      return;
+    }
+    if (size_ + n > cap_) {
+      GrowTo(size_ + n);
+    }
+    const size_t s_first = std::min(n, src.cap_ - src.head_);
+    AppendFromSpan(src.data_.get() + src.head_, s_first);
+    if (n > s_first) {
+      AppendFromSpan(src.data_.get(), n - s_first);
+    }
+  }
+
+  /// @brief Reverses logical element order in place.
+  void Reverse() noexcept {
+    for (size_t i = 0u; i < size_ / 2u; ++i) {
+      std::swap((*this)[i], (*this)[size_ - 1u - i]);
+    }
+  }
+
+  /// @brief Reorders wrapped elements so they occupy `[0, size())` contiguously from index 0.
+  void Linearize() {
+    if (size_ == 0u) {
+      head_ = 0u;
+      return;
+    }
+    if (head_ == 0u) {
+      return;
+    }
+    if (head_ + size_ <= cap_) {
+      std::memmove(data_.get(), data_.get() + head_, size_ * sizeof(T));
+      head_ = 0u;
+      return;
+    }
+    auto next = std::make_unique<T[]>(cap_);
+    CopyToContiguous(next.get(), size_);
+    data_ = std::move(next);
+    head_ = 0u;
+  }
+
+  /// @brief Returns a pointer to the backing buffer (contiguous over `[0, size())` after
+  ///        `Linearize()`).
+  /// @return Backing buffer pointer, or `nullptr` if unallocated.
+  [[nodiscard]] T* LinearData() noexcept { return data_.get(); }
+
+  /// @brief Invokes @p fn on each contiguous element segment (at most two segments) in order.
+  /// @tparam Fn Callable accepting `(const T* ptr, size_t len)`.
+  /// @param fn Visitor callable.
+  template <typename Fn>
+  void ForEachSegment(Fn&& fn) const {
+    if (size_ == 0u) {
+      return;
+    }
+    const size_t first = std::min(size_, cap_ - head_);
+    fn(data_.get() + head_, first);
+    if (size_ > first) {
+      fn(data_.get(), size_ - first);
+    }
+  }
+
+  /// @brief Element-wise equality comparison between two ring buffers.
+  /// @param other Right-hand ring buffer.
+  /// @return True iff sizes and all logical elements match.
+  [[nodiscard]] bool operator==(const PackedRingBuf& other) const noexcept {
+    if (size_ != other.size_) {
+      return false;
+    }
+    for (size_t i = 0u; i < size_; ++i) {
+      if ((*this)[i] != other[i]) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+ private:
+  void GrowTo(size_t min_cap) {
+    const size_t target = std::bit_ceil(std::max(min_cap, kMinCap));
+    const size_t new_cap = (cap_ == 0u) ? target : std::max(cap_ * 2u, target);
+    auto next = std::make_unique<T[]>(new_cap);
+    if (size_ > 0u) {
+      CopyToContiguous(next.get(), size_);
+    }
+    data_ = std::move(next);
+    head_ = 0u;
+    cap_ = new_cap;
+  }
+
+  std::unique_ptr<T[]> data_;
+  size_t head_ = 0;
+  size_t size_ = 0;
+  size_t cap_ = 0;
+};
+
+static_assert(sizeof(PackedRingBuf<uint8_t>) <= 32u, "PackedRingBuf header must stay <= 32 B");
+
 struct DynArraySlot;
 
 /// @brief Runtime state for a SystemVerilog queue (`T[$]`, IEEE 1800 §7.10).
 struct QueueSlot {
-  /// @brief Variant backing store holding boxed `HvlValue` or packed 2-state integers.
-  using Storage = std::variant<std::deque<HvlValue>, std::deque<uint8_t>, std::deque<uint16_t>,
-                               std::deque<uint32_t>, std::deque<uint64_t>>;
+  /// @brief Variant backing store holding boxed `HvlValue` or compact packed ring buffers.
+  using Storage =
+      std::variant<std::deque<HvlValue>, PackedRingBuf<uint8_t>, PackedRingBuf<uint16_t>,
+                   PackedRingBuf<uint32_t>, PackedRingBuf<uint64_t>>;
 
   uint32_t elem_width = 32;     ///< Element bit-width for integral elements.
   bool elem_signed = true;      ///< Signedness for integral elements.
@@ -219,6 +678,15 @@ struct QueueSlot {
   /// @brief Returns the total estimated heap bytes occupied by stored queue elements.
   /// @return Estimated element storage size in bytes.
   [[nodiscard]] uint64_t ElemBytes() const noexcept;
+
+  /// @brief Returns the allocated backing buffer capacity in bytes for packed storage (or
+  ///        `ElemBytes()` when boxed).
+  /// @return Allocated capacity in bytes.
+  [[nodiscard]] uint64_t CapacityBytes() const noexcept;
+
+  /// @brief Reserves ring-buffer capacity for at least @p n elements when packed (no-op if boxed).
+  /// @param n Minimum element capacity to reserve.
+  void Reserve(size_t n);
 
   /// @brief Estimates the heap byte footprint of storing @p val in this queue.
   /// @param val Element value to measure.
@@ -285,6 +753,10 @@ struct QueueSlot {
   /// @param val Element value to move-append.
   void PushBack(HvlValue&& val);
 
+  /// @brief Appends masked 2-state integer @p val to the back without boxing `HvlValue`.
+  /// @param val 2-state integer value masked to `elem_width` bits.
+  void PushBackU64(uint64_t val);
+
   /// @brief Prepends @p val to the front of the queue.
   /// @param val Element value to prepend.
   void PushFront(const HvlValue& val);
@@ -293,6 +765,10 @@ struct QueueSlot {
   /// @param val Element value to move-prepend.
   void PushFront(HvlValue&& val);
 
+  /// @brief Prepends masked 2-state integer @p val to the front without boxing `HvlValue`.
+  /// @param val 2-state integer value masked to `elem_width` bits.
+  void PushFrontU64(uint64_t val);
+
   /// @brief Removes and returns the back element of a non-empty queue.
   /// @return Removed back element value.
   [[nodiscard]] HvlValue PopBack();
@@ -300,6 +776,14 @@ struct QueueSlot {
   /// @brief Removes and returns the front element of a non-empty queue.
   /// @return Removed front element value.
   [[nodiscard]] HvlValue PopFront();
+
+  /// @brief Removes and returns the back element of a non-empty queue as an unboxed `uint64_t`.
+  /// @return Zero-extended masked 2-state back element value.
+  [[nodiscard]] uint64_t PopBackU64() noexcept;
+
+  /// @brief Removes and returns the front element of a non-empty queue as an unboxed `uint64_t`.
+  /// @return Zero-extended masked 2-state front element value.
+  [[nodiscard]] uint64_t PopFrontU64() noexcept;
 
   /// @brief Inserts @p val at zero-based position @p idx (`idx <= Size()`).
   /// @param idx Zero-based insertion position.
@@ -310,6 +794,31 @@ struct QueueSlot {
   /// @param idx Zero-based insertion position.
   /// @param val Element value to move-insert.
   void Insert(size_t idx, HvlValue&& val);
+
+  /// @brief Inserts masked 2-state integer @p val at @p idx without boxing `HvlValue`.
+  /// @param idx Zero-based insertion position (`idx <= Size()`).
+  /// @param val 2-state integer value masked to `elem_width` bits.
+  void InsertU64(size_t idx, uint64_t val);
+
+  /// @brief Appends up to @p max_count elements from @p src queue using bulk packed copy when
+  ///        compatible (safe for self-append).
+  /// @param src Source queue slot.
+  /// @param max_count Maximum number of elements to append.
+  void AppendPackedFrom(const QueueSlot& src,
+                        size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Appends up to @p max_count elements from @p src dynamic array using bulk packed copy
+  ///        when compatible.
+  /// @param src Source dynamic array slot.
+  /// @param max_count Maximum number of elements to append.
+  void AppendPackedFrom(const DynArraySlot& src,
+                        size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Runs a direct unboxed reduction (`sum`, `product`, `and`, `or`, `xor`, `min`, `max`)
+  ///        over packed storage.
+  /// @param op Reduction operation selector.
+  /// @return Reduced value and non-empty flag.
+  [[nodiscard]] PackedReductionResult ReducePacked(PackedReduceOp op) const noexcept;
 
   /// @brief Erases the element at zero-based position @p idx (`idx < Size()`).
   /// @param idx Zero-based index to erase.
@@ -503,6 +1012,11 @@ struct DynArraySlot {
   /// @param n Target element count.
   void ResizeZero(size_t n);
 
+  /// @brief Resizes the array to @p n elements, filling new entries with masked 2-state @p fill_u64.
+  /// @param n Target element count.
+  /// @param fill_u64 2-state fill value masked to `elem_width` bits.
+  void ResizePackedU64(size_t n, uint64_t fill_u64);
+
   /// @brief Appends @p val to the end of the array.
   /// @param val Element value to append.
   void PushBack(const HvlValue& val);
@@ -510,6 +1024,44 @@ struct DynArraySlot {
   /// @brief Appends moved @p val to the end of the array.
   /// @param val Element value to move-append.
   void PushBack(HvlValue&& val);
+
+  /// @brief Appends masked 2-state integer @p val without boxing `HvlValue`.
+  /// @param val 2-state integer value masked to `elem_width` bits.
+  void PushBackU64(uint64_t val);
+
+  /// @brief Appends up to @p max_count elements from @p src dynamic array using bulk packed copy
+  ///        when compatible (safe for self-append).
+  /// @param src Source dynamic array slot.
+  /// @param max_count Maximum number of elements to append.
+  void AppendPackedFrom(const DynArraySlot& src,
+                        size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Appends up to @p max_count elements from @p src queue using bulk packed copy when
+  ///        compatible.
+  /// @param src Source queue slot.
+  /// @param max_count Maximum number of elements to append.
+  void AppendPackedFrom(const QueueSlot& src,
+                        size_t max_count = std::numeric_limits<size_t>::max());
+
+  /// @brief Resizes to @p target_size, bulk-copies `min(target_size, src.Size())` packed elements
+  ///        from @p src, and fills any remaining tail slots with masked @p fill_u64.
+  /// @param src Source dynamic array slot.
+  /// @param target_size Final element count of this dynamic array.
+  /// @param fill_u64 Masked 2-state fill value for indices beyond `src.Size()`.
+  void CopyPackedPrefixFrom(const DynArraySlot& src, size_t target_size, uint64_t fill_u64);
+
+  /// @brief Resizes to @p target_size, bulk-copies `min(target_size, src.Size())` packed elements
+  ///        from @p src queue, and fills any remaining tail slots with masked @p fill_u64.
+  /// @param src Source queue slot.
+  /// @param target_size Final element count of this dynamic array.
+  /// @param fill_u64 Masked 2-state fill value for indices beyond `src.Size()`.
+  void CopyPackedPrefixFrom(const QueueSlot& src, size_t target_size, uint64_t fill_u64);
+
+  /// @brief Runs a direct unboxed reduction (`sum`, `product`, `and`, `or`, `xor`, `min`, `max`)
+  ///        over packed storage.
+  /// @param op Reduction operation selector.
+  /// @return Reduced value and non-empty flag.
+  [[nodiscard]] PackedReductionResult ReducePacked(PackedReduceOp op) const noexcept;
 
   /// @brief Removes all elements from the array while preserving its storage kind.
   void Clear() noexcept;

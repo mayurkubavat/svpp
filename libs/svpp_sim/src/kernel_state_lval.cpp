@@ -58,20 +58,20 @@ bool EnsureOrPromoteSliceContainer(ImplT& impl, const ir::SimDesign& d, StateBuf
                   ? std::max<uint32_t>(lv.width, static_cast<uint32_t>(*sl_lsb) + tgt.slice->width)
                   : (lv.width ? lv.width : 32u));
   if (!h) {
-    const bool e4s = has_sl || lv.four_state;
-    const uint32_t nh =
-        (tgt.kind == ir::HvlKind::kAssocArray)
-            ? impl.hvl_heap.AllocAssocArray(ew, !is_h && lv.is_signed, kv_str, eh, false, {}, estr,
-                                            0u, ek, {}, 0u, true, e4s)
-            : impl.hvl_heap.AllocQueue(ew, !is_h && lv.is_signed, estr, 0u, eh, {}, 0u, ek, {},
-                                       e4s);
+    const bool e4s =
+        lv.four_state || detail::ResolveSliceExprFourState(tgt.handle_expr.get()).value_or(false);
+    const uint32_t nh = (tgt.kind == ir::HvlKind::kAssocArray)
+                            ? impl.hvl_heap.AllocAssocArray(ew, !is_h && lv.is_signed, kv_str, eh,
+                                                            false, {}, estr, 0u, ek, {}, 0u, true,
+                                                            e4s)
+                            : impl.hvl_heap.AllocQueue(ew, !is_h && lv.is_signed, estr, 0u, eh, {},
+                                                       0u, ek, {}, e4s);
     if (!nh) return impl.ReportHeapLimitIfExceeded(), false;
     if (!impl.TryWriteBackSliceHandle(d, st, *tgt.handle_expr, nh, locs, now, drv)) return true;
     h = nh;
   }
   auto promote = [&](auto* slot) {
-    if (!slot)
-      return;
+    if (!slot) return;
     if (eh) {
       if (!slot->elem_is_handle && slot->elem_width < 64u)
         slot->elem_width = 64u, slot->elem_signed = false;
@@ -473,11 +473,11 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
               : (target.kind == ir::HvlKind::kQueue
                      ? EvalQueueIndex(design, state, h, *target.key_expr, locals, now, 0)
                      : EvalExpr(design, state, *target.key_expr, locals, now, 0));
-      if (h == 0u &&
-          (target.kind == ir::HvlKind::kQueue || target.kind == ir::HvlKind::kAssocArray)) {
-        h = EnsureWritableContainerForIndexLval(design, state, target, locals, now, driver,
-                                                kv.is_string);
-      }
+      if (h == 0u && (target.kind == ir::HvlKind::kQueue || target.kind == ir::HvlKind::kAssocArray))
+        h = EnsureWritableContainerForIndexLval(
+            design, state, target, locals, now, driver, kv.is_string,
+            target.slice.has_value() || lv.four_state,
+            (!target.slice.has_value() && lv.width > 0u) ? lv.width : 32u, lv.is_signed);
       std::optional<int64_t> slice_lsb;
       std::pair<int64_t, int64_t> slice_clip{0, -1};
       Logic4 slice_rhs = rhs;
@@ -485,11 +485,8 @@ void Kernel::Impl::CommitBlockingLvalue(const ir::SimDesign& design, StateBuffer
         const ResolvedBitSlice r = ResolveBitSliceChain(
             *target.slice, std::numeric_limits<uint32_t>::max(),
             [&](const ir::IrExpr& e) { return EvalExpr(design, state, e, locals, now, 0).logic; });
-        if (r.unknown) {
-          return;
-        }
-        slice_clip = {r.clip_lo, r.clip_hi};
-        slice_lsb = r.lsb;
+        if (r.unknown) return;
+        slice_clip = {r.clip_lo, r.clip_hi}, slice_lsb = r.lsb;
         if (rhs_str.has_value() && lv.hvl_kind == ir::HvlKind::kString) {
           slice_rhs = Logic4::FromU64(64, InternLocalString(*rhs_str), false);
         }

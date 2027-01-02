@@ -623,9 +623,14 @@ uint32_t Kernel::Impl::EnsureStructQueueHandle(const ir::SimDesign& design, Stat
   if (node.receiver == nullptr)
     return 0u;
   const StructQueueElemMeta meta = InferStructQueueElemMeta(*this, design, node, locals);
+  const bool elem_four_state =
+      (!meta.is_string && !meta.is_handle && meta.elem_kind == ir::HvlKind::kNone &&
+       meta.handle_offsets.empty())
+          ? detail::ResolveSliceExprFourState(node.receiver.get()).value_or(false)
+          : false;
   const uint32_t qh = hvl_heap.AllocQueue(meta.width, meta.is_signed, meta.is_string, 0u,
                                           meta.is_handle, meta.handle_offsets, 0u, meta.elem_kind,
-                                          meta.handle_kinds, /*elem_four_state=*/true);
+                                          meta.handle_kinds, elem_four_state);
   if (qh == 0u)
     return ReportHeapLimitIfExceeded(), 0u;
   return TryWriteBackSliceHandle(design, state, *node.receiver, qh, locals, now, driver) ? qh : 0u;

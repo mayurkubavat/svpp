@@ -95,6 +95,10 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalArrayMethodExpr(const ir::SimDesign& des
     const EvalVal cv = EvalExpr(design, state, *am.collection_expr, locals, now, rec_depth + 1);
     const auto h = static_cast<uint32_t>(cv.logic.ToU64().value_or(0));
     const bool allow_prep = !IsAutoLocalExpr(am.collection_expr.get());
+    if (auto packed_res = TryEvalPackedArrayMethod(state, am, h, allow_prep);
+        packed_res.has_value()) {
+      return std::move(*packed_res);
+    }
     if (am.collection_kind == ir::HvlKind::kDynArray) {
       if (const auto* da = LookupPreponedDynArray(state, h, allow_prep); da != nullptr) {
         src_elem_is_handle = da->elem_is_handle;

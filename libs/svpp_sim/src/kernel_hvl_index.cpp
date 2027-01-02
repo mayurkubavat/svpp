@@ -243,6 +243,13 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
     if (const QueueSlot* q = LookupPreponedQueue(state, h, allow_prep); q != nullptr) {
       const size_t pos = kv.logic.ToU64().value_or(q->Size());
       if (pos < q->Size()) {
+        if (q->IsPacked() && !can_lazy_create && !rhk_is_non_string && rhk != ir::HvlKind::kString) {
+          const Logic4 bits = Logic4::FromU64(q->elem_width, q->GetU64(pos), q->elem_signed);
+          return rd.elem_is_real ? make_real(bits)
+                                 : EvalVal{.is_string = false,
+                                           .logic = bits,
+                                           .runtime_hvl_kind = rhk};
+        }
         const HvlValue e = q->Get(pos);
         if (can_lazy_create && e.AsHandle() == 0u) {
           return create(*q, q->elem_string, [&](HvlValue value) {
@@ -264,6 +271,14 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalHvlIndexRead(const ir::SimDesign& design
         const auto raw_idx =
             static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
         if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
+          if (da->IsPacked() && !can_lazy_create && !rhk_is_non_string &&
+              rhk != ir::HvlKind::kString) {
+            const Logic4 bits = Logic4::FromU64(da->elem_width, da->GetU64(*pos), da->elem_signed);
+            return rd.elem_is_real ? make_real(bits)
+                                   : EvalVal{.is_string = false,
+                                             .logic = bits,
+                                             .runtime_hvl_kind = rhk};
+          }
           const HvlValue e = da->Get(*pos);
           if (can_lazy_create && e.AsHandle() == 0u) {
             return create(*da, da->elem_string, [&](HvlValue value) {
@@ -363,9 +378,6 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
     const Logic4& slice_rhs, std::optional<std::string_view> rhs_str, ir::HvlKind rhs_hvl_kind,
     std::optional<int64_t> slice_lsb, uint32_t slice_width,
     std::pair<int64_t, int64_t> slice_clip) {
-  HvlValue hv = (rhs_str.has_value() && !slice_lsb.has_value())
-                    ? HvlValue::FromString(std::string(*rhs_str))
-                    : HvlValue::FromLogic(rhs);
   const auto prep_elem = [&](const auto& c, bool resize_scalar) -> HvlValue {
     if (c.elem_kind == ir::HvlKind::kQueue || c.elem_kind == ir::HvlKind::kDynArray ||
         c.elem_kind == ir::HvlKind::kAssocArray) {
@@ -391,6 +403,18 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
       if (!pos || *pos > q->Size()) {
         EmitStdout("Warning: invalid queue write index\n");
       } else if (*pos < q->Size()) {
+        if (q->IsPacked() && (!rhs_str.has_value() || slice_lsb.has_value()) &&
+            q->ExpectedPackedKind() == q->GetPackedKind()) {
+          if (!slice_lsb.has_value()) {
+            q->SetU64(*pos, PackLogicToU64(rhs, q->elem_width));
+          } else {
+            const Logic4 cur = Logic4::FromU64(q->elem_width, q->GetU64(*pos), q->elem_signed);
+            const Logic4 updated = ApplySliceWrite(cur, slice_rhs, *slice_lsb, slice_width,
+                                                   slice_clip.first, slice_clip.second);
+            q->SetU64(*pos, PackLogicToU64(updated, q->elem_width));
+          }
+          return;
+        }
         if (slice_lsb.has_value()) {
           const Logic4 cur = q->Get(*pos).bits.Resize(q->elem_width, q->elem_signed);
           HvlValue new_v = HvlValue::FromLogic(ApplySliceWrite(
@@ -399,12 +423,11 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
             q->Set(*pos, std::move(new_v));
           return;
         }
-        if (!hv.is_string) {
-          hv = prep_elem(*q, true);
-          q = hvl_heap.GetQueue(h);
-          if (q == nullptr || *pos >= q->Size())
-            return;
-        }
+        HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                          : prep_elem(*q, true);
+        q = hvl_heap.GetQueue(h);
+        if (q == nullptr || *pos >= q->Size())
+          return;
         if (!check_set(*q, *pos, hv))
           return;
         q->Set(*pos, std::move(hv));
@@ -412,12 +435,29 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
         EmitStdout(
             "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
       } else {
-        if (!hv.is_string) {
-          hv = prep_elem(*q, true);
-          q = hvl_heap.GetQueue(h);
-          if (q == nullptr)
-            return;
+        if (q->IsPacked() && (!rhs_str.has_value() || slice_lsb.has_value()) &&
+            q->ExpectedPackedKind() == q->GetPackedKind()) {
+          if (CheckHeapBudget(q->PackedStrideBytes())) {
+            const Logic4 init_v =
+                slice_lsb.has_value()
+                    ? ApplySliceWrite(Logic4::Zero(q->elem_width, q->elem_signed), slice_rhs,
+                                      *slice_lsb, slice_width, slice_clip.first, slice_clip.second)
+                    : rhs;
+            q->PushBackU64(PackLogicToU64(init_v, q->elem_width));
+          }
+          return;
         }
+        HvlValue hv =
+            slice_lsb.has_value()
+                ? HvlValue::FromLogic(ApplySliceWrite(
+                      q->elem_four_state ? Logic4::AllX(q->elem_width, q->elem_signed)
+                                         : Logic4::Zero(q->elem_width, q->elem_signed),
+                      slice_rhs, *slice_lsb, slice_width, slice_clip.first, slice_clip.second))
+                : (rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                       : prep_elem(*q, true));
+        q = hvl_heap.GetQueue(h);
+        if (q == nullptr)
+          return;
         if (CheckHeapBudget(q->PushDeltaBytes(hv))) {
           q->PushBack(std::move(hv));
         }
@@ -430,6 +470,18 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
       const auto raw_idx =
           static_cast<int64_t>(kv.logic.Resize(64, kv.logic.IsSigned()).ToU64().value_or(0));
       if (const auto pos = da->ResolveIndex(raw_idx); pos.has_value()) {
+        if (da->IsPacked() && (!rhs_str.has_value() || slice_lsb.has_value()) &&
+            da->ExpectedPackedKind() == da->GetPackedKind()) {
+          if (!slice_lsb.has_value()) {
+            da->SetU64(*pos, PackLogicToU64(rhs, da->elem_width));
+          } else {
+            const Logic4 cur = Logic4::FromU64(da->elem_width, da->GetU64(*pos), da->elem_signed);
+            const Logic4 updated = ApplySliceWrite(cur, slice_rhs, *slice_lsb, slice_width,
+                                                   slice_clip.first, slice_clip.second);
+            da->SetU64(*pos, PackLogicToU64(updated, da->elem_width));
+          }
+          return;
+        }
         if (slice_lsb.has_value()) {
           const Logic4 cur = da->Get(*pos).bits.Resize(da->elem_width, da->elem_signed);
           HvlValue new_v = HvlValue::FromLogic(ApplySliceWrite(
@@ -437,12 +489,11 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
           if (check_set(*da, *pos, new_v))
             da->Set(*pos, std::move(new_v));
         } else {
-          if (!hv.is_string) {
-            hv = prep_elem(*da, false);
-            da = hvl_heap.GetDynArray(h);
-            if (da == nullptr || *pos >= da->Size())
-              return;
-          }
+          HvlValue hv = rhs_str.has_value() ? HvlValue::FromString(std::string(*rhs_str))
+                                            : prep_elem(*da, false);
+          da = hvl_heap.GetDynArray(h);
+          if (da == nullptr || *pos >= da->Size())
+            return;
           if (check_set(*da, *pos, hv))
             da->Set(*pos, std::move(hv));
         }
@@ -450,6 +501,9 @@ void Kernel::Impl::CommitHvlContainerIndexWrite(
     }
   } else if (target_kind == ir::HvlKind::kAssocArray) {
     if (auto* aa = hvl_heap.GetAssocArray(h); aa != nullptr) {
+      HvlValue hv = (rhs_str.has_value() && !slice_lsb.has_value())
+                        ? HvlValue::FromString(std::string(*rhs_str))
+                        : HvlValue::FromLogic(rhs);
       if (!slice_lsb.has_value() && !hv.is_string) {
         if (aa->elem_fixed_size > 0u) {
           hv = HvlValue::FromLogic(CloneContainerIfNeeded(

@@ -516,6 +516,7 @@ void Lowerer::TryEmitMixedArrayInnerFixedInit(
     hn.size_or_bound = MakeConstU32(eff_udims[target_d].count, loc);
     hn.elem_width = 64u;
     hn.elem_signed = false;
+    hn.elem_four_state = false;
     hn.elem_is_handle = true;
     hn.elem_kind = RangeDimKindToHvl(eff_udims[target_d + 1u].kind);
     hn.fixed_index_lo = std::min(eff_udims[target_d].left, eff_udims[target_d].right);

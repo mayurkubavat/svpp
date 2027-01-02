@@ -426,6 +426,7 @@ Status ReadHvlHeapSection(BinReader& r, HvlHeap& heap, size_t nprocs, size_t ncl
     if (!r.U32(ne) || !r.NeedElements(ne, 5u)) {
       return fail("truncated checkpoint HVL queue elem count");
     }
+    qs[i].Reserve(ne);
     for (uint32_t k = 0; k < ne; ++k) {
       HvlValue hv;
       if (!r.Value(hv)) {

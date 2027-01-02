@@ -29,15 +29,6 @@ struct ScopedDepth {
   ~ScopedDepth() noexcept { --depth; }
 };
 
-[[nodiscard]] ir::HvlKind InnerSeqKind(const ir::LocalSlotMeta& slot_meta,
-                                       bool is_first_inner) noexcept {
-  if (is_first_inner && (slot_meta.hvl_elem_kind == ir::HvlKind::kQueue ||
-                         slot_meta.hvl_elem_kind == ir::HvlKind::kDynArray)) {
-    return slot_meta.hvl_elem_kind;
-  }
-  return ir::HvlKind::kDynArray;
-}
-
 template <typename Impl>
 bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffer& state,
                        uint32_t sub_id, const std::vector<ir::IrExprPtr>& args,
@@ -169,93 +160,6 @@ bool RunSyncSubprogram(Impl& self, const ir::SimDesign& design, const StateBuffe
 }
 
 }  // namespace
-
-Logic4 Kernel::Impl::MarshalFixedArrayToContainer(const ir::SimDesign& design,
-                                                  const StateBuffer& state,
-                                                  const ir::ArrayReadExpr& ar,
-                                                  const ir::LocalSlotMeta& slot_meta,
-                                                  const std::vector<Logic4>& caller_locals,
-                                                  uint64_t now, uint32_t rec_depth) {
-  const ArrayId ra = ResolveActiveArray(ar.array);
-  const ir::SimArray& arr = design.arrays[ra.Index()];
-  const auto prefix =
-      EvalArrayPrefixLinear(design, state, arr, ar.indices, caller_locals, now, rec_depth);
-  if (!prefix.has_value()) {
-    return AllocInitialLocalValue(slot_meta);
-  }
-  const size_t start_dim = ar.indices.size();
-  const bool use_formal =
-      (slot_meta.hvl_elem_width > 0u && arr.hvl_elem_kind == ir::HvlKind::kNone);
-  const uint32_t elem_w = use_formal ? slot_meta.hvl_elem_width : arr.elem_width;
-  const bool elem_sg = use_formal ? slot_meta.hvl_elem_signed : arr.elem_signed;
-  const bool elem_4s = use_formal ? slot_meta.hvl_elem_four_state : arr.elem_four_state;
-
-  const auto build_dim = [&](auto&& rec, size_t d, uint32_t lin_prefix) -> uint32_t {
-    const bool is_outer = (d == start_dim);
-    const bool is_leaf = (d + 1u == arr.dims.size());
-    const ir::HvlKind ck =
-        is_outer ? slot_meta.hvl_kind : InnerSeqKind(slot_meta, d == start_dim + 1u);
-    uint32_t count = arr.dims[d].count;
-    if (is_outer && ck == ir::HvlKind::kQueue && slot_meta.queue_capacity > 0u &&
-        count > slot_meta.queue_capacity) {
-      count = slot_meta.queue_capacity;
-      EmitStdout(
-          "Warning: bounded queue overflow, excess elements discarded (IEEE 1800 §7.10.5)\n");
-    }
-    std::vector<HvlValue> vals;
-    vals.reserve(count);
-    for (uint32_t i = 0u; i < count; ++i) {
-      const uint32_t lin = lin_prefix * arr.dims[d].count + i;
-      if (is_leaf) {
-        const std::optional<Logic4> ov =
-            (xprop_overlay_ != nullptr) ? ReadXPropOverlayArr(ra, lin) : std::nullopt;
-        Logic4 v =
-            ov.has_value() ? *ov : ReadArrayElemWithOverlay(state, ra, lin).value_or(arr.elem_init);
-        Logic4 resized = std::move(v).ResizeForAssign(elem_w, elem_sg);
-        if (!elem_4s && !resized.IsKnown()) {
-          resized = resized.ToTwoState();
-        }
-        vals.push_back(HvlValue::FromLogic(std::move(resized)));
-      } else {
-        vals.push_back(HvlValue::FromHandle(rec(rec, d + 1u, lin)));
-      }
-    }
-    const bool is_h = !is_leaf || detail::IsGcTracedHvlKind(arr.hvl_elem_kind);
-    const ir::HvlKind ek = is_leaf ? arr.hvl_elem_kind : InnerSeqKind(slot_meta, is_outer);
-    const std::vector<uint32_t> offs =
-        is_leaf ? arr.embedded_handle_offsets : std::vector<uint32_t>{};
-    const std::vector<ir::HvlKind> ekinds =
-        is_leaf ? slot_meta.embedded_handle_kinds : std::vector<ir::HvlKind>{};
-    const uint32_t elem_cap = is_outer ? slot_meta.elem_queue_capacity : 0u;
-    const PackedElemKind pk = ComputePackedElemKind(is_leaf ? elem_w : 64u, is_leaf && elem_4s,
-                                                    false, is_h, ek, !offs.empty());
-    if (!CheckHeapBudget(static_cast<uint64_t>(vals.size()) * PackedElemStrideBytes(pk))) {
-      return 0u;
-    }
-    if (ck == ir::HvlKind::kQueue) {
-      const uint32_t h = hvl_heap.AllocQueue(is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false,
-                                             false, is_outer ? slot_meta.queue_capacity : 0u, is_h,
-                                             offs, elem_cap, ek, ekinds, is_leaf && elem_4s);
-      if (auto* q = hvl_heap.GetQueue(h); q != nullptr) {
-        q->AssignFromBoxed(std::move(vals));
-        return h;
-      }
-    } else {
-      const auto bounds = is_outer ? detail::FixedArrayBoundsOf(slot_meta) : std::nullopt;
-      const uint32_t h =
-          hvl_heap.AllocDynArray(is_leaf ? elem_w : 64u, is_leaf ? elem_sg : false, false, 0u,
-                                 is_leaf && elem_4s, bounds ? bounds->first : 0,
-                                 bounds ? bounds->second : false, is_h, offs, elem_cap, ek, ekinds);
-      if (auto* da = hvl_heap.GetDynArray(h); da != nullptr) {
-        da->AssignFromBoxed(std::move(vals));
-        return h;
-      }
-    }
-    ReportHeapLimitIfExceeded();
-    return 0u;
-  };
-  return Logic4::FromU64(64u, build_dim(build_dim, start_dim, *prefix), false);
-}
 
 bool Kernel::Impl::WritebackContainerToFixedArray(const ir::SimDesign& design, StateBuffer& state,
                                                   const ir::IrLvalue& lv,

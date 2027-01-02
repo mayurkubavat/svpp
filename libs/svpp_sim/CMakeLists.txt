@@ -3,9 +3,11 @@ add_library(
   src/vcd.cpp
   src/hvl_heap.cpp
   src/hvl_packed_container.cpp
+  src/hvl_packed_dynarray.cpp
   src/hvl_gc.cpp
   src/hvl_gc_roots.cpp
   src/hvl_builtins.cpp
+  src/hvl_queue_builtins.cpp
   src/kernel_ops.cpp
   src/kernel_slice_ops.cpp
   src/kernel_pure_eval.cpp
@@ -55,7 +57,10 @@ add_library(
   src/kernel_types_ext.cpp
   src/kernel_force_ref.cpp
   src/kernel_array_methods.cpp
+  src/kernel_array_methods_packed.cpp
   src/kernel_hvl.cpp
+  src/kernel_hvl_alloc.cpp
+  src/kernel_hvl_lit_marshal.cpp
   src/kernel_hvl_index.cpp
   src/kernel_hvl_method.cpp
   src/kernel_dpi_call.cpp

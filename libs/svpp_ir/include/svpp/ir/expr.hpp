@@ -338,6 +338,7 @@ struct HvlNewIrExpr {
   std::vector<IrExprPtr> args;            ///< Constructor or covergroup `new(...)` arguments.
   uint32_t elem_width = 64;               ///< Element bit width for dynamic arrays/queues.
   bool elem_signed = false;               ///< Element signedness for dynamic arrays/queues.
+  bool elem_four_state = false;           ///< True if dynamic-array element type is 4-state (logic/integer/4-state packed struct).
   bool elem_is_string = false;            ///< True when dynamic array elements are `string`.
   bool elem_is_handle = false;            ///< True when dynamic array elements are HVL handles.
   HvlKind elem_kind = HvlKind::kNone;     ///< Nested container kind for multi-dim dynamic arrays.

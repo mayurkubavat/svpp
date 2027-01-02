@@ -309,11 +309,13 @@ Result<ir::IrExprPtr> Lowerer::LowerNewExpr(const lang::NewExpr& ne, const ir::I
         hn.elem_default_val = ComputeStructDefaultInit(nullptr, elem_rt, sidx, lf.name);
       } else if (!hn.elem_is_string && lf.four_state)
         hn.elem_default_val = Logic4::AllX(hn.elem_width, hn.elem_signed);
+      hn.elem_four_state = !hn.elem_is_handle && !hn.elem_is_string && !lf.is_real && lf.four_state;
     }
   }
   auto set_elem_default = [&](const lang::ResolvedType* rt, std::string_view nm, bool four_state) {
     if (ne.array_size == nullptr || hn.elem_is_handle || hn.elem_is_string)
       return;
+    hn.elem_four_state = four_state && (rt == nullptr || rt->kind != lang::BaseTypeKind::kReal);
     if (rt != nullptr && !rt->struct_fields.empty())
       hn.elem_default_val = ComputeStructDefaultInit(nullptr, *rt, sidx, nm);
     else if (four_state)

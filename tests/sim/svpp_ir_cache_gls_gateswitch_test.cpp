@@ -239,13 +239,13 @@ endmodule
 
   auto s1 = SaveSimDesignCache(orig, p1, fp);
   ASSERT_TRUE(s1.has_value()) << s1.error().Format();
-  EXPECT_EQ(s1->schema_version, 18u);
+  EXPECT_EQ(s1->schema_version, 19u);
   EXPECT_EQ(s1->schema_version, kIrCacheSchemaVersion);
 
   IrCacheMetadata meta;
   auto loaded = LoadSimDesignCache(p1, fp, &meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
-  EXPECT_EQ(meta.schema_version, 18u);
+  EXPECT_EQ(meta.schema_version, 19u);
 
   // Verify structural GLS fields preserved losslessly.
   EXPECT_EQ(loaded->gls.udp_defs.size(), orig.gls.udp_defs.size());
@@ -852,12 +852,12 @@ TEST(SvppIrCacheGlsGateSwitchTest, SchemaV18ArrayEventsAndUnpackedDimsRoundTrip)
 
   auto s1 = SaveSimDesignCache(orig, p1, fp);
   ASSERT_TRUE(s1.has_value()) << s1.error().Format();
-  EXPECT_EQ(s1->schema_version, 18u);
+  EXPECT_EQ(s1->schema_version, 19u);
 
   IrCacheMetadata meta;
   auto loaded = LoadSimDesignCache(p1, fp, &meta);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
-  EXPECT_EQ(meta.schema_version, 18u);
+  EXPECT_EQ(meta.schema_version, 19u);
 
   // Verify `EventWaitIrStmt::array_events` survived losslessly.
   ASSERT_EQ(loaded->processes.size(), 1u);
@@ -986,7 +986,7 @@ endmodule
 
   auto s1 = SaveSimDesignCache(orig, p1, fp);
   ASSERT_TRUE(s1.has_value()) << s1.error().Format();
-  EXPECT_EQ(s1->schema_version, 18u);
+  EXPECT_EQ(s1->schema_version, 19u);
 
   auto loaded = LoadSimDesignCache(p1, fp);
   ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
@@ -1007,6 +1007,213 @@ endmodule
   EXPECT_NE(ref_out.stdout_text.find("LOC=delta,eps,zeta,a5,3c"), std::string::npos)
       << ref_out.stdout_text;
   EXPECT_NE(ref_out.stdout_text.find("DYN=hi,sv"), std::string::npos) << ref_out.stdout_text;
+}
+
+// =============================================================================
+// 9. Schema v19: HvlNewIrExpr::elem_four_state Codec & Stale v18 Rejection
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, SchemaV19HvlNewElemFourStateCodecAndRejectsV18) {
+  static_assert(kIrCacheSchemaVersion == 19u);
+  EXPECT_EQ(kIrCacheSchemaVersion, 19u);
+
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ns
+module top;
+  typedef struct packed {
+    bit [7:0] a;
+    int       b;
+  } s2_t;
+
+  typedef struct packed {
+    logic [7:0] a;
+    bit [7:0]   b;
+  } s4_t;
+
+  class holder_c;
+    s2_t c_d2[];
+    s4_t c_d4[];
+    function new();
+      c_d2 = new[2];
+      c_d4 = new[2];
+    endfunction
+  endclass
+
+  s2_t        d2_struct[];
+  int         d2_int[];
+  logic [7:0] d4_logic[];
+  s4_t        d4_struct[];
+  s2_t        d2_mat[][];
+  s4_t        d4_mat[][];
+  holder_c    h;
+
+  initial begin
+    d2_struct = new[3];
+    d2_struct = new[4](d2_struct);
+    d2_int = new[2];
+    d4_logic = new[3];
+    d4_struct = new[3];
+    d4_struct = new[4](d4_struct);
+    d2_mat = new[1];
+    d2_mat[0] = new[2];
+    d4_mat = new[1];
+    d4_mat[0] = new[2];
+    h = new();
+    $display("SZ=%0d,%0d,%0d,%0d", d2_struct.size(), d4_logic.size(), d4_struct.size(),
+             h.c_d2.size());
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto compiled = svpp::frontend::CompileString("v19_hvl_new.sv", std::string(kSv));
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().Format();
+  const svpp::ir::SimDesign& orig = *compiled;
+
+  struct DynNewSummary {
+    std::string label;
+    uint32_t elem_width = 0u;
+    bool elem_signed = false;
+    bool elem_four_state = false;
+    bool elem_is_handle = false;
+    bool operator==(const DynNewSummary&) const = default;
+  };
+
+  auto collect_dyn_news = [](const svpp::ir::SimDesign& d) {
+    std::vector<DynNewSummary> out;
+    auto visit_stmt = [&](auto&& self, const svpp::ir::IrStmt* st) -> void {
+      if (st == nullptr) {
+        return;
+      }
+      if (const auto* blk = std::get_if<svpp::ir::BlockIrStmt>(&st->node)) {
+        for (const auto& s : blk->stmts) {
+          self(self, s.get());
+        }
+      } else if (const auto* asn = std::get_if<svpp::ir::AssignIrStmt>(&st->node)) {
+        if (asn->rhs != nullptr) {
+          if (const auto* hn = svpp::ir::GetBoxedIf<svpp::ir::HvlNewIrExpr>(asn->rhs->node);
+              hn != nullptr && hn->kind == svpp::ir::HvlKind::kDynArray) {
+            std::string lbl = hn->inst_name;
+            if (lbl.empty()) {
+              if (const auto* hil = svpp::ir::GetBoxedIf<svpp::ir::HvlIndexLval>(asn->lhs.target);
+                  hil != nullptr && hil->handle_sig.IsValid() &&
+                  hil->handle_sig.Index() < d.signals.size()) {
+                lbl = d.signals[hil->handle_sig.Index()].full_path + "[]";
+              }
+            }
+            out.push_back(DynNewSummary{
+                .label = std::move(lbl),
+                .elem_width = hn->elem_width,
+                .elem_signed = hn->elem_signed,
+                .elem_four_state = hn->elem_four_state,
+                .elem_is_handle = hn->elem_is_handle,
+            });
+          }
+        }
+      } else if (const auto* ifs = std::get_if<svpp::ir::IfIrStmt>(&st->node)) {
+        self(self, ifs->then_branch.get());
+        self(self, ifs->else_branch.get());
+      } else if (const auto* fr = std::get_if<svpp::ir::ForIrStmt>(&st->node)) {
+        self(self, fr->body.get());
+      } else if (const auto* wh = std::get_if<svpp::ir::WhileIrStmt>(&st->node)) {
+        self(self, wh->body.get());
+      }
+    };
+    for (const auto& p : d.processes) {
+      visit_stmt(visit_stmt, p.body.get());
+    }
+    for (const auto& sp : d.subprograms) {
+      for (const auto& st : sp.body) {
+        visit_stmt(visit_stmt, st.get());
+      }
+    }
+    return out;
+  };
+
+  const auto orig_news = collect_dyn_news(orig);
+  ASSERT_GE(orig_news.size(), 11u);
+
+  auto expect_flag = [&](std::string_view label, bool want_four_state, bool want_handle = false) {
+    size_t hits = 0u;
+    for (const auto& item : orig_news) {
+      if (item.label == label) {
+        ++hits;
+        EXPECT_EQ(item.elem_four_state, want_four_state) << label;
+        EXPECT_EQ(item.elem_is_handle, want_handle) << label;
+      }
+    }
+    EXPECT_GT(hits, 0u) << "missing HvlNewIrExpr for " << label;
+  };
+
+  expect_flag("top.d2_struct", false);
+  expect_flag("top.d2_int", false);
+  expect_flag("top.d4_logic", true);
+  expect_flag("top.d4_struct", true);
+  expect_flag("top.d2_mat", false, true);
+  expect_flag("top.d2_mat[]", false);
+  expect_flag("top.d4_mat", false, true);
+  expect_flag("top.d4_mat[]", true);
+  expect_flag("c_d2", false);
+  expect_flag("c_d4", true);
+
+  ScopedTempDir tmp("v19_hvl_new");
+  const auto p1 = tmp.dir / "v19_a.ircache";
+  const auto p2 = tmp.dir / "v19_b.ircache";
+  const std::string fp = ComputeSha256Hex(kSv);
+
+  auto s1 = SaveSimDesignCache(orig, p1, fp);
+  ASSERT_TRUE(s1.has_value()) << s1.error().Format();
+  EXPECT_EQ(s1->schema_version, 19u);
+
+  IrCacheMetadata meta;
+  auto loaded = LoadSimDesignCache(p1, fp, &meta);
+  ASSERT_TRUE(loaded.has_value()) << loaded.error().Format();
+  EXPECT_EQ(meta.schema_version, 19u);
+
+  const auto loaded_news = collect_dyn_news(*loaded);
+  EXPECT_EQ(loaded_news, orig_news);
+
+  auto s2 = SaveSimDesignCache(*loaded, p2, fp);
+  ASSERT_TRUE(s2.has_value()) << s2.error().Format();
+  EXPECT_EQ(s2->content_sha256, s1->content_sha256);
+
+  EXPECT_EQ(RunDesign(*loaded).stdout_text, RunDesign(orig).stdout_text);
+
+  // Stale v18 header must be rejected cleanly with ErrorCode::kIo.
+  {
+    constexpr uint32_t kStaleV18Schema = 18u;
+    const std::string stale_fp = "stale_v18_fp";
+    const std::vector<uint8_t> empty_payload;
+    std::vector<uint8_t> digest_in;
+    PushU32(digest_in, kStaleV18Schema);
+    PushU64(digest_in, kIrCacheLayoutFingerprint);
+    PushStr(digest_in, stale_fp);
+    const std::string hex = ComputeSha256Hex(digest_in);
+    ASSERT_EQ(hex.size(), 64u);
+    auto nibble = [](char c) -> uint8_t {
+      return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
+                                    : static_cast<uint8_t>(10 + (c - 'a'));
+    };
+    std::array<uint8_t, 32> digest{};
+    for (size_t i = 0; i < 32u; ++i) {
+      digest[i] = static_cast<uint8_t>((nibble(hex[i * 2u]) << 4u) | nibble(hex[i * 2u + 1u]));
+    }
+    std::vector<uint8_t> raw = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
+    PushU32(raw, kStaleV18Schema);
+    PushU64(raw, static_cast<uint64_t>(empty_payload.size()));
+    raw.insert(raw.end(), digest.begin(), digest.end());
+    PushStr(raw, stale_fp);
+
+    const auto stale_p = tmp.dir / "stale_v18.ircache";
+    std::ofstream ofs(stale_p, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
+    ofs.close();
+
+    auto stale_res = LoadSimDesignCache(stale_p, stale_fp);
+    ASSERT_FALSE(stale_res.has_value());
+    EXPECT_EQ(stale_res.error().code, ErrorCode::kIo);
+  }
 }
 
 }  // namespace

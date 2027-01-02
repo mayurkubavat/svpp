@@ -538,6 +538,8 @@ void Lowerer::PopulateIndexedNewContainerMeta(const ir::IrLvalue& lhs, const lan
     hn.elem_handle_offsets.clear();
     hn.elem_handle_kinds.clear();
   } else if (!hn.elem_is_handle && !hn.elem_is_string) {
+    hn.elem_four_state =
+        leaf_4s && (leaf_rt == nullptr || leaf_rt->kind != lang::BaseTypeKind::kReal);
     if (leaf_rt != nullptr && !leaf_rt->struct_fields.empty()) {
       hn.elem_default_val = ComputeStructDefaultInit(nullptr, *leaf_rt, sidx, leaf_name);
     } else if (leaf_4s) {

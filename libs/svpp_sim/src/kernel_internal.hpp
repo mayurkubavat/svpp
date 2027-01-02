@@ -240,6 +240,24 @@ void InitFixedEventDynArray(HvlHeap& heap, uint32_t handle);
 /// Unpack MSB-first 8-bit ASCII bytes from a packed bit-vector, skipping NUL (`0x00`) bytes.
 std::string UnpackBitsToString(const Logic4& bits);
 
+/// Unwraps up to 16 `TernaryIrExpr::then_expr` hops from @p expr and returns
+/// `SliceIrExpr::four_state` when a `SliceIrExpr` is reached, or `std::nullopt` otherwise.
+[[nodiscard]] inline std::optional<bool> ResolveSliceExprFourState(
+    const ir::IrExpr* expr) noexcept {
+  const ir::IrExpr* cur = expr;
+  for (uint32_t d = 0u; d < 16u && cur != nullptr; ++d) {
+    if (const auto* sl = std::get_if<ir::SliceIrExpr>(&cur->node); sl != nullptr) {
+      return sl->four_state;
+    }
+    if (const auto* te = std::get_if<ir::TernaryIrExpr>(&cur->node); te != nullptr) {
+      cur = te->then_expr.get();
+      continue;
+    }
+    break;
+  }
+  return std::nullopt;
+}
+
 }  // namespace detail
 
 class GateSwitchEngine;
@@ -2030,6 +2048,9 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   EvalVal EvalArrayMethodExpr(const ir::SimDesign& design, const StateBuffer& state,
                               const ir::ArrayMethodIrExpr& am, const std::vector<Logic4>& locals,
                               uint64_t now, uint32_t rec_depth);
+  std::optional<EvalVal> TryEvalPackedArrayMethod(const StateBuffer& state,
+                                                  const ir::ArrayMethodIrExpr& am,
+                                                  uint32_t handle, bool allow_prep);
   void ExecArrayMethodStmt(const ir::SimDesign& design, StateBuffer& state,
                            const ir::ArrayMethodIrStmt& am, std::vector<Logic4>& locals,
                            uint64_t now, uint32_t rec_depth);
@@ -2246,7 +2267,10 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   uint32_t EnsureWritableContainerForIndexLval(const ir::SimDesign& design, StateBuffer& state,
                                                const ir::HvlIndexLval& target,
                                                std::vector<Logic4>& locals, uint64_t now,
-                                               ProcessId driver, bool assoc_key_is_string = false);
+                                               ProcessId driver, bool assoc_key_is_string = false,
+                                               bool fallback_four_state = true,
+                                               uint32_t fallback_width = 32u,
+                                               bool fallback_signed = true);
   std::optional<uint32_t> InferReceiverEnumId(const ir::SimDesign& design,
                                               const ir::IrExpr& recv) const;
   std::optional<uint32_t> ResolveReceiverEnumId(const ir::SimDesign& design,
