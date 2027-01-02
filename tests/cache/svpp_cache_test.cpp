@@ -491,5 +491,170 @@ TEST(CacheDirResolutionTest, EnvironmentAndExplicitPrecedence) {
   EXPECT_EQ(res_explicit.dir, std::filesystem::path("/tmp/svpp_explicit_override"));
 }
 
+std::vector<uint8_t> BuildSamplePrimarySnapshotManifestBytes(const Blake3Digest& primary_key,
+                                                             const Blake3Digest& ir_blob_key) {
+  flatbuffers::FlatBufferBuilder fbb(1024);
+
+  std::vector<flatbuffers::Offset<PrimaryParamFb>> params;
+  params.push_back(CreatePrimaryParamFbDirect(fbb, "WIDTH", "32'd16", /*is_type=*/false));
+  params.push_back(CreatePrimaryParamFbDirect(fbb, "DATA_T", "logic [15:0]", /*is_type=*/true));
+
+  const std::vector<int32_t> port_udims = {0, 3};
+  std::vector<flatbuffers::Offset<PrimaryPortFb>> ports;
+  ports.push_back(CreatePrimaryPortFbDirect(fbb, "clk", /*dir=*/0u, /*width=*/1u,
+                                            /*is_signed=*/false, /*four_state=*/true,
+                                            /*is_net=*/true, /*net_kind=*/1u,
+                                            /*packed_msb=*/0, /*packed_lsb=*/0, nullptr));
+  ports.push_back(CreatePrimaryPortFbDirect(fbb, "data_out", /*dir=*/1u, /*width=*/16u,
+                                            /*is_signed=*/true, /*four_state=*/true,
+                                            /*is_net=*/false, /*net_kind=*/0u,
+                                            /*packed_msb=*/15, /*packed_lsb=*/0, &port_udims));
+
+  std::vector<flatbuffers::Offset<HrefRuleFb>> href_rules;
+  href_rules.push_back(CreateHrefRuleFbDirect(
+      fbb, "u_sub.reg_x", static_cast<uint8_t>(HrefPerm::Read | HrefPerm::Force)));
+  href_rules.push_back(CreateHrefRuleFbDirect(
+      fbb, "u_sub.*", static_cast<uint8_t>(HrefPerm::Read | HrefPerm::Scope)));
+
+  std::vector<flatbuffers::Offset<PrimaryExportSignalFb>> export_signals;
+  export_signals.push_back(CreatePrimaryExportSignalFbDirect(
+      fbb, "u_sub.reg_x", /*width=*/8u, /*is_signed=*/false, /*four_state=*/true,
+      /*is_net=*/false, /*net_kind=*/0u, /*is_array=*/false, /*array_elem_count=*/0u,
+      /*array_low=*/0, /*array_high=*/0));
+  export_signals.push_back(CreatePrimaryExportSignalFbDirect(
+      fbb, "u_sub.mem", /*width=*/32u, /*is_signed=*/false, /*four_state=*/true,
+      /*is_net=*/false, /*net_kind=*/0u, /*is_array=*/true, /*array_elem_count=*/64u,
+      /*array_low=*/0, /*array_high=*/63));
+
+  std::vector<flatbuffers::Offset<PrimaryExportScopeFb>> export_scopes;
+  export_scopes.push_back(
+      CreatePrimaryExportScopeFbDirect(fbb, "u_sub", "sub_mod", /*is_interface=*/false));
+
+  std::vector<flatbuffers::Offset<flatbuffers::String>> source_dep_files;
+  source_dep_files.push_back(fbb.CreateString("/proj/rtl/dut_top.sv"));
+  source_dep_files.push_back(fbb.CreateString("/proj/rtl/sub_mod.sv"));
+
+  const std::string primary_hex = primary_key.ToHex();
+  const std::string blob_hex = ir_blob_key.ToHex();
+
+  const auto root = CreatePrimarySnapshotManifestDirect(
+      fbb, "svpp.primary_snapshot/1", "dut_top", primary_hex.c_str(), blob_hex.c_str(),
+      /*ir_layout_fingerprint=*/0x1122334455667788ULL, /*ir_schema_version=*/3u,
+      /*unit_exp=*/-9, /*precision_exp=*/-12, /*has_non_delay_one_step=*/true, &params, &ports,
+      &href_rules, &export_signals, &export_scopes, &source_dep_files);
+  FinishPrimarySnapshotManifestBuffer(fbb, root);
+
+  const uint8_t* ptr = fbb.GetBufferPointer();
+  return std::vector<uint8_t>(ptr, ptr + fbb.GetSize());
+}
+
+TEST(CasStoreTest, PrimarySnapshotManifestRoundTripAndCorruption) {
+  ScopedTempDir tmp("svpp_primary_snap_test");
+  CasStore store(tmp.Path());
+
+  const std::string raw_ir_str = "svpp-primary-ir-blob-payload-0123456789abcdef-repeated-repeated";
+  const std::span<const uint8_t> raw_ir(reinterpret_cast<const uint8_t*>(raw_ir_str.data()),
+                                        raw_ir_str.size());
+  const Blake3Digest ir_blob_key = Blake3Stream::HashBytes(raw_ir);
+  const Blake3Digest primary_key = Blake3Stream::HashBytes("primary-dut-top-key-v1");
+  const std::vector<uint8_t> fb_bytes =
+      BuildSamplePrimarySnapshotManifestBytes(primary_key, ir_blob_key);
+
+  // Miss before store.
+  const auto miss_manifest = store.LoadPrimarySnapshotManifest(primary_key);
+  ASSERT_TRUE(miss_manifest.has_value());
+  EXPECT_FALSE(miss_manifest->has_value());
+  const auto miss_blob = store.LoadPrimarySnapshotIrBlob(ir_blob_key);
+  ASSERT_TRUE(miss_blob.has_value());
+  EXPECT_FALSE(miss_blob->has_value());
+
+  // Store & round-trip manifest + compressed IR blob.
+  ASSERT_TRUE(store.PutPrimarySnapshotManifest(primary_key, fb_bytes).has_value());
+  ASSERT_TRUE(store.PutPrimarySnapshotIrBlob(ir_blob_key, raw_ir, /*zstd_level=*/3).has_value());
+
+  const auto loaded = store.LoadPrimarySnapshotManifest(primary_key);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_TRUE(loaded->has_value());
+  ASSERT_NE((*loaded)->Root(), nullptr);
+  const PrimarySnapshotManifest* root = (*loaded)->Root();
+  EXPECT_EQ(root->schema_tag()->str(), "svpp.primary_snapshot/1");
+  EXPECT_EQ(root->top_module()->str(), "dut_top");
+  EXPECT_EQ(root->primary_key_hex()->str(), primary_key.ToHex());
+  EXPECT_EQ(root->ir_blob_key_hex()->str(), ir_blob_key.ToHex());
+  EXPECT_EQ(root->ir_layout_fingerprint(), 0x1122334455667788ULL);
+  EXPECT_EQ(root->ir_schema_version(), 3u);
+  EXPECT_EQ(root->unit_exp(), -9);
+  EXPECT_EQ(root->precision_exp(), -12);
+  EXPECT_TRUE(root->has_non_delay_one_step());
+  ASSERT_NE(root->params(), nullptr);
+  ASSERT_EQ(root->params()->size(), 2u);
+  EXPECT_EQ(root->params()->Get(0)->name()->str(), "WIDTH");
+  EXPECT_EQ(root->params()->Get(0)->value_text()->str(), "32'd16");
+  EXPECT_FALSE(root->params()->Get(0)->is_type());
+  EXPECT_TRUE(root->params()->Get(1)->is_type());
+  ASSERT_NE(root->ports(), nullptr);
+  ASSERT_EQ(root->ports()->size(), 2u);
+  EXPECT_EQ(root->ports()->Get(1)->name()->str(), "data_out");
+  EXPECT_EQ(root->ports()->Get(1)->width(), 16u);
+  ASSERT_NE(root->ports()->Get(1)->unpacked_dims(), nullptr);
+  ASSERT_EQ(root->ports()->Get(1)->unpacked_dims()->size(), 2u);
+  EXPECT_EQ(root->ports()->Get(1)->unpacked_dims()->Get(1), 3);
+  ASSERT_NE(root->href_rules(), nullptr);
+  ASSERT_EQ(root->href_rules()->size(), 2u);
+  EXPECT_EQ(root->href_rules()->Get(0)->path_pattern()->str(), "u_sub.reg_x");
+  ASSERT_NE(root->export_signals(), nullptr);
+  ASSERT_EQ(root->export_signals()->size(), 2u);
+  EXPECT_TRUE(root->export_signals()->Get(1)->is_array());
+  EXPECT_EQ(root->export_signals()->Get(1)->array_elem_count(), 64u);
+  ASSERT_NE(root->export_scopes(), nullptr);
+  ASSERT_EQ(root->export_scopes()->size(), 1u);
+  EXPECT_EQ(root->export_scopes()->Get(0)->rel_path()->str(), "u_sub");
+  EXPECT_EQ(root->export_scopes()->Get(0)->module_name()->str(), "sub_mod");
+  ASSERT_NE(root->source_dep_files(), nullptr);
+  ASSERT_EQ(root->source_dep_files()->size(), 2u);
+
+  const auto loaded_ir = store.LoadPrimarySnapshotIrBlob(ir_blob_key);
+  ASSERT_TRUE(loaded_ir.has_value());
+  ASSERT_TRUE(loaded_ir->has_value());
+  EXPECT_EQ(
+      std::string_view(reinterpret_cast<const char*>((*loaded_ir)->data()), (*loaded_ir)->size()),
+      raw_ir_str);
+
+  // Single-byte corruption of on-disk manifest is rejected cleanly via BLAKE3 envelope.
+  const std::filesystem::path snap_path = store.EntryPath("prim_snap", primary_key, "fbs");
+  std::vector<uint8_t> on_disk_manifest = WrapFlatBufferEnvelope(fb_bytes);
+  on_disk_manifest[kFlatBufferEnvelopeBytes + 4u] ^= 0x01u;
+  {
+    std::ofstream bad_out(snap_path, std::ios::binary | std::ios::trunc);
+    bad_out.write(reinterpret_cast<const char*>(on_disk_manifest.data()),
+                  static_cast<std::streamsize>(on_disk_manifest.size()));
+  }
+  const auto corrupt_manifest = store.LoadPrimarySnapshotManifest(primary_key);
+  ASSERT_TRUE(corrupt_manifest.has_value());
+  EXPECT_FALSE(corrupt_manifest->has_value());
+
+  // Single-byte corruption of on-disk compressed IR blob is rejected cleanly via Zstd checksum.
+  const std::filesystem::path blob_path = store.EntryPath("prim_ir", ir_blob_key, "zst");
+  {
+    std::ifstream in(blob_path, std::ios::binary);
+    std::vector<uint8_t> zst_bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+    ASSERT_FALSE(zst_bytes.empty());
+    zst_bytes.back() ^= 0x01u;
+    std::ofstream bad_blob(blob_path, std::ios::binary | std::ios::trunc);
+    bad_blob.write(reinterpret_cast<const char*>(zst_bytes.data()),
+                   static_cast<std::streamsize>(zst_bytes.size()));
+  }
+  const auto corrupt_blob = store.LoadPrimarySnapshotIrBlob(ir_blob_key);
+  ASSERT_TRUE(corrupt_blob.has_value());
+  EXPECT_FALSE(corrupt_blob->has_value());
+
+  // Corrupt raw FlatBuffer fails PutPrimarySnapshotManifest validation.
+  std::vector<uint8_t> bad_fb = fb_bytes;
+  bad_fb[0] ^= 0xFFu;
+  bad_fb[1] ^= 0xFFu;
+  EXPECT_FALSE(store.PutPrimarySnapshotManifest(primary_key, bad_fb).has_value());
+}
+
 }  // namespace
 }  // namespace svpp::cache

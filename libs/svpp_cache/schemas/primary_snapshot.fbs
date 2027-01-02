@@ -1,0 +1,79 @@
+// FlatBuffers schema for MSIE-Lite primary snapshot manifests.
+//
+// Regenerate `libs/svpp_cache/include/svpp/cache/primary_snapshot_generated.h` with:
+//   flatc --cpp --scoped-enums --filename-suffix _generated \
+//         -o libs/svpp_cache/include/svpp/cache \
+//         libs/svpp_cache/schemas/primary_snapshot.fbs
+
+namespace svpp.cache;
+
+enum HrefPerm : ubyte (bit_flags) {
+  Read = 0,
+  Drive = 1,
+  Force = 2,
+  Scope = 3,
+}
+
+table HrefRuleFb {
+  path_pattern: string (required);
+  perms: ubyte;
+}
+
+table PrimaryParamFb {
+  name: string (required);
+  value_text: string (required);
+  is_type: bool = false;
+}
+
+table PrimaryPortFb {
+  name: string (required);
+  dir: ubyte;
+  width: uint;
+  is_signed: bool;
+  four_state: bool;
+  is_net: bool;
+  net_kind: ubyte;
+  packed_msb: int;
+  packed_lsb: int;
+  unpacked_dims: [int];
+}
+
+table PrimaryExportSignalFb {
+  rel_path: string (required);
+  width: uint;
+  is_signed: bool;
+  four_state: bool;
+  is_net: bool;
+  net_kind: ubyte;
+  is_array: bool;
+  array_elem_count: uint;
+  array_low: int;
+  array_high: int;
+  array_dims: [int32];
+}
+
+table PrimaryExportScopeFb {
+  rel_path: string (required);
+  module_name: string (required);
+  is_interface: bool;
+}
+
+table PrimarySnapshotManifest {
+  schema_tag: string (required);
+  top_module: string (required);
+  primary_key_hex: string (required);
+  ir_blob_key_hex: string (required);
+  ir_layout_fingerprint: ulong;
+  ir_schema_version: uint;
+  unit_exp: int;
+  precision_exp: int;
+  has_non_delay_one_step: bool;
+  params: [PrimaryParamFb];
+  ports: [PrimaryPortFb];
+  href_rules: [HrefRuleFb];
+  export_signals: [PrimaryExportSignalFb];
+  export_scopes: [PrimaryExportScopeFb];
+  source_dep_files: [string];
+}
+
+root_type PrimarySnapshotManifest;

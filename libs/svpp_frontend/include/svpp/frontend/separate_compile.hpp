@@ -281,6 +281,9 @@ struct ElaborateSnapshotOptions {
   ElabCache* elab_cache = nullptr;                    ///< Optional in-memory incremental cache.
   std::optional<std::filesystem::path> cache_dir;     ///< Optional disk-backed incremental cache.
   std::optional<std::filesystem::path> snapshot_out;  ///< Optional `.svppsnap` output path.
+  /// Optional synthetic blackbox stub sources overriding logical library units
+  /// (`module_name -> synthetic blackbox stub SystemVerilog text`).
+  std::unordered_map<std::string, std::string> unit_stub_overrides;
   /// Optional output receiving collected diagnostics on both success and failure.
   DiagnosticBag* diagnostics_out = nullptr;
   /// Optional output receiving source buffers for diagnostic snippet rendering.

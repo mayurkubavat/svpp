@@ -483,6 +483,7 @@ void Lowerer::AllocateSignalOrArray(size_t ctx_idx, const lang::ElaboratedSignal
       .is_port = is_port,
       .is_input_port = (is_port && esig.port_dir == lang::PortDir::kInput),
       .is_inout = (esig.port_dir == lang::PortDir::kInout),
+      .is_ref = (esig.port_dir == lang::PortDir::kRef),
       .init_val = (hvl_kind != ir::HvlKind::kNone)
                       ? Logic4::Zero(64, false)
                       : ComputeStructDefaultInit(nullptr, sig_type, ctx_idx, esig.name),

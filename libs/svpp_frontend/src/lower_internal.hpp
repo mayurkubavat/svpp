@@ -372,13 +372,17 @@ class Lowerer {
   Lowerer(const lang::SourceManager& sources, const lang::ElaboratedDesign& elab,
           DiagnosticBag* diags = nullptr, bool vcs_compat_ops = false,
           bool preserve_port_signals = false,
-          std::unordered_set<std::string> protected_modules = {})
+          std::unordered_set<std::string> protected_modules = {},
+          const HrefManifest* href_manifest = nullptr,
+          const std::unordered_set<std::string>* stub_port_preserve_modules = nullptr)
       : sources_(sources),
         elab_(elab),
         diags_(diags),
         vcs_compat_ops_(vcs_compat_ops),
         preserve_port_signals_(preserve_port_signals),
-        protected_modules_(std::move(protected_modules)) {}
+        protected_modules_(std::move(protected_modules)),
+        href_manifest_(href_manifest),
+        stub_port_preserve_modules_(stub_port_preserve_modules) {}
 
   /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
@@ -1788,6 +1792,8 @@ class Lowerer {
   bool vcs_compat_ops_ = false;
   bool preserve_port_signals_ = false;
   std::unordered_set<std::string> protected_modules_;
+  const HrefManifest* href_manifest_ = nullptr;
+  const std::unordered_set<std::string>* stub_port_preserve_modules_ = nullptr;
   PortCollapseAnalysis port_collapse_;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   mutable std::optional<size_t> active_gen_scope_;
@@ -2057,5 +2063,10 @@ struct IrTypeSummary {
 [[nodiscard]] IrTypeSummary InferIrType(const ir::SimDesign& d, const ir::IrExpr& e,
                                         const LocalFrameBuilder* fb,
                                         ClassId current_class = ClassId::Invalid());
+
+/// Marks writable/forceable HREF-matched signals in `PortCollapseAnalysis` so connected ports are
+/// preserved across cross-snapshot boundaries.
+void ApplyHrefManifestToPortCollapse(const lang::ElaboratedDesign& elab, const HrefManifest& href,
+                                     PortCollapseAnalysis& analysis);
 
 }  // namespace svpp::frontend::detail

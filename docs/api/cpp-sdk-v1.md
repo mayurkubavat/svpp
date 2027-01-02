@@ -54,14 +54,14 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_ai` | 2 | `ToolExecutionResult`, `ToolCallEvent`, `ToolDoneEvent`, `ChatUiToolRecord`, `ChatUiMessage`, `ChatThread`, `AgentTurnCallbacks`, `AgentTurnResult` ... |
 | `svpp_ams` | 1 | `ScaCosimAdapter` |
 | `svpp_base` | 10 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `PartitionWriteLog`, `DesignLayoutCertificate` ... |
-| `svpp_cache` | 1 | `Blake3Digest`, `Blake3Stream`, `MappedFile`, `CacheDirResolution`, `MappedDepManifest`, `CasStore` |
+| `svpp_cache` | 1 | `Blake3Digest`, `Blake3Stream`, `MappedFile`, `CacheDirResolution`, `MappedDepManifest`, `MappedPrimarySnapshot`, `CasStore` |
 | `svpp_control` | 1 | `DumpFormat`, `SignalRadix`, `DbState`, `DumpDatabaseInfo`, `WaveDumpManager`, `ControlPolicy`, `ForceMode`, `StopAction` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dev_mcp` | 1 | `DevMcpOptions`, `DevMcpServer` |
 | `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime`, `ExportStubDeleter` |
 | `svpp_fc4sc` | 1 | — |
-| `svpp_frontend` | 4 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `CompilationUnitMode`, `CompileOptions`, `CompileResult` ... |
-| `svpp_ir` | 10 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
+| `svpp_frontend` | 5 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `CompilationUnitMode`, `HrefPermission`, `HrefRule` ... |
+| `svpp_ir` | 11 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |

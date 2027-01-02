@@ -16,6 +16,7 @@ add_executable(svpp
   cli_kdb.cpp
   cli_log.cpp
   cli_log_stream.cpp
+  cli_msie.cpp
   cli_scale.cpp
   cli_scale_simulate.cpp
   cli_sim_setup.cpp

@@ -776,4 +776,24 @@ Result<ir::SimDesign> LoadSimDesignCache(const std::filesystem::path& path,
   return design;
 }
 
+Result<std::vector<uint8_t>> SerializeSimDesignToBuffer(const ir::SimDesign& design) {
+  BinWriter w;
+  w.U32(kIrCacheSchemaVersion);
+  w.U64(kIrCacheLayoutFingerprint);
+  SVPP_RETURN_IF_ERROR(SerializeDesignPayload(design, w));
+  return std::move(w.buf);
+}
+
+Result<ir::SimDesign> DeserializeSimDesignFromBuffer(std::span<const uint8_t> payload) {
+  if (payload.size() < 12u) {
+    return std::unexpected(Error::Make(ErrorCode::kIo, "IR buffer is truncated"));
+  }
+  BinReader r{.data = payload, .pos = 0u, .ok = true};
+  if (r.U32() != kIrCacheSchemaVersion || r.U64() != kIrCacheLayoutFingerprint) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, "IR buffer schema or structural layout fingerprint mismatch"));
+  }
+  return DeserializeDesignPayload(r);
+}
+
 }  // namespace svpp::sim

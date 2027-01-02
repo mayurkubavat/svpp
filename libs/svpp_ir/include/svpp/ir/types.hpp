@@ -270,6 +270,7 @@ struct SimSignal {
   bool is_port = false;                           ///< True if signal is a module/interface port.
   bool is_input_port = false;                     ///< True if signal is an input port.
   bool is_inout = false;                          ///< True if signal is an inout port.
+  bool is_ref = false;                            ///< True if signal is a `ref` port.
   bool has_explicit_init = false;                 ///< True if declared with an explicit initializer.
   Logic4 init_val = Logic4::AllX(1);              ///< Elaboration-time initial value.
   NetId backing_net = NetId::Invalid();           ///< Multi-driver `SimNet` backing this signal.

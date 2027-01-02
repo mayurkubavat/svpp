@@ -20,6 +20,7 @@
 
 #include "svpp/base/error.hpp"
 #include "svpp/cache/dep_manifest_generated.h"
+#include "svpp/cache/primary_snapshot_generated.h"
 
 namespace svpp::cache {
 
@@ -332,6 +333,29 @@ struct MappedDepManifest {
   }
 };
 
+/// @brief Owning handle combining a read-only `MappedFile` and its verified
+///        `PrimarySnapshotManifest` root.
+struct MappedPrimarySnapshot {
+  /// @brief Backing read-only memory mapping keeping @ref root valid.
+  MappedFile mapping;
+  /// @brief Verified zero-copy root pointer into @ref mapping.
+  const PrimarySnapshotManifest* root = nullptr;
+
+  /// @brief Returns the verified `PrimarySnapshotManifest` root pointer.
+  /// @return Verified `PrimarySnapshotManifest` pointer (or `nullptr` if uninitialized).
+  [[nodiscard]] const PrimarySnapshotManifest* Root() const noexcept { return root; }
+
+  /// @brief Dereferences directly to the verified `PrimarySnapshotManifest` table.
+  /// @return Verified `PrimarySnapshotManifest` pointer.
+  [[nodiscard]] const PrimarySnapshotManifest* operator->() const noexcept { return root; }
+
+  /// @brief Returns the verified zero-copy FlatBuffers payload slice inside @ref mapping.
+  /// @return Verified FlatBuffers payload byte span.
+  [[nodiscard]] std::span<const uint8_t> PayloadSpan() const noexcept {
+    return mapping.PayloadSpan();
+  }
+};
+
 /// @brief Sharded, NFS-safe, content-addressed disk store for compressed blobs and FlatBuffers.
 ///
 /// Entries are laid out as `<root>/<namespace>/<2-hex>/<64-hex>.<ext>` and published via
@@ -416,6 +440,49 @@ class CasStore {
   /// @return Optional `MappedDepManifest` holding both the mapping and verified root pointer.
   [[nodiscard]] Result<std::optional<MappedDepManifest>> LoadDepManifest(
       const Blake3Digest& base_key) const;
+
+  /// @brief Verifies and stores a `PrimarySnapshotManifest` FlatBuffer under `"prim_snap"`.
+  ///
+  /// Wraps the payload in the 48-byte BLAKE3 integrity envelope via `PutVerifiedFlatBuffer`.
+  ///
+  /// @param key 256-bit BLAKE3 primary snapshot key.
+  /// @param fb_bytes Serialized `PrimarySnapshotManifest` FlatBuffer bytes.
+  /// @return `OkStatus()` on success, `ErrorCode::kInvalidOption` if verification fails,
+  ///         or `ErrorCode::kIo` on filesystem error.
+  [[nodiscard]] Status PutPrimarySnapshotManifest(const Blake3Digest& key,
+                                                  std::span<const uint8_t> fb_bytes) const;
+
+  /// @brief Memory-maps and verifies a `PrimarySnapshotManifest` from `"prim_snap"`.
+  ///
+  /// Missing files, broken BLAKE3 envelopes, or corrupt/truncated FlatBuffers payloads
+  /// return `std::nullopt` cleanly.
+  ///
+  /// @param key 256-bit BLAKE3 primary snapshot key.
+  /// @return Optional `MappedPrimarySnapshot` holding both the mapping and verified root pointer.
+  [[nodiscard]] Result<std::optional<MappedPrimarySnapshot>> LoadPrimarySnapshotManifest(
+      const Blake3Digest& key) const;
+
+  /// @brief Compresses and stores a primary snapshot IR payload blob under `"prim_ir"`.
+  ///
+  /// Uses Zstd compression with content checksum verification enabled via `PutCompressedBlob`.
+  ///
+  /// @param blob_key 256-bit BLAKE3 key of the uncompressed IR blob.
+  /// @param raw_ir_bytes Uncompressed serialized IR bytes.
+  /// @param zstd_level Zstd compression level (default `3`).
+  /// @return `OkStatus()` on success, or an error status on compression/I/O failure.
+  [[nodiscard]] Status PutPrimarySnapshotIrBlob(const Blake3Digest& blob_key,
+                                                std::span<const uint8_t> raw_ir_bytes,
+                                                int zstd_level = 3) const;
+
+  /// @brief Reads and decompresses a primary snapshot IR payload blob from `"prim_ir"`.
+  ///
+  /// Missing entries or corrupt/truncated Zstd frames return `std::nullopt` cleanly.
+  ///
+  /// @param blob_key 256-bit BLAKE3 key of the uncompressed IR blob.
+  /// @param max_output_bytes Hard cap on decompressed bytes (default 2 GiB).
+  /// @return Optional decompressed IR payload bytes (`std::nullopt` on miss or corruption).
+  [[nodiscard]] Result<std::optional<std::vector<uint8_t>>> LoadPrimarySnapshotIrBlob(
+      const Blake3Digest& blob_key, size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
 
  private:
   [[nodiscard]] Status PutVerifiedFlatBufferImpl(std::string_view ns, const Blake3Digest& key,

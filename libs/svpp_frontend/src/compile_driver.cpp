@@ -511,9 +511,12 @@ CompileResult RunCompilePipeline(
       std::ranges::any_of(cu->packages, [](const lang::PackageDecl& p) { return p.name == "UPF"; });
   std::optional<ir::SimDesign> lowered_design;
   {
-    detail::Lowerer lowerer(*res.sources, *elab, &res.diagnostics, options.vcs_compat_ops,
-                            options.preserve_port_signals || has_upf_pkg,
-                            std::move(protected_mods));
+    detail::Lowerer lowerer(
+        *res.sources, *elab, &res.diagnostics, options.vcs_compat_ops,
+        options.preserve_port_signals || has_upf_pkg, std::move(protected_mods),
+        options.href_manifest ? &*options.href_manifest : nullptr,
+        options.stub_port_preserve_modules.empty() ? nullptr
+                                                   : &options.stub_port_preserve_modules);
     auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
     if (!design.has_value() || res.diagnostics.HasErrors()) {
       if (!res.diagnostics.HasErrors() && !design.has_value()) {

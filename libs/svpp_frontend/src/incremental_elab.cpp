@@ -464,7 +464,7 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     }
     if (requested_roots.empty() && !libs.empty() && !libs[0].lib.units.empty()) {
       for (const AnalyzedUnitRecord& u : libs[0].lib.units) {
-        if (u.kind == DesignUnitKind::kModule) {
+        if (u.kind == DesignUnitKind::kModule && !options.unit_stub_overrides.contains(u.name)) {
           push_req_root(u.name);
           break;
         }
@@ -533,6 +533,9 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     }
   };
   auto enqueue_unit = [&](const std::string& uname) {
+    if (options.unit_stub_overrides.contains(uname)) {
+      return;
+    }
     if (const auto it = unit_index.find(uname); it != unit_index.end()) {
       enqueue_resolved_unit(it->second);
     }
@@ -697,6 +700,29 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   }
   for (const ResolvedUnit& ru : ordered_units) {
     emit_resolved(ru);
+  }
+  if (!options.unit_stub_overrides.empty()) {
+    std::vector<std::string> stub_names;
+    stub_names.reserve(options.unit_stub_overrides.size());
+    for (const auto& [name, text] : options.unit_stub_overrides) {
+      (void)text;
+      stub_names.push_back(name);
+      snap.effective_compile_opts.stub_port_preserve_modules.insert(name);
+    }
+    std::ranges::sort(stub_names);
+    for (const std::string& name : stub_names) {
+      const std::string& stub_sv = options.unit_stub_overrides.at(name);
+      const uint64_t sh = sc_detail::HashStr(sc_detail::kFnvOffsetBasis, stub_sv);
+      snap.unit_provenance.insert_or_assign(name, "__svpp_stub__");
+      unit_source_hashes.insert_or_assign(name, sh);
+      analyzed_svdbs.push_back(std::nullopt);
+      snap.resolved_sources.push_back(ElaboratedSnapshot::ResolvedSourceEntry{
+          .library = "__svpp_stub__",
+          .virtual_path = fmt::format("__svpp_stub_{}.sv", name),
+          .source_hash = sh,
+          .content = stub_sv,
+      });
+    }
   }
 
   // Compile and elaborate the resolved cross-library unit closure as distinct virtual files

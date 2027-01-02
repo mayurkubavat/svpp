@@ -1,4 +1,4 @@
-add_library(svpp_cache STATIC src/cas_store.cpp src/mapped_file.cpp)
+add_library(svpp_cache STATIC src/cas_store.cpp src/mapped_file.cpp src/primary_snapshot_store.cpp)
 
 add_library(svpp::cache ALIAS svpp_cache)
 

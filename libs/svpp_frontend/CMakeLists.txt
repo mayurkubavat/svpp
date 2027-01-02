@@ -114,7 +114,9 @@ add_library(
   src/ip_protect_crypto.cpp
   src/separate_compile.cpp
   src/separate_compile_snapshot.cpp
-  src/incremental_elab.cpp)
+  src/incremental_elab.cpp
+  src/msie_href.cpp
+  src/msie_stub.cpp)
 
 add_library(svpp::frontend ALIAS svpp_frontend)
 

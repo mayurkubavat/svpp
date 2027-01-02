@@ -156,6 +156,20 @@ struct IrCacheMetadata {
     const std::filesystem::path& path, std::string_view expected_source_fingerprint = {},
     IrCacheMetadata* out_meta = nullptr);
 
+/// @brief Serializes an elaborated `ir::SimDesign` into an in-memory binary buffer prefixed with
+///        `kIrCacheSchemaVersion` and `kIrCacheLayoutFingerprint`.
+/// @param design Elaborated simulation design IR to serialize.
+/// @return Encoded binary payload buffer, or an error status on serialization failure.
+[[nodiscard]] Result<std::vector<uint8_t>> SerializeSimDesignToBuffer(const ir::SimDesign& design);
+
+/// @brief Deserializes and validates an `ir::SimDesign` from an in-memory binary buffer produced
+///        by `SerializeSimDesignToBuffer()`.
+/// @param payload Encoded binary buffer including schema version and layout fingerprint prefix.
+/// @return Validated `ir::SimDesign` with rebuilt path indices and precomputed expression types,
+///         or an error status on corruption or schema/fingerprint mismatch.
+[[nodiscard]] Result<ir::SimDesign> DeserializeSimDesignFromBuffer(
+    std::span<const uint8_t> payload);
+
 /// @brief Native C++20 codegen tier specialization mode.
 enum class NativeCodegenMode : uint8_t {
   kFused4State = 0,  ///< Full IEEE 1800 4-state `(aval, bval)` fused combinational + FF tier.

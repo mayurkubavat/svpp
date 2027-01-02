@@ -19,6 +19,8 @@
 #include "cli_internal.hpp"
 #include "cli_ir_cache.hpp"
 #include "cli_log.hpp"
+#include "cli_msie.hpp"
+#include "svpp/base/text_util.hpp"
 #include "svpp/frontend/separate_compile.hpp"
 
 namespace svpp::cli {
@@ -194,6 +196,7 @@ int HandleElaborateSubcommand(int argc, char** argv) {
   ParsedInputs in;
   std::optional<uint64_t> max_time;
   svpp::frontend::ElaborateSnapshotOptions eopts;
+  MsieElaborateOptions msie_opts;
   CovUvmCliOptions cov_uvm_opts;
   std::optional<std::filesystem::path> emit_native_dir;
   bool json_mode = false;
@@ -216,7 +219,8 @@ int HandleElaborateSubcommand(int argc, char** argv) {
             "[--cache-dir <dir>] [-o <snapshot>]\n"
             "  Step 2 of 3-step flow: resolve logical libraries and write a .svppsnap snapshot.\n"
             "  Supports repeated -top/--top or positional tops, --config, -L, -G, -timescale,\n"
-            "  -override_timescale, --dpi-export-stub-out <path>, --json.\n");
+            "  -override_timescale, --dpi-export-stub-out <path>, --json,\n"
+            "  --primary-top <mod>, --primary <path_or_key>, --href <file>, --gen-href <file>.\n");
         return 0;
       }
       std::string_view val;
@@ -251,6 +255,13 @@ int HandleElaborateSubcommand(int argc, char** argv) {
           return static_cast<int>(opt_err.error().CliExitCode());
         }
         emit_native_dir = ResolveCliPath(in.cli_cwd, val);
+        continue;
+      }
+      if (TryConsumeMsieElaborateOption(argc, argv, i, in, msie_opts, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
         continue;
       }
       if (arg == "--json") {
@@ -294,6 +305,16 @@ int HandleElaborateSubcommand(int argc, char** argv) {
       }
       continue;
     }
+    if (msie_opts.gen_href_path.has_value()) {
+      const std::filesystem::path cand = ResolveCliPath(in.cli_cwd, arg);
+      const std::string ext = svpp::base::ToLowerAscii(cand.extension().string());
+      std::error_code ec;
+      if ((ext == ".sv" || ext == ".v" || ext == ".svh" || ext == ".vh") &&
+          std::filesystem::is_regular_file(cand, ec) && !ec) {
+        in.files.push_back(cand);
+        continue;
+      }
+    }
     AddTopModule(in.comp_opts, arg);
   }
 
@@ -310,8 +331,12 @@ int HandleElaborateSubcommand(int argc, char** argv) {
     PrintDiagnosticCatalog(in.diag_opts, json_mode);
     return static_cast<int>(svpp::ExitCode::kOk);
   }
+  if (auto mst = ValidateMsieElaborateOptions(msie_opts); !mst.has_value()) {
+    PrintCliError(mst.error(), in.diag_opts, json_mode);
+    return static_cast<int>(mst.error().CliExitCode());
+  }
   if (!in.comp_opts.top_module.has_value() && in.comp_opts.top_modules.empty() &&
-      !in.comp_opts.config_name.has_value()) {
+      !in.comp_opts.config_name.has_value() && !msie_opts.primary_top.has_value()) {
     CliPrintStderr(
         "usage: sv++ elaborate [-top] <top>... [-L <lib>...] [--lib-dir <dir>] "
         "[--cache-dir <dir>] -o <snapshot>\n");
@@ -323,6 +348,12 @@ int HandleElaborateSubcommand(int argc, char** argv) {
   }
   if (eopts.snapshot_out.has_value()) {
     eopts.snapshot_out = ResolveCliPath(in.cli_cwd, eopts.snapshot_out->string());
+  }
+  if (msie_opts.href_path.has_value()) {
+    msie_opts.href_path = ResolveCliPath(in.cli_cwd, msie_opts.href_path->string());
+  }
+  if (msie_opts.gen_href_path.has_value()) {
+    msie_opts.gen_href_path = ResolveCliPath(in.cli_cwd, msie_opts.gen_href_path->string());
   }
 
   SyncParsedInputsToCovUvm(in, cov_uvm_opts);
@@ -367,6 +398,11 @@ int HandleElaborateSubcommand(int argc, char** argv) {
   eopts.library_search_order = in.comp_opts.lib_search_order;
   ConfigureDefaultUnitCacheDir(in.comp_opts);
   eopts.compile_opts = in.comp_opts;
+
+  if (msie_opts.Active()) {
+    return RunMsieElaborateFlow(in, eopts, msie_opts, requested_snap_out, emit_native_dir,
+                                json_mode);
+  }
 
   svpp::DiagnosticBag elab_diags;
   std::shared_ptr<svpp::lang::SourceManager> elab_sources;

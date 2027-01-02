@@ -165,7 +165,7 @@ void WriteSignal(BinWriter& w, const ir::SimSignal& s, ir::OptionalU32 struct_la
   w.Bool(s.fixed_array_descending);
   w.Bool(s.is_port);
   w.Bool(s.is_input_port);
-  w.Bool(s.is_inout);
+  w.U8(static_cast<uint8_t>((s.is_inout ? 1u : 0u) | (s.is_ref ? 2u : 0u)));
   w.Bool(s.has_explicit_init);
   w.Logic(s.init_val);
   w.U32(s.backing_net.raw);
@@ -220,7 +220,11 @@ Result<ir::SimSignal> ReadSignal(BinReader& r, std::span<const SharedStructField
   s.fixed_array_descending = r.Bool();
   s.is_port = r.Bool();
   s.is_input_port = r.Bool();
-  s.is_inout = r.Bool();
+  {
+    const uint8_t inout_ref = r.U8();
+    s.is_inout = (inout_ref & 1u) != 0u;
+    s.is_ref = (inout_ref & 2u) != 0u;
+  }
   s.has_explicit_init = r.Bool();
   s.init_val = r.Logic();
   s.backing_net = NetId(r.U32());

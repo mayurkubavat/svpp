@@ -276,7 +276,50 @@ bool StructFieldsEqual(std::span<const ir::StructFieldInfo> psig_fields,
   return true;
 }
 
+[[nodiscard]] std::string_view StripRootScopePrefix(std::string_view full_path) noexcept {
+  const size_t dot = full_path.find('.');
+  return (dot == std::string_view::npos) ? std::string_view{} : full_path.substr(dot + 1u);
+}
+
 }  // namespace
+
+void ApplyHrefManifestToPortCollapse(const lang::ElaboratedDesign& elab, const HrefManifest& href,
+                                     PortCollapseAnalysis& analysis) {
+  constexpr uint8_t kWriteMask = static_cast<uint8_t>(HrefPermission::kDrive) |
+                                 static_cast<uint8_t>(HrefPermission::kForce);
+  bool has_writable_rule = false;
+  for (const HrefRule& rule : href.rules) {
+    if ((rule.permissions & kWriteMask) != 0u) {
+      has_writable_rule = true;
+      break;
+    }
+  }
+  if (!has_writable_rule) {
+    return;
+  }
+  auto walk = [&](auto&& self, const lang::ElaboratedInstance& inst) -> void {
+    const std::string_view rel_scope = StripRootScopePrefix(inst.full_path);
+    auto mark_list = [&](const std::vector<lang::ElaboratedSignal>& sigs) {
+      for (const lang::ElaboratedSignal& esig : sigs) {
+        const std::string rel_sig =
+            rel_scope.empty() ? esig.name : JoinHierPath(rel_scope, esig.name);
+        if (href.MatchesPath(rel_sig, static_cast<uint8_t>(HrefPermission::kForce)) ||
+            href.MatchesPath(rel_sig, static_cast<uint8_t>(HrefPermission::kDrive))) {
+          analysis.forced_inst_signals[&inst].insert(esig.name);
+          analysis.xmr_written_inst_signals[&inst].insert(esig.name);
+        }
+      }
+    };
+    mark_list(inst.Ports());
+    mark_list(inst.Signals());
+    for (const lang::ElaboratedInstance& ch : inst.children) {
+      self(self, ch);
+    }
+  };
+  for (const lang::ElaboratedInstance& root : elab.roots) {
+    walk(walk, root);
+  }
+}
 
 void ResolvePortCollapseXmrs(const lang::ElaboratedDesign& elab, PortCollapseAnalysis& analysis) {
   if (analysis.recorded_xmrs.empty()) {
@@ -546,6 +589,19 @@ bool Lowerer::TryCollapsePort(size_t ctx_idx, size_t parent_ctx_idx,
   }
   const ir::SimScope& child_sc = design_.scopes[ctx.scope_id.Index()];
   const ir::SimScope& parent_sc = design_.scopes[pctx.scope_id.Index()];
+  if (stub_port_preserve_modules_ != nullptr &&
+      (stub_port_preserve_modules_->contains(child_sc.module_name) ||
+       stub_port_preserve_modules_->contains(inst.module_name))) {
+    return false;
+  }
+  if (href_manifest_ != nullptr && !href_manifest_->Empty()) {
+    const std::string_view rel_scope = StripRootScopePrefix(child_sc.full_path);
+    const std::string rel_port =
+        rel_scope.empty() ? eff_port.name : JoinHierPath(rel_scope, eff_port.name);
+    if (href_manifest_->MatchesPath(rel_port) || href_manifest_->MatchesScope(rel_scope)) {
+      return false;
+    }
+  }
   if (child_sc.ip_protected || parent_sc.ip_protected ||
       protected_modules_.contains(child_sc.module_name) ||
       protected_modules_.contains(parent_sc.module_name)) {

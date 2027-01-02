@@ -29,12 +29,15 @@
 
 #pragma once
 
+#include <cstdint>
 #include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "sv/sema/elab.hpp"
@@ -59,6 +62,43 @@ namespace svpp::frontend {
 enum class CompilationUnitMode : uint8_t {
   kMfcu = 0,  ///< Multi-file single shared compilation unit (`$unit` & macros shared across files).
   kSfcu = 1,  ///< Single-file isolated compilation unit per file (shared `package`/`module`s only).
+};
+
+/// @brief Permission bitmask for cross-snapshot hierarchical references (HREF).
+enum class HrefPermission : uint8_t {
+  kRead = 1u << 0u,   ///< Read-only hierarchical probe.
+  kDrive = 1u << 1u,  ///< Procedural/XMR write or continuous drive.
+  kForce = 1u << 2u,  ///< `force` / `release` target.
+  kScope = 1u << 3u,  ///< Scope / `bind` / `virtual interface` target.
+};
+
+/// @brief Single rule in a cross-snapshot HREF boundary manifest.
+struct HrefRule {
+  std::string path_pattern;  ///< DUT-relative hierarchical path or trailing `.*` wildcard.
+  uint8_t permissions =
+      static_cast<uint8_t>(HrefPermission::kRead);  ///< Bitmask of `HrefPermission` flags.
+};
+
+/// @brief Cross-snapshot hierarchical reference permission manifest (MSIE-Lite).
+struct HrefManifest {
+  std::vector<HrefRule> rules;  ///< Declared boundary access rules.
+
+  /// @brief Returns true when no HREF rules are declared.
+  /// @return True iff @ref rules is empty.
+  [[nodiscard]] bool Empty() const noexcept { return rules.empty(); }
+
+  /// @brief Tests whether DUT-relative signal path @p rel_path matches any rule carrying all bits
+  ///        in @p required_perm.
+  /// @param rel_path DUT-relative dot-delimited signal path (root scope prefix stripped).
+  /// @param required_perm Required `HrefPermission` bitmask (`0` matches any permission).
+  /// @return True iff a matching rule grants every bit in @p required_perm.
+  [[nodiscard]] bool MatchesPath(std::string_view rel_path,
+                                 uint8_t required_perm = 0u) const noexcept;
+
+  /// @brief Tests whether DUT-relative scope path @p rel_scope is exposed by any HREF rule.
+  /// @param rel_scope DUT-relative dot-delimited scope path (empty for root scope).
+  /// @return True iff @p rel_scope matches a rule directly or via wildcard.
+  [[nodiscard]] bool MatchesScope(std::string_view rel_scope) const noexcept;
 };
 
 /// @brief End-to-end compile options (preprocessor, parser feature flags, elaboration,
@@ -99,6 +139,13 @@ struct CompileOptions {
   /// Preserve all module input/output port signals as distinct `SimSignal`s (disables port
   /// feedthrough collapsing, e.g. for UPF power-domain boundary preservation).
   bool preserve_port_signals = false;
+  /// Optional cross-snapshot HREF boundary manifest preserving only listed internal signals/scopes
+  /// from port collapsing while keeping all other internal DUT ports collapsed.
+  std::optional<HrefManifest> href_manifest;
+  /// Module definition names whose `input`/`output` boundary ports must be preserved as real
+  /// continuous-assign drivers (disabling port feedthrough collapsing while keeping `inout` and
+  /// `ref` aliasing intact, e.g. for MSIE-Lite blackbox stubs).
+  std::unordered_set<std::string> stub_port_preserve_modules;
   IpKeyResolver ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback.
   /// Optional persistent `sv::sema` partitioned elaboration cache reused across builds.
   lang::PartitionedElabCache* partition_cache = nullptr;

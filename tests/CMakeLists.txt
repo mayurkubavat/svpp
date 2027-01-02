@@ -92,6 +92,16 @@ target_link_libraries(svpp_ir_cache_gls_gateswitch_test PRIVATE svpp::frontend s
 svpp_apply_test_cxx(svpp_ir_cache_gls_gateswitch_test)
 gtest_discover_tests(svpp_ir_cache_gls_gateswitch_test)
 
+add_executable(svpp_msie_split_test sim/svpp_msie_split_test.cpp)
+target_link_libraries(svpp_msie_split_test PRIVATE
+  svpp::cache svpp::ir svpp::frontend svpp::sim yyjson::yyjson GTest::gtest_main)
+target_compile_definitions(svpp_msie_split_test PRIVATE
+  SVPP_CLI_BIN_PATH="$<TARGET_FILE:svpp>"
+)
+add_dependencies(svpp_msie_split_test svpp)
+svpp_apply_test_cxx(svpp_msie_split_test)
+gtest_discover_tests(svpp_msie_split_test)
+
 add_executable(svpp_frontend_types_arrays_ieee_test sim/svpp_frontend_types_arrays_ieee_test.cpp)
 target_link_libraries(svpp_frontend_types_arrays_ieee_test PRIVATE svpp::frontend svpp::sim GTest::gtest_main)
 if(SVPP_HAS_FC4SC)

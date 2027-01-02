@@ -43,6 +43,7 @@
 #include "svpp/base/logic4.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/ir/design.hpp"
+#include "svpp/ir/relocate.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 
@@ -59,11 +60,13 @@ using svpp::ProcessId;
 using svpp::ScopeId;
 using svpp::SignalId;
 using svpp::sim::ComputeSha256Hex;
+using svpp::sim::DeserializeSimDesignFromBuffer;
 using svpp::sim::IrCacheMetadata;
 using svpp::sim::kIrCacheLayoutFingerprint;
 using svpp::sim::kIrCacheSchemaVersion;
 using svpp::sim::LoadSimDesignCache;
 using svpp::sim::SaveSimDesignCache;
+using svpp::sim::SerializeSimDesignToBuffer;
 
 struct ScopedTempDir {
   std::filesystem::path dir;
@@ -1213,6 +1216,1295 @@ endmodule
     auto stale_res = LoadSimDesignCache(stale_p, stale_fp);
     ASSERT_FALSE(stale_res.has_value());
     EXPECT_EQ(stale_res.error().code, ErrorCode::kIo);
+  }
+}
+
+// =============================================================================
+// 8. In-Memory Buffer Serialization Round-Trip & Corruption Rejection
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, SerializeDeserializeSimDesignBufferRoundTrip) {
+  constexpr std::string_view kSv = R"sv(
+`timescale 1ns/1ps
+module buf_rt;
+  logic [7:0] a = 8'h12;
+  logic [7:0] y;
+  assign y = a + 8'h34;
+  initial begin
+    #1;
+    $display("BUF_RT=%02x", y);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto compiled = svpp::frontend::CompileString("buf_rt.sv", std::string(kSv));
+  ASSERT_TRUE(compiled.has_value()) << compiled.error().Format();
+
+  auto buf1 = SerializeSimDesignToBuffer(*compiled);
+  ASSERT_TRUE(buf1.has_value()) << buf1.error().Format();
+  ASSERT_GE(buf1->size(), 12u);
+
+  auto restored = DeserializeSimDesignFromBuffer(*buf1);
+  ASSERT_TRUE(restored.has_value()) << restored.error().Format();
+
+  auto buf2 = SerializeSimDesignToBuffer(*restored);
+  ASSERT_TRUE(buf2.has_value()) << buf2.error().Format();
+  EXPECT_EQ(*buf1, *buf2);
+  EXPECT_EQ(RunDesign(*restored).stdout_text, RunDesign(*compiled).stdout_text);
+
+  // Truncated header (< 12 bytes) must be rejected.
+  const std::vector<uint8_t> tiny = {1u, 2u, 3u, 4u};
+  auto r_tiny = DeserializeSimDesignFromBuffer(tiny);
+  ASSERT_FALSE(r_tiny.has_value());
+  EXPECT_EQ(r_tiny.error().code, ErrorCode::kIo);
+
+  // Schema version mismatch must be rejected.
+  std::vector<uint8_t> bad_schema = *buf1;
+  bad_schema[0] ^= 0x01u;
+  auto r_schema = DeserializeSimDesignFromBuffer(bad_schema);
+  ASSERT_FALSE(r_schema.has_value());
+  EXPECT_EQ(r_schema.error().code, ErrorCode::kIo);
+
+  // Structural layout fingerprint mismatch must be rejected.
+  std::vector<uint8_t> bad_fp = *buf1;
+  bad_fp[4] ^= 0x80u;
+  auto r_fp = DeserializeSimDesignFromBuffer(bad_fp);
+  ASSERT_FALSE(r_fp.has_value());
+  EXPECT_EQ(r_fp.error().code, ErrorCode::kIo);
+
+  // Trailing garbage bytes must be rejected.
+  std::vector<uint8_t> trailing = *buf1;
+  trailing.push_back(0xAAu);
+  auto r_trail = DeserializeSimDesignFromBuffer(trailing);
+  ASSERT_FALSE(r_trail.has_value());
+  EXPECT_EQ(r_trail.error().code, ErrorCode::kIo);
+}
+
+// =============================================================================
+// 9. Timescale Stamping, Rescaling & 16-ID Relocation (incl. Template Guards)
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, RescaleDesignTimescaleClockingGlsAndGateSwitch) {
+  svpp::ir::SimDesign d;
+  d.timescale = {.unit_exp = -9, .precision_exp = -9};
+  d.files.push_back(svpp::ir::SourceFileInfo{.id = 1u, .path = "dut.sv"});
+
+  svpp::ir::SimScope sc_default;
+  sc_default.id = ScopeId(0);
+  sc_default.name = "dut";
+  sc_default.full_path = "dut";
+  sc_default.module_name = "dut";
+  sc_default.has_timescale = false;
+  sc_default.signals = {SignalId(0), SignalId(1)};
+  sc_default.template_sig_table = {SignalId(0)};
+  sc_default.template_arr_table = {ArrayId(0)};
+  d.scopes.push_back(std::move(sc_default));
+
+  svpp::ir::SimScope sc_explicit;
+  sc_explicit.id = ScopeId(1);
+  sc_explicit.parent = ScopeId(0);
+  sc_explicit.name = "sub";
+  sc_explicit.full_path = "dut.sub";
+  sc_explicit.module_name = "sub";
+  sc_explicit.timescale = {.unit_exp = -6, .precision_exp = -9};
+  sc_explicit.has_timescale = true;
+  d.scopes.push_back(std::move(sc_explicit));
+
+  svpp::ir::SimSignal s0;
+  s0.id = SignalId(0);
+  s0.scope = ScopeId(0);
+  s0.name = "sig0";
+  s0.full_path = "dut.sig0";
+  s0.width = 8u;
+  s0.loc = svpp::SourceLoc{.file = 1u, .line = 10u, .column = 1u};
+  d.signals.push_back(s0);
+
+  svpp::ir::SimSignal s_pkg;
+  s_pkg.id = SignalId(1);
+  s_pkg.scope = ScopeId(0);
+  s_pkg.name = "pvar";
+  s_pkg.full_path = "my_pkg::pvar";
+  s_pkg.width = 8u;
+  s_pkg.enum_id = 0u;
+  d.signals.push_back(s_pkg);
+
+  d.signal_packed_dims[0u] = {{3, 0}, {1, 0}};
+  svpp::ir::ClassFieldDim udim;
+  udim.kind = svpp::ir::HvlKind::kAssocArray;
+  udim.key_class_id = svpp::ClassId(0);
+  udim.key_enum_id = 0u;
+  d.signal_unpacked_dims[0u] = {udim};
+
+  svpp::ir::SimArray arr;
+  arr.id = ArrayId(0);
+  arr.scope = ScopeId(0);
+  arr.name = "mem";
+  arr.full_path = "dut.mem";
+  d.arrays.push_back(arr);
+
+  svpp::ir::SimEnumDef enm;
+  enm.id = 0u;
+  enm.name = "e_t";
+  d.enums.push_back(enm);
+
+  svpp::ir::SimClassDef cls;
+  cls.id = svpp::ClassId(0);
+  cls.name = "C";
+  d.classes.push_back(cls);
+  d.class_by_name["C"] = svpp::ClassId(0);
+
+  svpp::ir::SimCovergroup cg;
+  cg.id = 0u;
+  cg.name = "cg_t";
+  d.covergroups.push_back(std::move(cg));
+  d.covergroup_by_name["cg_t"] = 0u;
+
+  // Subprograms: one without explicit timescale, one with explicit timescale.
+  svpp::ir::SimSubprogram sub0;
+  sub0.id = 0u;
+  sub0.full_path = "dut.fn0";
+  sub0.owner_scope = ScopeId(0);
+  sub0.has_timescale = false;
+  d.subprograms.push_back(std::move(sub0));
+
+  svpp::ir::SimSubprogram sub1;
+  sub1.id = 1u;
+  sub1.full_path = "my_pkg::fn1";
+  sub1.timescale = {.unit_exp = -6, .precision_exp = -9};
+  sub1.has_timescale = true;
+  d.subprograms.push_back(std::move(sub1));
+
+  // Clocking block with default & per-signal skews.
+  svpp::ir::SimClockingBlock cb;
+  cb.name = "cb";
+  cb.owner_scope = ScopeId(0);
+  cb.clock_sig = SignalId(0);
+  cb.input_skew = 2u;
+  cb.output_skew = 5u;
+  cb.input_skews["d"] = 3u;
+  cb.output_skews["q"] = 7u;
+  d.clockings.push_back(std::move(cb));
+
+  // Process with embedded clocking skews + FormatPrintInfo + EventWait sequence_monitor.
+  {
+    auto block = std::make_unique<svpp::ir::IrStmt>();
+    svpp::ir::BlockIrStmt b;
+
+    // 1) SignalLval with clocking->skew + ObjFieldReadIrExpr with input_skew + FormatPrintInfo.
+    auto rhs = std::make_unique<svpp::ir::IrExpr>();
+    rhs->node = svpp::ir::ObjFieldReadIrExpr{
+        .obj_expr = nullptr, .field_name = "d", .preponed_sample = true, .input_skew = 4u};
+    rhs->format_print = std::make_unique<svpp::ir::FormatPrintInfo>();
+    rhs->format_print->enum_id = 0u;
+    rhs->format_print->array_id = ArrayId(0);
+    svpp::ir::PrintFieldInfo pf;
+    pf.name = "sub";
+    pf.enum_id = 0u;
+    rhs->format_print->members.push_back(std::move(pf));
+
+    svpp::ir::SignalLval slv;
+    slv.signal = SignalId(0);
+    slv.EnsureClocking().skew = 9u;
+    slv.clocking->block_id = 0u;
+    svpp::ir::IrLvalue lv1;
+    lv1.target = std::move(slv);
+    auto a1 = std::make_unique<svpp::ir::IrStmt>();
+    a1->node = svpp::ir::AssignIrStmt{.non_blocking = true, .lhs = std::move(lv1), .rhs = std::move(rhs)};
+    b.stmts.push_back(std::move(a1));
+
+    // 2) ObjFieldLval with clocking_skew near saturation.
+    auto ofl = std::make_unique<svpp::ir::ObjFieldLval>();
+    ofl->field_name = "q";
+    ofl->clocking_skew = std::numeric_limits<uint64_t>::max() / 10u;
+    svpp::ir::IrLvalue lv2;
+    lv2.target = std::move(ofl);
+    auto a2 = std::make_unique<svpp::ir::IrStmt>();
+    a2->node = svpp::ir::AssignIrStmt{.non_blocking = true, .lhs = std::move(lv2), .rhs = nullptr};
+    b.stmts.push_back(std::move(a2));
+
+    // 3) EventWaitIrStmt with sequence_monitor.
+    auto ew = std::make_unique<svpp::ir::IrStmt>();
+    ew->node = svpp::ir::EventWaitIrStmt{.sequence_monitor = 0u, .body = nullptr};
+    b.stmts.push_back(std::move(ew));
+
+    block->node = std::move(b);
+    svpp::ir::SimProcess proc;
+    proc.id = ProcessId(0);
+    proc.scope = ScopeId(0);
+    proc.kind = svpp::ir::SimProcessKind::kInitial;
+    proc.body = std::move(block);
+    d.processes.push_back(std::move(proc));
+  }
+
+  // ProcessTemplate using tagged template slots (MUST NOT be remapped!).
+  {
+    svpp::ir::ProcessTemplate tmpl;
+    tmpl.id = svpp::ir::TemplateId(0);
+    auto rd = std::make_unique<svpp::ir::IrExpr>();
+    rd->node = svpp::ir::ArrayReadExpr{.array = svpp::ir::MakeTemplateArraySlot(0u)};
+    svpp::ir::IrLvalue tlv;
+    tlv.target = svpp::ir::SignalLval{.signal = svpp::ir::MakeTemplateSignalSlot(0u)};
+    auto st = std::make_unique<svpp::ir::IrStmt>();
+    st->node = svpp::ir::AssignIrStmt{.lhs = std::move(tlv), .rhs = std::move(rd)};
+    tmpl.body = std::move(st);
+    d.process_templates.push_back(std::move(tmpl));
+  }
+
+  // GLS & GateSwitch entries with unit_to_precision_scale.
+  d.gls.udp_defs.push_back(svpp::ir::UdpDefIR{.name = "u0"});
+  d.gls.udp_def_by_name["u0"] = 0u;
+  d.gls.udp_instances.push_back(svpp::ir::UdpInstanceIR{
+      .udp_def_idx = 0u, .parent_scope = ScopeId(0), .output_sig = SignalId(0),
+      .inst_path = "dut.u0", .unit_to_precision_scale = 1.5});
+  d.gls.specify_paths.push_back(svpp::ir::SpecifyPathIR{
+      .scope = ScopeId(0), .scope_path = "dut", .src_sig = SignalId(0), .dst_sig = SignalId(0),
+      .unit_to_precision_scale = 2.5});
+  d.gls.timing_checks.push_back(svpp::ir::TimingCheckIR{
+      .scope = ScopeId(0), .scope_path = "dut", .ref_sig = SignalId(0), .data_sig = SignalId(0),
+      .unit_to_precision_scale = 3.5});
+
+  d.gate_switch.switches.push_back(svpp::ir::SwitchPrimitiveIR{
+      .scope = ScopeId(0), .unit_to_precision_scale = 4.5});
+  d.gate_switch.net_meta.push_back(svpp::ir::NetStrengthDelayIR{
+      .net = NetId(0), .signal = SignalId(0), .unit_to_precision_scale = 5.5});
+  d.gate_switch.net_meta_by_net[0u] = 0u;
+  d.gate_switch.driver_meta.push_back(svpp::ir::DriverStrengthDelayIR{
+      .net = NetId(0), .driver = DriverId(0), .direct_signal = SignalId(0),
+      .proc = ProcessId(0), .scope = ScopeId(0), .unit_to_precision_scale = 6.5});
+  d.gate_switch.driver_meta_by_key[svpp::ir::GateSwitchIR::MakeDriverKey(NetId(0), DriverId(0))] = 0u;
+  d.gate_switch.driver_meta_by_proc[0u] = 0u;
+
+  // 1) StampMissingTimescales.
+  svpp::ir::StampMissingTimescales(d);
+  EXPECT_TRUE(d.scopes[0].has_timescale);
+  EXPECT_EQ(d.scopes[0].timescale.unit_exp, -9);
+  EXPECT_EQ(d.scopes[1].timescale.unit_exp, -6);
+  EXPECT_TRUE(d.subprograms[0].has_timescale);
+  EXPECT_EQ(d.subprograms[0].timescale.unit_exp, -9);
+  EXPECT_EQ(d.subprograms[1].timescale.unit_exp, -6);
+
+  // 2) RescaleDesignTimescale guards & exact rescaling (1ns -> 1ps, factor 1000).
+  EXPECT_TRUE(svpp::ir::RescaleDesignTimescale(d, -9).has_value());
+  auto coarse_err = svpp::ir::RescaleDesignTimescale(d, -6);
+  ASSERT_FALSE(coarse_err.has_value());
+  EXPECT_EQ(coarse_err.error().code, ErrorCode::kInvalidOption);
+  auto huge_err = svpp::ir::RescaleDesignTimescale(d, -30);
+  ASSERT_FALSE(huge_err.has_value());
+  EXPECT_EQ(huge_err.error().code, ErrorCode::kInvalidOption);
+
+  ASSERT_TRUE(svpp::ir::RescaleDesignTimescale(d, -12).has_value());
+  EXPECT_EQ(d.timescale.precision_exp, -12);
+  EXPECT_EQ(d.clockings[0].input_skew, 2000u);
+  EXPECT_EQ(d.clockings[0].output_skew, 5000u);
+  EXPECT_EQ(d.clockings[0].input_skews.at("d"), 3000u);
+  EXPECT_EQ(d.clockings[0].output_skews.at("q"), 7000u);
+
+  const auto& blk_stmts = std::get<svpp::ir::BlockIrStmt>(d.processes[0].body->node).stmts;
+  const auto& a1 = std::get<svpp::ir::AssignIrStmt>(blk_stmts[0]->node);
+  EXPECT_EQ(std::get<svpp::ir::SignalLval>(a1.lhs.target).ClockingSkew(), 9000u);
+  EXPECT_EQ(std::get<svpp::ir::ObjFieldReadIrExpr>(a1.rhs->node).input_skew, 4000u);
+  const auto& a2 = std::get<svpp::ir::AssignIrStmt>(blk_stmts[1]->node);
+  EXPECT_EQ(svpp::ir::GetBoxedIf<svpp::ir::ObjFieldLval>(a2.lhs.target)->clocking_skew,
+            std::numeric_limits<uint64_t>::max());
+
+  EXPECT_DOUBLE_EQ(d.gls.udp_instances[0].unit_to_precision_scale, 1500.0);
+  EXPECT_DOUBLE_EQ(d.gls.specify_paths[0].unit_to_precision_scale, 2500.0);
+  EXPECT_DOUBLE_EQ(d.gls.timing_checks[0].unit_to_precision_scale, 3500.0);
+  EXPECT_DOUBLE_EQ(d.gate_switch.switches[0].unit_to_precision_scale, 4500.0);
+  EXPECT_DOUBLE_EQ(d.gate_switch.net_meta[0].unit_to_precision_scale, 5500.0);
+  EXPECT_DOUBLE_EQ(d.gate_switch.driver_meta[0].unit_to_precision_scale, 6500.0);
+
+  // 3) RemapSimDesignIds: verify all offsets, template slot guard, side maps & path reprefix.
+  svpp::ir::IdRelocationTable reloc;
+  reloc.file_offset = 5u;
+  reloc.scope_offset = 10u;
+  reloc.signal_offset = 20u;
+  reloc.array_offset = 30u;
+  reloc.net_offset = 40u;
+  reloc.process_offset = 50u;
+  reloc.template_offset = 60u;
+  reloc.subprogram_offset = 70u;
+  reloc.class_offset = 80u;
+  reloc.enum_offset = 90u;
+  reloc.covergroup_offset = 100u;
+  reloc.clocking_offset = 110u;
+  reloc.assertion_offset = 120u;
+  reloc.udp_def_offset = 130u;
+  reloc.old_root_prefix = "dut";
+  reloc.new_root_prefix = "tb.u_dut";
+
+  svpp::ir::RemapSimDesignIds(d, reloc);
+  EXPECT_EQ(d.files[0].id, 6u);
+  EXPECT_EQ(d.signals[0].loc.file, 6u);
+  EXPECT_EQ(d.signals[1].loc.file, 0u);  // Unknown FileId 0 stays 0.
+  EXPECT_EQ(d.scopes[0].id, ScopeId(10));
+  EXPECT_FALSE(d.scopes[0].parent.IsValid());  // Invalid stays Invalid.
+  EXPECT_EQ(d.scopes[0].full_path, "tb.u_dut");
+  EXPECT_EQ(d.scopes[1].full_path, "tb.u_dut.sub");
+  EXPECT_EQ(d.scopes[0].template_sig_table[0], SignalId(20));
+  EXPECT_EQ(d.scopes[0].template_arr_table[0], ArrayId(30));
+  EXPECT_EQ(d.signals[0].full_path, "tb.u_dut.sig0");
+  EXPECT_EQ(d.signals[1].full_path, "my_pkg::pvar");  // pkg::* excluded from reprefix.
+  EXPECT_EQ(d.subprograms[0].full_path, "tb.u_dut.fn0");
+  EXPECT_EQ(d.subprograms[1].full_path, "my_pkg::fn1");
+  EXPECT_TRUE(d.signal_packed_dims.contains(20u));
+  ASSERT_TRUE(d.signal_unpacked_dims.contains(20u));
+  EXPECT_EQ(d.signal_unpacked_dims.at(20u)[0].key_class_id, svpp::ClassId(80));
+  EXPECT_EQ(d.signal_unpacked_dims.at(20u)[0].key_enum_id, 90u);
+  EXPECT_EQ(d.class_by_name.at("C"), svpp::ClassId(80));
+  EXPECT_EQ(d.covergroup_by_name.at("cg_t"), 100u);
+  EXPECT_EQ(d.gls.udp_def_by_name.at("u0"), 130u);
+  EXPECT_EQ(d.gls.udp_instances[0].inst_path, "tb.u_dut.u0");
+  EXPECT_EQ(d.gate_switch.net_meta_by_net.at(40u), 0u);
+  EXPECT_EQ(d.gate_switch.driver_meta_by_proc.at(50u), 0u);
+  EXPECT_EQ(d.gate_switch.driver_meta_by_key.at(
+                svpp::ir::GateSwitchIR::MakeDriverKey(NetId(40), DriverId(0))),
+            0u);
+
+  // Verify embedded FormatPrintInfo, clocking block_id, and sequence_monitor remapped.
+  const auto& rem_stmts = std::get<svpp::ir::BlockIrStmt>(d.processes[0].body->node).stmts;
+  const auto& rem_a1 = std::get<svpp::ir::AssignIrStmt>(rem_stmts[0]->node);
+  EXPECT_EQ(std::get<svpp::ir::SignalLval>(rem_a1.lhs.target).ClockingBlockId(), 110u);
+  EXPECT_EQ(rem_a1.rhs->format_print->enum_id, 90u);
+  EXPECT_EQ(rem_a1.rhs->format_print->array_id, ArrayId(30));
+  EXPECT_EQ(rem_a1.rhs->format_print->members[0].enum_id, 90u);
+  EXPECT_EQ(std::get<svpp::ir::EventWaitIrStmt>(rem_stmts[2]->node).sequence_monitor, 120u);
+
+  // CRITICAL: template-relative signal/array slots inside ProcessTemplate MUST stay unremapped!
+  const auto& t_asn = std::get<svpp::ir::AssignIrStmt>(d.process_templates[0].body->node);
+  EXPECT_EQ(std::get<svpp::ir::SignalLval>(t_asn.lhs.target).signal,
+            svpp::ir::MakeTemplateSignalSlot(0u));
+  EXPECT_EQ(std::get<svpp::ir::ArrayReadExpr>(t_asn.rhs->node).array,
+            svpp::ir::MakeTemplateArraySlot(0u));
+}
+
+// =============================================================================
+// 10. MSIE-Lite Primary + Overlay Linker (Single/Multi, Inout, XMR, Force, Bind)
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, LinkPrimaryAndOverlaySingleMultiInstanceInoutXmrAndBind) {
+  auto make_const = [](uint32_t w, uint64_t v) {
+    auto e = std::make_unique<svpp::ir::IrExpr>();
+    e->cached_width = w;
+    e->node = svpp::ir::ConstExpr{.value = Logic4::FromU64(w, v, false)};
+    return e;
+  };
+  auto make_str = [](std::string s) {
+    auto e = std::make_unique<svpp::ir::IrExpr>();
+    e->node = svpp::ir::StringConstExpr{.value = std::move(s)};
+    return e;
+  };
+  auto make_sig_rd = [](SignalId s, uint32_t w) {
+    auto e = std::make_unique<svpp::ir::IrExpr>();
+    e->cached_width = w;
+    e->node = svpp::ir::SignalReadExpr{.signal = s};
+    return e;
+  };
+  auto make_assign = [](SignalId dst, uint32_t w, svpp::ir::IrExprPtr rhs) {
+    svpp::ir::IrLvalue lv;
+    lv.width = w;
+    lv.four_state = true;
+    lv.target = svpp::ir::SignalLval{.signal = dst};
+    auto st = std::make_unique<svpp::ir::IrStmt>();
+    st->node = svpp::ir::AssignIrStmt{.non_blocking = false, .lhs = std::move(lv), .rhs = std::move(rhs)};
+    return st;
+  };
+  auto make_delay = [](uint64_t d) {
+    auto e = std::make_unique<svpp::ir::IrExpr>();
+    e->cached_width = 32u;
+    e->node = svpp::ir::ConstExpr{.value = Logic4::FromU64(32u, d, false)};
+    auto st = std::make_unique<svpp::ir::IrStmt>();
+    st->node = svpp::ir::DelayIrStmt{.delay = std::move(e), .body = nullptr};
+    return st;
+  };
+  auto make_sig = [](SignalId id, ScopeId sc, std::string name, std::string path, uint32_t w,
+                     uint64_t init, bool is_port = false, bool is_in = false, bool is_io = false) {
+    svpp::ir::SimSignal s;
+    s.id = id;
+    s.scope = sc;
+    s.name = std::move(name);
+    s.full_path = std::move(path);
+    s.width = w;
+    s.msb = static_cast<int32_t>(w - 1u);
+    s.is_port = is_port;
+    s.is_input_port = is_in;
+    s.is_inout = is_io;
+    s.init_val = Logic4::FromU64(w, init, false);
+    return s;
+  };
+
+  // Build synthetic Primary DUT `mini_dut` (timescale 1ns/1ns):
+  //   out_y = in_a + shared_pkg::bias + 1
+  //   io_bus (wor net) driven with 8'hA0 by Primary
+  //   secret_reg initialized via is_var_init to 8'h33
+  //   $unit::priv_val = 8'h77
+  auto build_primary = [&]() {
+    svpp::ir::SimDesign p;
+    p.timescale = {.unit_exp = -9, .precision_exp = -9};
+    svpp::ir::SimScope root;
+    root.id = ScopeId(0);
+    root.name = "mini_dut";
+    root.full_path = "mini_dut";
+    root.module_name = "mini_dut";
+    root.signals = {SignalId(0), SignalId(1), SignalId(2), SignalId(3)};
+    p.scopes.push_back(std::move(root));
+
+    p.signals.push_back(make_sig(SignalId(0), ScopeId(0), "in_a", "mini_dut.in_a", 8u, 0u, true, true));
+    p.signals.push_back(make_sig(SignalId(1), ScopeId(0), "out_y", "mini_dut.out_y", 8u, 0u, true));
+    auto io_s = make_sig(SignalId(2), ScopeId(0), "io_bus", "mini_dut.io_bus", 8u, 0u, true, false, true);
+    io_s.net_kind = NetKind::kWor;
+    io_s.backing_net = NetId(0);
+    p.signals.push_back(std::move(io_s));
+    p.signals.push_back(make_sig(SignalId(3), ScopeId(0), "secret_reg", "mini_dut.secret_reg", 8u, 0u));
+    p.signals.push_back(make_sig(SignalId(4), ScopeId::Invalid(), "bias", "shared_pkg::bias", 8u, 0u));
+    p.signals.push_back(make_sig(SignalId(5), ScopeId::Invalid(), "priv_val", "$unit::priv_val", 8u, 0x77u));
+
+    svpp::ir::SimNet io_net;
+    io_net.id = NetId(0);
+    io_net.signal = SignalId(2);
+    io_net.kind = NetKind::kWor;
+    io_net.width = 8u;
+    io_net.drivers.push_back(svpp::ir::NetDriverSlot{.id = DriverId(0), .bit_lsb = 0u, .width = 8u});
+    p.nets.push_back(std::move(io_net));
+
+    // P0 (behavioral): assign out_y = in_a + shared_pkg::bias + 8'd1
+    {
+      auto add1 = std::make_unique<svpp::ir::IrExpr>();
+      add1->node = svpp::ir::BinaryIrExpr{
+          .op = svpp::ir::IrBinaryOp::kAdd, .lhs = make_sig_rd(SignalId(0), 8u), .rhs = make_sig_rd(SignalId(4), 8u)};
+      auto add2 = std::make_unique<svpp::ir::IrExpr>();
+      add2->node = svpp::ir::BinaryIrExpr{
+          .op = svpp::ir::IrBinaryOp::kAdd, .lhs = std::move(add1), .rhs = make_const(8u, 1u)};
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(0);
+      pr.scope = ScopeId(0);
+      pr.kind = svpp::ir::SimProcessKind::kContinuousAssign;
+      pr.sensitivity = {{.signal = SignalId(0), .edge = svpp::ir::IrEdge::kLevel},
+                        {.signal = SignalId(4), .edge = svpp::ir::IrEdge::kLevel}};
+      pr.body = make_assign(SignalId(1), 8u, std::move(add2));
+      pr.read_signals = {SignalId(0), SignalId(4)};
+      pr.write_signals = {SignalId(1)};
+      p.processes.push_back(std::move(pr));
+    }
+    // P1 (behavioral): net-driving assign io_bus = 8'hA0
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(1);
+      pr.scope = ScopeId(0);
+      pr.kind = svpp::ir::SimProcessKind::kContinuousAssign;
+      pr.cont_rhs = make_const(8u, 0xA0u);
+      pr.cont_net_target = svpp::ir::NetDriverTarget{.net = NetId(0), .driver = DriverId(0), .width = 8u};
+      pr.write_signals = {SignalId(2)};
+      p.processes.push_back(std::move(pr));
+    }
+    // P2 (is_var_init inside DUT): secret_reg = 8'h33
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(2);
+      pr.scope = ScopeId(0);
+      pr.kind = svpp::ir::SimProcessKind::kInitial;
+      pr.is_var_init = true;
+      pr.body = make_assign(SignalId(3), 8u, make_const(8u, 0x33u));
+      pr.write_signals = {SignalId(3)};
+      p.processes.push_back(std::move(pr));
+    }
+    // P3 (duplicate pkg is_var_init — must be skipped when deduplicated against TB!):
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(3);
+      pr.scope = ScopeId::Invalid();
+      pr.kind = svpp::ir::SimProcessKind::kInitial;
+      pr.is_var_init = true;
+      pr.body = make_assign(SignalId(4), 8u, make_const(8u, 0xFFu));
+      pr.write_signals = {SignalId(4)};
+      p.processes.push_back(std::move(pr));
+    }
+    p.RebuildPathIndices();
+    return p;
+  };
+
+  const svpp::ir::SimDesign primary_dut = build_primary();
+
+  // --- Subcase A: Single instance with inout net merge, XMR, force/release, bind, pkg dedup ---
+  {
+    svpp::ir::SimDesign tb;
+    tb.timescale = {.unit_exp = -9, .precision_exp = -12};  // Finer than Primary (-9)!
+
+    svpp::ir::SimScope sc_tb{.id = ScopeId(0), .name = "tb_top", .full_path = "tb_top", .module_name = "tb_top"};
+    sc_tb.children = {ScopeId(1)};
+    sc_tb.signals = {SignalId(0), SignalId(1)};
+    svpp::ir::SimScope sc_stub{.id = ScopeId(1), .parent = ScopeId(0), .name = "u_dut",
+                               .full_path = "tb_top.u_dut", .module_name = "mini_dut"};
+    sc_stub.children = {ScopeId(2)};  // TB `bind` checker instance!
+    sc_stub.signals = {SignalId(2), SignalId(3), SignalId(4)};
+    sc_stub.signal_aliases = {0u};
+    svpp::ir::SimScope sc_bind{.id = ScopeId(2), .parent = ScopeId(1), .name = "u_chk",
+                               .full_path = "tb_top.u_dut.u_chk", .module_name = "dut_chk"};
+    sc_bind.signals = {SignalId(5)};
+    tb.scopes = {std::move(sc_tb), std::move(sc_stub), std::move(sc_bind)};
+
+    // Signals: 0=tb_in, 1=tb_bus(wor), 2=stub.in_a, 3=stub.out_y, 4=stub.secret_reg, 5=u_chk.obs,
+    //          6=shared_pkg::bias, 7=$unit::priv_val
+    tb.signals.push_back(make_sig(SignalId(0), ScopeId(0), "tb_in", "tb_top.tb_in", 8u, 0u));
+    auto tb_bus = make_sig(SignalId(1), ScopeId(0), "tb_bus", "tb_top.tb_bus", 8u, 0u);
+    tb_bus.net_kind = NetKind::kWor;
+    tb_bus.backing_net = NetId(0);
+    tb.signals.push_back(std::move(tb_bus));
+    tb.signals.push_back(make_sig(SignalId(2), ScopeId(1), "in_a", "tb_top.u_dut.in_a", 8u, 0u, true, true));
+    tb.signals.push_back(make_sig(SignalId(3), ScopeId(1), "out_y", "tb_top.u_dut.out_y", 8u, 0u, true));
+    tb.signals.push_back(make_sig(SignalId(4), ScopeId(1), "secret_reg", "tb_top.u_dut.secret_reg", 8u, 0u));
+    tb.signals.push_back(make_sig(SignalId(5), ScopeId(2), "obs", "tb_top.u_dut.u_chk.obs", 8u, 0u));
+    tb.signals.push_back(make_sig(SignalId(6), ScopeId::Invalid(), "bias", "shared_pkg::bias", 8u, 0u));
+    tb.signals.push_back(make_sig(SignalId(7), ScopeId::Invalid(), "priv_val", "$unit::priv_val", 8u, 0x22u));
+
+    tb.signal_aliases.push_back(svpp::ir::SimSignalAlias{
+        .scope = ScopeId(1), .name = "io_bus", .full_path = "tb_top.u_dut.io_bus",
+        .target = SignalId(1), .net_kind = NetKind::kWor, .is_port = true, .is_inout = true});
+
+    svpp::ir::SimNet tb_net{.id = NetId(0), .signal = SignalId(1), .kind = NetKind::kWor, .width = 8u};
+    tb_net.drivers.push_back(svpp::ir::NetDriverSlot{.id = DriverId(0), .bit_lsb = 0u, .width = 8u});
+    tb.nets.push_back(std::move(tb_net));
+
+    // P0: TB pkg var_init: shared_pkg::bias = 8'h10 (16)
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(0);
+      pr.scope = ScopeId::Invalid();
+      pr.kind = svpp::ir::SimProcessKind::kInitial;
+      pr.is_var_init = true;
+      pr.body = make_assign(SignalId(6), 8u, make_const(8u, 0x10u));
+      pr.write_signals = {SignalId(6)};
+      tb.processes.push_back(std::move(pr));
+    }
+    // P1: TB port assign stub.in_a = tb_in
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(1);
+      pr.scope = ScopeId(0);
+      pr.kind = svpp::ir::SimProcessKind::kContinuousAssign;
+      pr.sensitivity = {{.signal = SignalId(0), .edge = svpp::ir::IrEdge::kLevel}};
+      pr.body = make_assign(SignalId(2), 8u, make_sig_rd(SignalId(0), 8u));
+      pr.read_signals = {SignalId(0)};
+      pr.write_signals = {SignalId(2)};
+      tb.processes.push_back(std::move(pr));
+    }
+    // P2: TB net driver: tb_bus = 8'h05 (merges with Primary's 8'hA0 -> 8'hA5 on wor net)
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(2);
+      pr.scope = ScopeId(0);
+      pr.kind = svpp::ir::SimProcessKind::kContinuousAssign;
+      pr.cont_rhs = make_const(8u, 0x05u);
+      pr.cont_net_target = svpp::ir::NetDriverTarget{.net = NetId(0), .driver = DriverId(0), .width = 8u};
+      pr.write_signals = {SignalId(1)};
+      tb.processes.push_back(std::move(pr));
+    }
+    // P3: Bind checker continuous assign: u_chk.obs = stub.out_y
+    {
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(3);
+      pr.scope = ScopeId(2);
+      pr.kind = svpp::ir::SimProcessKind::kContinuousAssign;
+      pr.sensitivity = {{.signal = SignalId(3), .edge = svpp::ir::IrEdge::kLevel}};
+      pr.body = make_assign(SignalId(5), 8u, make_sig_rd(SignalId(3), 8u));
+      pr.read_signals = {SignalId(3)};
+      pr.write_signals = {SignalId(5)};
+      tb.processes.push_back(std::move(pr));
+    }
+    // P4: TB initial sequence driving tb_in, checking XMR/bind/inout, forcing & releasing secret_reg.
+    {
+      svpp::ir::BlockIrStmt blk;
+      blk.stmts.push_back(make_assign(SignalId(0), 8u, make_const(8u, 4u)));
+      blk.stmts.push_back(make_delay(1u));
+      {
+        auto disp = std::make_unique<svpp::ir::IrStmt>();
+        svpp::ir::DisplayIrStmt dstmt{.kind = svpp::ir::DisplayKind::kDisplay};
+        dstmt.args.push_back(make_str("A=%0d,OBS=%0d,BUS=%02x,XMR=%02x,UNIT=%02x"));
+        dstmt.args.push_back(make_sig_rd(SignalId(3), 8u));
+        dstmt.args.push_back(make_sig_rd(SignalId(5), 8u));
+        dstmt.args.push_back(make_sig_rd(SignalId(1), 8u));
+        dstmt.args.push_back(make_sig_rd(SignalId(4), 8u));
+        dstmt.args.push_back(make_sig_rd(SignalId(7), 8u));
+        disp->node = std::move(dstmt);
+        blk.stmts.push_back(std::move(disp));
+      }
+      {
+        auto frc = std::make_unique<svpp::ir::IrStmt>();
+        frc->node = svpp::ir::ForceReleaseIrStmt{
+            .kind = svpp::ir::ForceReleaseIrStmt::Kind::kForce,
+            .signal = SignalId(4),
+            .rhs = make_const(8u, 0xEEu)};
+        blk.stmts.push_back(std::move(frc));
+      }
+      blk.stmts.push_back(make_delay(1u));
+      {
+        auto disp = std::make_unique<svpp::ir::IrStmt>();
+        svpp::ir::DisplayIrStmt dstmt{.kind = svpp::ir::DisplayKind::kDisplay};
+        dstmt.args.push_back(make_str("FRC=%02x"));
+        dstmt.args.push_back(make_sig_rd(SignalId(4), 8u));
+        disp->node = std::move(dstmt);
+        blk.stmts.push_back(std::move(disp));
+      }
+      {
+        auto rel = std::make_unique<svpp::ir::IrStmt>();
+        rel->node = svpp::ir::ForceReleaseIrStmt{
+            .kind = svpp::ir::ForceReleaseIrStmt::Kind::kRelease, .signal = SignalId(4)};
+        blk.stmts.push_back(std::move(rel));
+      }
+      auto fin = std::make_unique<svpp::ir::IrStmt>();
+      fin->node = svpp::ir::FinishIrStmt{};
+      blk.stmts.push_back(std::move(fin));
+      auto body = std::make_unique<svpp::ir::IrStmt>();
+      body->node = std::move(blk);
+
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(4);
+      pr.scope = ScopeId(0);
+      pr.kind = svpp::ir::SimProcessKind::kInitial;
+      pr.body = std::move(body);
+      tb.processes.push_back(std::move(pr));
+    }
+    tb.RebuildPathIndices();
+
+    auto linked = svpp::ir::LinkPrimaryAndOverlay(
+        primary_dut, std::move(tb), svpp::ir::LinkSplitOptions{.primary_top_module = "mini_dut"});
+    ASSERT_TRUE(linked.has_value()) << linked.error().Format();
+    EXPECT_EQ(linked->mounted_instances, 1u);
+    EXPECT_GE(linked->remapped_signals, 4u);
+    EXPECT_EQ(linked->merged_inout_nets, 1u);
+    EXPECT_GE(linked->deduped_pkg_syms, 1u);
+    EXPECT_EQ(linked->design.timescale.precision_exp, -12);
+
+    // Verify `$unit` isolation and `bind` reparenting.
+    EXPECT_TRUE(linked->design.FindSignal("$unit::priv_val").has_value());
+    EXPECT_TRUE(linked->design.FindSignal("$unit_primary::priv_val").has_value());
+    EXPECT_NE(*linked->design.FindSignal("$unit::priv_val"),
+              *linked->design.FindSignal("$unit_primary::priv_val"));
+    const auto mounted_dut_sc = linked->design.FindScope("tb_top.u_dut");
+    const auto bind_chk_sc = linked->design.FindScope("tb_top.u_dut.u_chk");
+    ASSERT_TRUE(mounted_dut_sc.has_value());
+    ASSERT_TRUE(bind_chk_sc.has_value());
+    EXPECT_EQ(linked->design.scopes[bind_chk_sc->Index()].parent, *mounted_dut_sc);
+
+    // Verify all `is_var_init` processes precede behavioral processes.
+    bool saw_behavioral = false;
+    for (const auto& pr : linked->design.processes) {
+      if (!pr.is_var_init) {
+        saw_behavioral = true;
+      } else {
+        EXPECT_FALSE(saw_behavioral) << "is_var_init process appeared after behavioral process";
+      }
+    }
+
+    // End-to-end simulation in Kernel!
+    const auto sim_res = RunDesign(linked->design);
+    EXPECT_NE(sim_res.stdout_text.find("A=21,OBS=21,BUS=a5,XMR=33,UNIT=22"), std::string::npos)
+        << sim_res.stdout_text;
+    EXPECT_NE(sim_res.stdout_text.find("FRC=ee"), std::string::npos) << sim_res.stdout_text;
+  }
+
+  // --- Subcase B: Multi-instance mounting (2 independent instances `u_dut0` & `u_dut1`) ---
+  {
+    svpp::ir::SimDesign tb;
+    tb.timescale = {.unit_exp = -9, .precision_exp = -9};
+    svpp::ir::SimScope sc_tb{.id = ScopeId(0), .name = "tb_top", .full_path = "tb_top", .module_name = "tb_top"};
+    sc_tb.children = {ScopeId(1), ScopeId(2)};
+    svpp::ir::SimScope sc_d0{.id = ScopeId(1), .parent = ScopeId(0), .name = "u_dut0",
+                             .full_path = "tb_top.u_dut0", .module_name = "mini_dut"};
+    sc_d0.signals = {SignalId(0), SignalId(1), SignalId(5)};
+    svpp::ir::SimScope sc_d1{.id = ScopeId(2), .parent = ScopeId(0), .name = "u_dut1",
+                             .full_path = "tb_top.u_dut1", .module_name = "mini_dut"};
+    sc_d1.signals = {SignalId(2), SignalId(3), SignalId(6)};
+    tb.scopes = {std::move(sc_tb), std::move(sc_d0), std::move(sc_d1)};
+
+    tb.signals.push_back(make_sig(SignalId(0), ScopeId(1), "in_a", "tb_top.u_dut0.in_a", 8u, 0u, true, true));
+    tb.signals.push_back(make_sig(SignalId(1), ScopeId(1), "out_y", "tb_top.u_dut0.out_y", 8u, 0u, true));
+    tb.signals.push_back(make_sig(SignalId(2), ScopeId(2), "in_a", "tb_top.u_dut1.in_a", 8u, 0u, true, true));
+    tb.signals.push_back(make_sig(SignalId(3), ScopeId(2), "out_y", "tb_top.u_dut1.out_y", 8u, 0u, true));
+    tb.signals.push_back(make_sig(SignalId(4), ScopeId::Invalid(), "bias", "shared_pkg::bias", 8u, 0x10u));
+    tb.signals.push_back(make_sig(SignalId(5), ScopeId(1), "io_bus", "tb_top.u_dut0.io_bus", 8u, 0u, true, false, true));
+    tb.signals.push_back(make_sig(SignalId(6), ScopeId(2), "io_bus", "tb_top.u_dut1.io_bus", 8u, 0u, true, false, true));
+
+    svpp::ir::BlockIrStmt blk;
+    blk.stmts.push_back(make_assign(SignalId(0), 8u, make_const(8u, 1u)));
+    blk.stmts.push_back(make_assign(SignalId(2), 8u, make_const(8u, 2u)));
+    blk.stmts.push_back(make_delay(1u));
+    auto disp = std::make_unique<svpp::ir::IrStmt>();
+    svpp::ir::DisplayIrStmt dstmt{.kind = svpp::ir::DisplayKind::kDisplay};
+    dstmt.args.push_back(make_str("MULTI=%0d,%0d"));
+    dstmt.args.push_back(make_sig_rd(SignalId(1), 8u));
+    dstmt.args.push_back(make_sig_rd(SignalId(3), 8u));
+    disp->node = std::move(dstmt);
+    blk.stmts.push_back(std::move(disp));
+    auto fin = std::make_unique<svpp::ir::IrStmt>();
+    fin->node = svpp::ir::FinishIrStmt{};
+    blk.stmts.push_back(std::move(fin));
+    auto body = std::make_unique<svpp::ir::IrStmt>();
+    body->node = std::move(blk);
+    svpp::ir::SimProcess pr{.id = ProcessId(0), .scope = ScopeId(0), .kind = svpp::ir::SimProcessKind::kInitial,
+                            .body = std::move(body)};
+    tb.processes.push_back(std::move(pr));
+    tb.RebuildPathIndices();
+
+    auto linked = svpp::ir::LinkPrimaryAndOverlay(
+        primary_dut, std::move(tb), svpp::ir::LinkSplitOptions{.primary_top_module = "mini_dut"});
+    ASSERT_TRUE(linked.has_value()) << linked.error().Format();
+    EXPECT_EQ(linked->mounted_instances, 2u);
+    const auto sim_res = RunDesign(linked->design);
+    EXPECT_NE(sim_res.stdout_text.find("MULTI=18,19"), std::string::npos) << sim_res.stdout_text;
+  }
+
+  // --- Subcase C: Error handling (missing stub & incompatible package signal) ---
+  {
+    svpp::ir::SimDesign empty_tb;
+    auto err = svpp::ir::LinkPrimaryAndOverlay(
+        primary_dut, std::move(empty_tb), svpp::ir::LinkSplitOptions{.primary_top_module = "mini_dut"});
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error().code, ErrorCode::kInvalidOption);
+
+    svpp::ir::SimDesign bad_pkg_tb;
+    bad_pkg_tb.scopes.push_back(
+        svpp::ir::SimScope{.id = ScopeId(0), .name = "u", .full_path = "u", .module_name = "mini_dut"});
+    bad_pkg_tb.signals.push_back(
+        make_sig(SignalId(0), ScopeId::Invalid(), "bias", "shared_pkg::bias", 16u, 0u));
+    bad_pkg_tb.RebuildPathIndices();
+    auto err2 = svpp::ir::LinkPrimaryAndOverlay(
+        primary_dut, std::move(bad_pkg_tb), svpp::ir::LinkSplitOptions{.primary_top_module = "mini_dut"});
+    ASSERT_FALSE(err2.has_value());
+    EXPECT_EQ(err2.error().code, ErrorCode::kElaboration);
+  }
+}
+
+// =============================================================================
+// 11. Relocation of `kSeqTriggered` Monitor ID & `ConstraintExpr::loc`
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, RelocateSeqTriggeredAndConstraintExprLoc) {
+  svpp::ir::SimDesign d;
+  d.files.push_back(svpp::ir::SourceFileInfo{.id = 1u, .path = "dut.sv"});
+
+  // Process holding a `SysFuncKind::kSeqTriggered` expression with ConstExpr assertion_id = 3.
+  {
+    auto arg0 = std::make_unique<svpp::ir::IrExpr>();
+    arg0->cached_width = 32u;
+    arg0->node = svpp::ir::ConstExpr{.value = Logic4::FromU64(32u, 3u, false)};
+    auto sf = std::make_unique<svpp::ir::IrExpr>();
+    sf->cached_width = 1u;
+    svpp::ir::SysFuncIrExpr sfn;
+    sfn.kind = svpp::ir::SysFuncKind::kSeqTriggered;
+    sfn.args.push_back(std::move(arg0));
+    sf->node = std::move(sfn);
+
+    svpp::ir::IrLvalue lv;
+    lv.width = 1u;
+    lv.target = svpp::ir::LocalLval{.slot = 0u, .width = 1u};
+    auto asn = std::make_unique<svpp::ir::IrStmt>();
+    asn->node = svpp::ir::AssignIrStmt{.lhs = std::move(lv), .rhs = std::move(sf)};
+
+    svpp::ir::SimProcess pr;
+    pr.id = ProcessId(0);
+    pr.kind = svpp::ir::SimProcessKind::kInitial;
+    pr.body = std::move(asn);
+    d.processes.push_back(std::move(pr));
+  }
+
+  // ConstraintClassIR holding shared immutable ConstraintExpr DAG nodes with FileId = 1.
+  auto orig_leaf = std::make_shared<svpp::ir::ConstraintExpr>(svpp::ir::ConstraintExpr{
+      .node = svpp::ir::CVarRefExpr{.name = "x", .width = 8u, .is_signed = false},
+      .loc = svpp::SourceLoc{.file = 1u, .line = 20u, .column = 3u},
+  });
+  auto orig_rhs = std::make_shared<svpp::ir::ConstraintExpr>(svpp::ir::ConstraintExpr{
+      .node = svpp::ir::CConstExpr{.value = Logic4::FromU64(8u, 7u, false)},
+      .loc = svpp::SourceLoc{.file = 1u, .line = 20u, .column = 7u},
+  });
+  auto orig_bin = std::make_shared<svpp::ir::ConstraintExpr>(svpp::ir::ConstraintExpr{
+      .node = svpp::ir::CBinaryExpr{.op = svpp::ir::CBinaryOp::kLt, .lhs = orig_leaf, .rhs = orig_rhs},
+      .loc = svpp::SourceLoc{.file = 1u, .line = 20u, .column = 5u},
+  });
+  svpp::ir::ConstraintBlockIR blk;
+  blk.name = "c_bound";
+  blk.loc = svpp::SourceLoc{.file = 1u, .line = 19u, .column = 1u};
+  blk.items.push_back(svpp::ir::ConstraintItem{
+      .node = svpp::ir::ConstraintExprItem{.expr = orig_bin},
+      .loc = svpp::SourceLoc{.file = 1u, .line = 20u, .column = 3u},
+  });
+  svpp::ir::ConstraintClassIR cc;
+  cc.class_id = svpp::ClassId(0);
+  cc.name = "Pkt";
+  cc.constraints.push_back(std::move(blk));
+  d.constraint_classes.push_back(std::move(cc));
+
+  svpp::ir::IdRelocationTable reloc;
+  reloc.file_offset = 10u;
+  reloc.assertion_offset = 42u;
+  svpp::ir::RemapSimDesignIds(d, reloc);
+
+  // Verify kSeqTriggered assertion_id relocated from 3 -> 45.
+  const auto& asn = std::get<svpp::ir::AssignIrStmt>(d.processes[0].body->node);
+  const auto& sfn = std::get<svpp::ir::SysFuncIrExpr>(asn.rhs->node);
+  ASSERT_EQ(sfn.args.size(), 1u);
+  const auto* c_id = std::get_if<svpp::ir::ConstExpr>(&sfn.args[0]->node);
+  ASSERT_NE(c_id, nullptr);
+  EXPECT_EQ(c_id->value.ToU64(), std::optional<uint64_t>(45u));
+
+  // Verify ConstraintExpr::loc relocated (1 -> 11) without mutating shared original nodes.
+  const auto& rem_item =
+      std::get<svpp::ir::ConstraintExprItem>(d.constraint_classes[0].constraints[0].items[0].node);
+  ASSERT_NE(rem_item.expr, nullptr);
+  EXPECT_EQ(rem_item.expr->loc.file, 11u);
+  const auto& rem_bin = std::get<svpp::ir::CBinaryExpr>(rem_item.expr->node);
+  EXPECT_EQ(rem_bin.lhs->loc.file, 11u);
+  EXPECT_EQ(rem_bin.rhs->loc.file, 11u);
+  EXPECT_EQ(orig_bin->loc.file, 1u);
+  EXPECT_EQ(orig_leaf->loc.file, 1u);
+}
+
+// =============================================================================
+// 12. Linker: Global/Package/`$unit` Arrays, MergeNet resolution_fn, `$unit`
+//     Scope/Covergroup/DPI Export Isolation, and Fail-Closed Top Port / Param
+// =============================================================================
+
+TEST(SvppIrCacheGlsGateSwitchTest, LinkPrimaryAndOverlayArraysResolutionFnUnitIsolationAndFailClosed) {
+  auto make_sig = [](SignalId id, ScopeId sc, std::string name, std::string path, uint32_t w,
+                     bool is_port = false, bool is_in = false, bool is_io = false) {
+    svpp::ir::SimSignal s;
+    s.id = id;
+    s.scope = sc;
+    s.name = std::move(name);
+    s.full_path = std::move(path);
+    s.width = w;
+    s.msb = static_cast<int32_t>(w - 1u);
+    s.is_port = is_port;
+    s.is_input_port = is_in;
+    s.is_inout = is_io;
+    s.init_val = Logic4::Zero(w, false);
+    return s;
+  };
+  auto make_arr = [](ArrayId id, ScopeId sc, std::string name, std::string path, uint32_t ew,
+                     uint32_t cnt, uint64_t init_v) {
+    svpp::ir::SimArray a;
+    a.id = id;
+    a.scope = sc;
+    a.name = std::move(name);
+    a.full_path = std::move(path);
+    a.elem_width = ew;
+    a.elem_signed = false;
+    a.elem_four_state = true;
+    a.total_elems = cnt;
+    a.dims.push_back(svpp::ir::ArrayDimInfo{.left = 0, .right = static_cast<int32_t>(cnt - 1u), .count = cnt});
+    a.elem_init = Logic4::FromU64(ew, init_v, false);
+    return a;
+  };
+
+  // --- Subcase 1: Shared pkg:: array dedup + $unit:: array isolation + incompatible rejection ---
+  {
+    svpp::ir::SimDesign prim;
+    svpp::ir::SimScope root{.id = ScopeId(0), .name = "arr_dut", .full_path = "arr_dut", .module_name = "arr_dut"};
+    root.signals = {SignalId(0)};
+    root.arrays = {ArrayId(2)};
+    prim.scopes.push_back(std::move(root));
+    prim.signals.push_back(make_sig(SignalId(0), ScopeId(0), "p_out", "arr_dut.p_out", 8u, true));
+    // Array 0: shared_pkg::lut (global pkg), Array 1: $unit::priv_arr (global unit), Array 2: instance-local.
+    prim.arrays.push_back(make_arr(ArrayId(0), ScopeId::Invalid(), "lut", "shared_pkg::lut", 8u, 4u, 0x11u));
+    prim.arrays.push_back(make_arr(ArrayId(1), ScopeId::Invalid(), "priv_arr", "$unit::priv_arr", 8u, 2u, 0x22u));
+    prim.arrays.push_back(make_arr(ArrayId(2), ScopeId(0), "local_mem", "arr_dut.local_mem", 8u, 2u, 0x33u));
+
+    // Duplicate pkg array is_var_init (must be skipped when deduped against TB!).
+    {
+      auto alv = std::make_unique<svpp::ir::ArrayLval>();
+      alv->array = ArrayId(0);
+      auto idx0 = std::make_unique<svpp::ir::IrExpr>();
+      idx0->node = svpp::ir::ConstExpr{.value = Logic4::FromU64(32u, 0u, false)};
+      alv->indices.push_back(std::move(idx0));
+      svpp::ir::IrLvalue lv;
+      lv.width = 8u;
+      lv.target = std::move(alv);
+      auto val = std::make_unique<svpp::ir::IrExpr>();
+      val->node = svpp::ir::ConstExpr{.value = Logic4::FromU64(8u, 0xEEu, false)};
+      auto st = std::make_unique<svpp::ir::IrStmt>();
+      st->node = svpp::ir::AssignIrStmt{.lhs = std::move(lv), .rhs = std::move(val)};
+      svpp::ir::SimProcess pr;
+      pr.id = ProcessId(0);
+      pr.scope = ScopeId::Invalid();
+      pr.kind = svpp::ir::SimProcessKind::kInitial;
+      pr.is_var_init = true;
+      pr.body = std::move(st);
+      prim.processes.push_back(std::move(pr));
+    }
+    prim.RebuildPathIndices();
+
+    // Compatible TB with 2 instances + shared_pkg::lut + $unit::priv_arr.
+    svpp::ir::SimDesign tb;
+    svpp::ir::SimScope sc_tb{.id = ScopeId(0), .name = "tb", .full_path = "tb", .module_name = "tb"};
+    sc_tb.children = {ScopeId(1), ScopeId(2)};
+    svpp::ir::SimScope sc_d0{.id = ScopeId(1), .parent = ScopeId(0), .name = "u0", .full_path = "tb.u0", .module_name = "arr_dut"};
+    sc_d0.signals = {SignalId(0)};
+    svpp::ir::SimScope sc_d1{.id = ScopeId(2), .parent = ScopeId(0), .name = "u1", .full_path = "tb.u1", .module_name = "arr_dut"};
+    sc_d1.signals = {SignalId(1)};
+    tb.scopes = {std::move(sc_tb), std::move(sc_d0), std::move(sc_d1)};
+    tb.signals.push_back(make_sig(SignalId(0), ScopeId(1), "p_out", "tb.u0.p_out", 8u, true));
+    tb.signals.push_back(make_sig(SignalId(1), ScopeId(2), "p_out", "tb.u1.p_out", 8u, true));
+    tb.arrays.push_back(make_arr(ArrayId(0), ScopeId::Invalid(), "lut", "shared_pkg::lut", 8u, 4u, 0x99u));
+    tb.arrays.push_back(make_arr(ArrayId(1), ScopeId::Invalid(), "priv_arr", "$unit::priv_arr", 8u, 2u, 0x44u));
+    tb.RebuildPathIndices();
+
+    auto linked = svpp::ir::LinkPrimaryAndOverlay(
+        prim, std::move(tb), svpp::ir::LinkSplitOptions{.primary_top_module = "arr_dut"});
+    ASSERT_TRUE(linked.has_value()) << linked.error().Format();
+    EXPECT_EQ(linked->mounted_instances, 2u);
+    EXPECT_GE(linked->deduped_pkg_syms, 1u);
+    // Expected 5 dense arrays: TB shared_pkg::lut (0), TB $unit::priv_arr (1),
+    // Primary $unit_primary::priv_arr (2), tb.u0.local_mem (3), tb.u1.local_mem (4).
+    ASSERT_EQ(linked->design.arrays.size(), 5u);
+    for (uint32_t i = 0; i < 5u; ++i) {
+      EXPECT_EQ(linked->design.arrays[i].id, ArrayId(i));
+    }
+    EXPECT_EQ(linked->design.FindArray("shared_pkg::lut"), std::optional<ArrayId>(ArrayId(0)));
+    EXPECT_EQ(linked->design.FindArray("$unit::priv_arr"), std::optional<ArrayId>(ArrayId(1)));
+    EXPECT_EQ(linked->design.FindArray("$unit_primary::priv_arr"), std::optional<ArrayId>(ArrayId(2)));
+    EXPECT_TRUE(linked->design.FindArray("tb.u0.local_mem").has_value());
+    EXPECT_TRUE(linked->design.FindArray("tb.u1.local_mem").has_value());
+    EXPECT_NE(*linked->design.FindArray("tb.u0.local_mem"),
+              *linked->design.FindArray("tb.u1.local_mem"));
+    // Primary's duplicate pkg array is_var_init process must have been dropped.
+    EXPECT_TRUE(linked->design.processes.empty());
+
+    // Incompatible shared_pkg::lut (elem_width 16 != 8) must fail with kElaboration.
+    svpp::ir::SimDesign bad_tb;
+    svpp::ir::SimScope bsc{.id = ScopeId(0), .name = "u0", .full_path = "u0", .module_name = "arr_dut"};
+    bsc.signals = {SignalId(0)};
+    bad_tb.scopes.push_back(std::move(bsc));
+    bad_tb.signals.push_back(make_sig(SignalId(0), ScopeId(0), "p_out", "u0.p_out", 8u, true));
+    bad_tb.arrays.push_back(make_arr(ArrayId(0), ScopeId::Invalid(), "lut", "shared_pkg::lut", 16u, 4u, 0u));
+    bad_tb.RebuildPathIndices();
+    auto err = svpp::ir::LinkPrimaryAndOverlay(
+        prim, std::move(bad_tb), svpp::ir::LinkSplitOptions{.primary_top_module = "arr_dut"});
+    ASSERT_FALSE(err.has_value());
+    EXPECT_EQ(err.error().code, ErrorCode::kElaboration);
+  }
+
+  // --- Subcase 2: MergeNet remaps both global and instance-local `resolution_fn` ---
+  {
+    svpp::ir::SimDesign prim;
+    svpp::ir::SimScope root{.id = ScopeId(0), .name = "udn_dut", .full_path = "udn_dut", .module_name = "udn_dut"};
+    root.signals = {SignalId(0), SignalId(1)};
+    prim.scopes.push_back(std::move(root));
+    auto s_pkg_io = make_sig(SignalId(0), ScopeId(0), "io_pkg", "udn_dut.io_pkg", 8u, true, false, true);
+    s_pkg_io.net_kind = NetKind::kWire;
+    s_pkg_io.is_user_nettype = true;
+    s_pkg_io.backing_net = NetId(0);
+    auto s_loc_io = make_sig(SignalId(1), ScopeId(0), "io_loc", "udn_dut.io_loc", 8u, true, false, true);
+    s_loc_io.net_kind = NetKind::kWire;
+    s_loc_io.is_user_nettype = true;
+    s_loc_io.backing_net = NetId(1);
+    prim.signals.push_back(std::move(s_pkg_io));
+    prim.signals.push_back(std::move(s_loc_io));
+
+    // Primary subprogram 0 = package resolver; subprogram 1 = instance-local resolver.
+    prim.subprograms.push_back(svpp::ir::SimSubprogram{.id = 0u, .full_path = "udn_pkg::resolve_fn"});
+    prim.subprograms.push_back(svpp::ir::SimSubprogram{
+        .id = 1u, .full_path = "udn_dut.local_resolve", .owner_scope = ScopeId(0)});
+    prim.nets.push_back(svpp::ir::SimNet{
+        .id = NetId(0), .signal = SignalId(0), .kind = NetKind::kWire, .width = 8u, .resolution_fn = 0u});
+    prim.nets.push_back(svpp::ir::SimNet{
+        .id = NetId(1), .signal = SignalId(1), .kind = NetKind::kWire, .width = 8u, .resolution_fn = 1u});
+    prim.RebuildPathIndices();
+
+    svpp::ir::SimDesign tb;
+    svpp::ir::SimScope sc_tb{.id = ScopeId(0), .name = "tb", .full_path = "tb", .module_name = "tb"};
+    sc_tb.children = {ScopeId(1)};
+    sc_tb.signals = {SignalId(0), SignalId(1)};
+    svpp::ir::SimScope sc_st{.id = ScopeId(1), .parent = ScopeId(0), .name = "u_udn",
+                             .full_path = "tb.u_udn", .module_name = "udn_dut"};
+    sc_st.signal_aliases = {0u, 1u};
+    tb.scopes = {std::move(sc_tb), std::move(sc_st)};
+
+    // TB already has 2 unrelated subprograms (0, 1) so primary subprograms shift to 2 and 3!
+    tb.subprograms.push_back(svpp::ir::SimSubprogram{.id = 0u, .full_path = "tb.helper0"});
+    tb.subprograms.push_back(svpp::ir::SimSubprogram{.id = 1u, .full_path = "tb.helper1"});
+
+    auto tb_w0 = make_sig(SignalId(0), ScopeId(0), "w_pkg", "tb.w_pkg", 8u);
+    tb_w0.net_kind = NetKind::kWire;
+    tb_w0.backing_net = NetId(0);
+    auto tb_w1 = make_sig(SignalId(1), ScopeId(0), "w_loc", "tb.w_loc", 8u);
+    tb_w1.net_kind = NetKind::kWire;
+    tb_w1.backing_net = NetId(1);
+    tb.signals.push_back(std::move(tb_w0));
+    tb.signals.push_back(std::move(tb_w1));
+    tb.signal_aliases.push_back(svpp::ir::SimSignalAlias{
+        .scope = ScopeId(1), .name = "io_pkg", .full_path = "tb.u_udn.io_pkg",
+        .target = SignalId(0), .net_kind = NetKind::kWire, .is_port = true, .is_inout = true});
+    tb.signal_aliases.push_back(svpp::ir::SimSignalAlias{
+        .scope = ScopeId(1), .name = "io_loc", .full_path = "tb.u_udn.io_loc",
+        .target = SignalId(1), .net_kind = NetKind::kWire, .is_port = true, .is_inout = true});
+    tb.nets.push_back(svpp::ir::SimNet{.id = NetId(0), .signal = SignalId(0), .kind = NetKind::kWire, .width = 8u});
+    tb.nets.push_back(svpp::ir::SimNet{.id = NetId(1), .signal = SignalId(1), .kind = NetKind::kWire, .width = 8u});
+    tb.RebuildPathIndices();
+
+    auto linked = svpp::ir::LinkPrimaryAndOverlay(
+        prim, std::move(tb), svpp::ir::LinkSplitOptions{.primary_top_module = "udn_dut"});
+    ASSERT_TRUE(linked.has_value()) << linked.error().Format();
+    EXPECT_EQ(linked->merged_inout_nets, 2u);
+    ASSERT_TRUE(linked->design.nets[0].resolution_fn.has_value());
+    ASSERT_TRUE(linked->design.nets[1].resolution_fn.has_value());
+    EXPECT_EQ(*linked->design.nets[0].resolution_fn, 2u);
+    EXPECT_EQ(*linked->design.nets[1].resolution_fn, 3u);
+    EXPECT_EQ(linked->design.subprograms[*linked->design.nets[0].resolution_fn].full_path,
+              "udn_pkg::resolve_fn");
+    EXPECT_EQ(linked->design.subprograms[*linked->design.nets[1].resolution_fn].full_path,
+              "tb.u_udn.local_resolve");
+  }
+
+  // --- Subcase 3: -mfcu `$unit` scope & covergroup isolation + global/inst `SimDpiExport` ---
+  {
+    svpp::ir::SimDesign prim;
+    svpp::ir::SimScope sc_u{.id = ScopeId(0), .name = "$unit", .full_path = "$unit"};
+    svpp::ir::SimScope sc_d{.id = ScopeId(1), .name = "dpi_dut", .full_path = "dpi_dut", .module_name = "dpi_dut"};
+    sc_d.signals = {SignalId(0)};
+    prim.scopes = {std::move(sc_u), std::move(sc_d)};
+    prim.signals.push_back(make_sig(SignalId(0), ScopeId(1), "p", "dpi_dut.p", 8u, true));
+    prim.covergroups.push_back(svpp::ir::SimCovergroup{
+        .id = 0u, .name = "$unit::unit_cg", .owner_scope = ScopeId(0)});
+    prim.covergroup_by_name["$unit::unit_cg"] = 0u;
+    prim.subprograms.push_back(svpp::ir::SimSubprogram{
+        .id = 0u, .full_path = "shared_pkg::shared_sv_fn", .owner_scope = ScopeId::Invalid()});
+    prim.subprograms.push_back(svpp::ir::SimSubprogram{
+        .id = 1u, .full_path = "prim_pkg::pkg_sv_fn", .owner_scope = ScopeId::Invalid()});
+    prim.subprograms.push_back(svpp::ir::SimSubprogram{
+        .id = 2u, .full_path = "dpi_dut.inst_sv_fn", .owner_scope = ScopeId(1)});
+    prim.dpi_exports.push_back(svpp::ir::SimDpiExport{
+        .c_name = "shared_c_fn", .sv_name = "shared_sv_fn", .subprogram_id = 0u, .scope = ScopeId::Invalid()});
+    prim.dpi_exports.push_back(svpp::ir::SimDpiExport{
+        .c_name = "pkg_c_fn", .sv_name = "pkg_sv_fn", .subprogram_id = 1u, .scope = ScopeId::Invalid()});
+    prim.dpi_exports.push_back(svpp::ir::SimDpiExport{
+        .c_name = "inst_c_fn", .sv_name = "inst_sv_fn", .subprogram_id = 2u, .scope = ScopeId(1)});
+    prim.RebuildPathIndices();
+
+    svpp::ir::SimDesign tb;
+    svpp::ir::SimScope tb_u{.id = ScopeId(0), .name = "$unit", .full_path = "$unit"};
+    svpp::ir::SimScope tb_top{.id = ScopeId(1), .name = "tb", .full_path = "tb", .module_name = "tb"};
+    tb_top.children = {ScopeId(2), ScopeId(3)};
+    svpp::ir::SimScope tb_d0{.id = ScopeId(2), .parent = ScopeId(1), .name = "u0",
+                             .full_path = "tb.u0", .module_name = "dpi_dut"};
+    tb_d0.signals = {SignalId(0)};
+    svpp::ir::SimScope tb_d1{.id = ScopeId(3), .parent = ScopeId(1), .name = "u1",
+                             .full_path = "tb.u1", .module_name = "dpi_dut"};
+    tb_d1.signals = {SignalId(1)};
+    tb.scopes = {std::move(tb_u), std::move(tb_top), std::move(tb_d0), std::move(tb_d1)};
+    tb.signals.push_back(make_sig(SignalId(0), ScopeId(2), "p", "tb.u0.p", 8u, true));
+    tb.signals.push_back(make_sig(SignalId(1), ScopeId(3), "p", "tb.u1.p", 8u, true));
+    tb.covergroups.push_back(svpp::ir::SimCovergroup{
+        .id = 0u, .name = "$unit::unit_cg", .owner_scope = ScopeId(0)});
+    tb.covergroup_by_name["$unit::unit_cg"] = 0u;
+    tb.subprograms.push_back(svpp::ir::SimSubprogram{
+        .id = 0u, .full_path = "shared_pkg::shared_sv_fn", .owner_scope = ScopeId::Invalid()});
+    tb.dpi_exports.push_back(svpp::ir::SimDpiExport{
+        .c_name = "shared_c_fn", .sv_name = "shared_sv_fn", .subprogram_id = 0u, .scope = ScopeId::Invalid()});
+    tb.RebuildPathIndices();
+
+    auto linked = svpp::ir::LinkPrimaryAndOverlay(
+        prim, std::move(tb), svpp::ir::LinkSplitOptions{.primary_top_module = "dpi_dut"});
+    ASSERT_TRUE(linked.has_value()) << linked.error().Format();
+    EXPECT_EQ(linked->mounted_instances, 2u);
+
+    // `$unit` scope & covergroup must be isolated, not merged/deduplicated.
+    const auto tb_unit_sc = linked->design.FindScope("$unit");
+    const auto prim_unit_sc = linked->design.FindScope("$unit_primary");
+    ASSERT_TRUE(tb_unit_sc.has_value());
+    ASSERT_TRUE(prim_unit_sc.has_value());
+    EXPECT_NE(*tb_unit_sc, *prim_unit_sc);
+    EXPECT_EQ(linked->design.scopes[prim_unit_sc->Index()].name, "$unit_primary");
+    ASSERT_TRUE(linked->design.covergroup_by_name.contains("$unit::unit_cg"));
+    ASSERT_TRUE(linked->design.covergroup_by_name.contains("$unit_primary::unit_cg"));
+    const uint32_t tb_cg_id = linked->design.covergroup_by_name.at("$unit::unit_cg");
+    const uint32_t prim_cg_id = linked->design.covergroup_by_name.at("$unit_primary::unit_cg");
+    EXPECT_NE(tb_cg_id, prim_cg_id);
+    EXPECT_EQ(linked->design.covergroups[prim_cg_id].owner_scope, *prim_unit_sc);
+
+    // Global DPI exports emitted once (shared deduped, primary-only emitted once);
+    // instance-local DPI export emitted once per mounted instance (2 total).
+    uint32_t shared_cnt = 0u, pkg_cnt = 0u, inst_cnt = 0u;
+    std::vector<ScopeId> inst_export_scopes;
+    for (const auto& ex : linked->design.dpi_exports) {
+      if (ex.c_name == "shared_c_fn") ++shared_cnt;
+      else if (ex.c_name == "pkg_c_fn") ++pkg_cnt;
+      else if (ex.c_name == "inst_c_fn") {
+        ++inst_cnt;
+        inst_export_scopes.push_back(ex.scope);
+      }
+    }
+    EXPECT_EQ(shared_cnt, 1u);
+    EXPECT_EQ(pkg_cnt, 1u);
+    EXPECT_EQ(inst_cnt, 2u);
+    ASSERT_EQ(inst_export_scopes.size(), 2u);
+    EXPECT_NE(inst_export_scopes[0], inst_export_scopes[1]);
+  }
+
+  // --- Subcase 4: Fail-closed on unmatched top-level port & primary_resolved_params mismatch ---
+  {
+    svpp::ir::SimDesign prim;
+    svpp::ir::SimScope root{.id = ScopeId(0), .name = "p_dut", .full_path = "p_dut", .module_name = "p_dut"};
+    root.signals = {SignalId(0), SignalId(1)};
+    prim.scopes.push_back(std::move(root));
+    prim.signals.push_back(make_sig(SignalId(0), ScopeId(0), "clk", "p_dut.clk", 1u, true, true));
+    prim.signals.push_back(make_sig(SignalId(1), ScopeId(0), "io_miss", "p_dut.io_miss", 8u, true, false, true));
+    prim.RebuildPathIndices();
+
+    // Stub omits `io_miss` (simulating a dropped/unmatched sliced inout port).
+    svpp::ir::SimDesign tb_miss;
+    svpp::ir::SimScope sc_st{.id = ScopeId(0), .name = "u_p", .full_path = "u_p", .module_name = "p_dut"};
+    sc_st.signals = {SignalId(0)};
+    tb_miss.scopes.push_back(std::move(sc_st));
+    tb_miss.signals.push_back(make_sig(SignalId(0), ScopeId(0), "clk", "u_p.clk", 1u, true, true));
+    tb_miss.RebuildPathIndices();
+
+    auto err_port = svpp::ir::LinkPrimaryAndOverlay(
+        prim, std::move(tb_miss), svpp::ir::LinkSplitOptions{.primary_top_module = "p_dut"});
+    ASSERT_FALSE(err_port.has_value());
+    EXPECT_EQ(err_port.error().code, ErrorCode::kElaboration);
+    EXPECT_NE(err_port.error().message.find("io_miss"), std::string::npos)
+        << err_port.error().message;
+
+    // Stub matches all ports, but `primary_resolved_params` detects parameter override mismatch
+    // even when `primary_dut` root scope has no `localparams`.
+    auto make_param_tb = [&](int32_t width_val) {
+      svpp::ir::SimDesign tb;
+      svpp::ir::SimScope st{.id = ScopeId(0), .name = "u_p", .full_path = "u_p", .module_name = "p_dut"};
+      st.signals = {SignalId(0), SignalId(1)};
+      st.localparams.emplace_back("WIDTH", Logic4::FromU64(32u, static_cast<uint64_t>(width_val), true));
+      tb.scopes.push_back(std::move(st));
+      tb.signals.push_back(make_sig(SignalId(0), ScopeId(0), "clk", "u_p.clk", 1u, true, true));
+      tb.signals.push_back(make_sig(SignalId(1), ScopeId(0), "io_miss", "u_p.io_miss", 8u, true, false, true));
+      tb.RebuildPathIndices();
+      return tb;
+    };
+
+    svpp::ir::LinkSplitOptions opts_param;
+    opts_param.primary_top_module = "p_dut";
+    opts_param.primary_resolved_params["WIDTH"] = "8";
+    auto err_param = svpp::ir::LinkPrimaryAndOverlay(prim, make_param_tb(16), opts_param);
+    ASSERT_FALSE(err_param.has_value());
+    EXPECT_EQ(err_param.error().code, ErrorCode::kElaboration);
+    EXPECT_NE(err_param.error().message.find("WIDTH"), std::string::npos)
+        << err_param.error().message;
+
+    auto ok_param = svpp::ir::LinkPrimaryAndOverlay(prim, make_param_tb(8), opts_param);
+    ASSERT_TRUE(ok_param.has_value()) << ok_param.error().Format();
+  }
+
+  // --- Subcase 5: Mixed is_var_init splitting + bare-name $unit class & class-owned covergroup ---
+  {
+    svpp::ir::SimDesign prim;
+    svpp::ir::SimScope root{.id = ScopeId(0), .name = "mix_dut", .full_path = "mix_dut", .module_name = "mix_dut"};
+    root.signals = {SignalId(0)};
+    prim.scopes.push_back(std::move(root));
+    prim.signals.push_back(make_sig(SignalId(0), ScopeId(0), "a", "mix_dut.a", 8u, true, true));
+    prim.signals.push_back(make_sig(SignalId(1), ScopeId::Invalid(), "g", "shared_pkg::g", 8u));
+    prim.arrays.push_back(svpp::ir::SimArray{
+        .id = ArrayId(0), .scope = ScopeId::Invalid(), .name = "u_arr",
+        .full_path = "$unit::u_arr", .elem_width = 8u, .dims = {{.left = 0, .right = 1}},
+        .total_elems = 2u});
+    // Single combined is_var_init on primary_root_id writing deduped pkg scalar + $unit array + inst sig.
+    svpp::ir::BlockIrStmt blk;
+    blk.stmts.push_back(std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{
+        .node = svpp::ir::AssignIrStmt{
+            .non_blocking = false,
+            .lhs = svpp::ir::IrLvalue{.target = svpp::ir::SignalLval{.signal = SignalId(1)}, .width = 8u},
+            .rhs = std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+                .node = svpp::ir::ConstExpr{.value = Logic4::FromU64(8u, 0x11u)}})},
+    }));
+    blk.stmts.push_back(std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{
+        .node = svpp::ir::AssignIrStmt{
+            .non_blocking = false,
+            .lhs = svpp::ir::IrLvalue{
+                .target = std::make_unique<svpp::ir::ArrayLval>(svpp::ir::ArrayLval{
+                    .array = ArrayId(0),
+                    .indices = []() {
+                      std::vector<svpp::ir::IrExprPtr> v;
+                      v.push_back(std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+                          .node = svpp::ir::ConstExpr{.value = Logic4::FromU64(32u, 0u)}}));
+                      return v;
+                    }()}),
+                .width = 8u},
+            .rhs = std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+                .node = svpp::ir::ConstExpr{.value = Logic4::FromU64(8u, 0x22u)}})},
+    }));
+    blk.stmts.push_back(std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{
+        .node = svpp::ir::AssignIrStmt{
+            .non_blocking = false,
+            .lhs = svpp::ir::IrLvalue{.target = svpp::ir::SignalLval{.signal = SignalId(0)}, .width = 8u},
+            .rhs = std::make_unique<svpp::ir::IrExpr>(svpp::ir::IrExpr{
+                .node = svpp::ir::ConstExpr{.value = Logic4::FromU64(8u, 0x33u)}})},
+    }));
+    prim.processes.push_back(svpp::ir::SimProcess{
+        .id = ProcessId(0),
+        .scope = ScopeId(0),
+        .kind = svpp::ir::SimProcessKind::kInitial,
+        .is_var_init = true,
+        .body = std::make_unique<svpp::ir::IrStmt>(svpp::ir::IrStmt{.node = std::move(blk)}),
+        .write_signals = {SignalId(1), SignalId(0)},
+    });
+    // Bare-name $unit class (keyed in class_by_name as "$unit::helper") + class-owned bare covergroup.
+    prim.classes.push_back(svpp::ir::SimClassDef{.id = sv::ClassId(0), .name = "helper"});
+    prim.class_by_name["helper"] = sv::ClassId(0);
+    prim.class_by_name["$unit::helper"] = sv::ClassId(0);
+    prim.covergroups.push_back(svpp::ir::SimCovergroup{
+        .id = 0u, .name = "cg", .owner_scope = ScopeId::Invalid(), .owner_class = sv::ClassId(0)});
+    prim.covergroup_by_name["cg"] = 0u;
+    prim.RebuildPathIndices();
+
+    svpp::ir::SimDesign tb;
+    svpp::ir::SimScope sc_tb{.id = ScopeId(0), .name = "tb", .full_path = "tb", .module_name = "tb"};
+    sc_tb.children = {ScopeId(1), ScopeId(2)};
+    svpp::ir::SimScope sc_u0{.id = ScopeId(1), .parent = ScopeId(0), .name = "u0", .full_path = "tb.u0", .module_name = "mix_dut"};
+    sc_u0.signals = {SignalId(0)};
+    svpp::ir::SimScope sc_u1{.id = ScopeId(2), .parent = ScopeId(0), .name = "u1", .full_path = "tb.u1", .module_name = "mix_dut"};
+    sc_u1.signals = {SignalId(1)};
+    tb.scopes.push_back(std::move(sc_tb));
+    tb.scopes.push_back(std::move(sc_u0));
+    tb.scopes.push_back(std::move(sc_u1));
+    tb.signals.push_back(make_sig(SignalId(0), ScopeId(1), "a", "tb.u0.a", 8u, true, true));
+    tb.signals.push_back(make_sig(SignalId(1), ScopeId(2), "a", "tb.u1.a", 8u, true, true));
+    tb.signals.push_back(make_sig(SignalId(2), ScopeId::Invalid(), "g", "shared_pkg::g", 8u));
+    tb.classes.push_back(svpp::ir::SimClassDef{.id = sv::ClassId(0), .name = "helper"});
+    tb.class_by_name["helper"] = sv::ClassId(0);
+    tb.class_by_name["$unit::helper"] = sv::ClassId(0);
+    tb.covergroups.push_back(svpp::ir::SimCovergroup{
+        .id = 0u, .name = "cg", .owner_scope = ScopeId::Invalid(), .owner_class = sv::ClassId(0)});
+    tb.covergroup_by_name["cg"] = 0u;
+    tb.RebuildPathIndices();
+
+    auto linked = svpp::ir::LinkPrimaryAndOverlay(
+        prim, std::move(tb), svpp::ir::LinkSplitOptions{.primary_top_module = "mix_dut"});
+    ASSERT_TRUE(linked.has_value()) << linked.error().Format();
+    // Both $unit classes and their class-owned covergroups must remain distinct (no collision).
+    EXPECT_EQ(linked->design.classes.size(), 2u);
+    EXPECT_EQ(linked->design.covergroups.size(), 2u);
+    // Deduped pkg scalar init dropped; $unit array init hoisted ONCE; inst init runs per instance (2x).
+    uint32_t unit_arr_inits = 0u, pkg_sig_inits = 0u, inst_sig_inits = 0u;
+    const auto pkg_sid = linked->design.FindSignal("shared_pkg::g");
+    const auto unit_aid = linked->design.FindArray("$unit_primary::u_arr");
+    ASSERT_TRUE(pkg_sid.has_value());
+    ASSERT_TRUE(unit_aid.has_value());
+    for (const auto& proc : linked->design.processes) {
+      if (!proc.is_var_init || !proc.body) continue;
+      if (const auto* b = std::get_if<svpp::ir::BlockIrStmt>(&proc.body->node)) {
+        for (const auto& st : b->stmts) {
+          if (const auto* a = std::get_if<svpp::ir::AssignIrStmt>(&st->node)) {
+            if (const auto* sl = std::get_if<svpp::ir::SignalLval>(&a->lhs.target)) {
+              if (sl->signal == *pkg_sid) ++pkg_sig_inits;
+              else ++inst_sig_inits;
+            } else if (const auto* al = std::get_if<std::unique_ptr<svpp::ir::ArrayLval>>(&a->lhs.target)) {
+              if (*al && (*al)->array == *unit_aid) ++unit_arr_inits;
+            }
+          }
+        }
+      }
+    }
+    EXPECT_EQ(pkg_sig_inits, 0u);
+    EXPECT_EQ(unit_arr_inits, 1u);
+    EXPECT_EQ(inst_sig_inits, 2u);
   }
 }
 

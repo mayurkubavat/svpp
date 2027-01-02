@@ -781,6 +781,9 @@ void Lowerer::PreScanPortCollapse() {
     return;
   }
   ResolvePortCollapseXmrs(elab_, port_collapse_);
+  if (href_manifest_ != nullptr && !href_manifest_->Empty()) {
+    ApplyHrefManifestToPortCollapse(elab_, *href_manifest_, port_collapse_);
+  }
 }
 
 }  // namespace svpp::frontend::detail
