@@ -656,5 +656,202 @@ TEST(CasStoreTest, PrimarySnapshotManifestRoundTripAndCorruption) {
   EXPECT_FALSE(store.PutPrimarySnapshotManifest(primary_key, bad_fb).has_value());
 }
 
+std::vector<uint8_t> BuildSampleIrPartitionManifestBytes(const Blake3Digest& part_key,
+                                                         const Blake3Digest& ir_blob_key) {
+  flatbuffers::FlatBufferBuilder fbb(1024);
+
+  std::vector<flatbuffers::Offset<PartitionParamFb>> params;
+  params.push_back(CreatePartitionParamFbDirect(fbb, "W", "32'd16", /*is_type=*/false));
+  params.push_back(CreatePartitionParamFbDirect(fbb, "ELEM_T", "logic [7:0]", /*is_type=*/true));
+
+  const std::vector<int32_t> port_udims = {0, 7};
+  std::vector<flatbuffers::Offset<PartitionPortFb>> ports;
+  ports.push_back(CreatePartitionPortFbDirect(fbb, "clk", /*dir=*/0u, /*width=*/1u,
+                                              /*is_signed=*/false, /*four_state=*/true,
+                                              /*is_net=*/true, /*net_kind=*/1u,
+                                              /*packed_msb=*/0, /*packed_lsb=*/0, nullptr));
+  ports.push_back(CreatePartitionPortFbDirect(fbb, "bus_io", /*dir=*/2u, /*width=*/16u,
+                                              /*is_signed=*/false, /*four_state=*/true,
+                                              /*is_net=*/true, /*net_kind=*/3u,
+                                              /*packed_msb=*/15, /*packed_lsb=*/0, &port_udims));
+
+  std::vector<flatbuffers::Offset<PartitionPkgImportFb>> pkg_imports;
+  pkg_imports.push_back(CreatePartitionPkgImportFbDirect(
+      fbb, "tile_pkg", /*interface_hash_lo=*/0xAAAABBBBCCCCDDDDULL,
+      /*interface_hash_hi=*/0x1111222233334444ULL, "pkg-src-hash-01",
+      /*used_in_const_eval=*/true));
+
+  std::vector<flatbuffers::Offset<PartitionChildDepFb>> child_deps;
+  child_deps.push_back(CreatePartitionChildDepFbDirect(
+      fbb, "leaf_alu", "work", "leaf-src-hash-02", /*interface_hash_lo=*/0x5555666677778888ULL,
+      /*interface_hash_hi=*/0x99990000AAAABBBBULL, /*is_nested_partition_stub=*/true));
+
+  std::vector<flatbuffers::Offset<PartitionHrefRuleFb>> href_rules;
+  href_rules.push_back(CreatePartitionHrefRuleFbDirect(
+      fbb, "u_alu.acc", static_cast<uint8_t>(HrefPerm::Read | HrefPerm::Force)));
+
+  const std::vector<int32_t> arr_dims = {0, 3, 0, 7};
+  std::vector<flatbuffers::Offset<PartitionExportSignalFb>> export_signals;
+  export_signals.push_back(CreatePartitionExportSignalFbDirect(
+      fbb, "u_alu.acc", /*width=*/16u, /*is_signed=*/false, /*four_state=*/true,
+      /*is_net=*/false, /*net_kind=*/0u, /*is_array=*/false, /*array_elem_count=*/0u,
+      /*array_low=*/0, /*array_high=*/0, nullptr));
+  export_signals.push_back(CreatePartitionExportSignalFbDirect(
+      fbb, "u_alu.rf", /*width=*/32u, /*is_signed=*/false, /*four_state=*/true,
+      /*is_net=*/false, /*net_kind=*/0u, /*is_array=*/true, /*array_elem_count=*/32u,
+      /*array_low=*/0, /*array_high=*/31, &arr_dims));
+
+  std::vector<flatbuffers::Offset<PartitionExportScopeFb>> export_scopes;
+  export_scopes.push_back(
+      CreatePartitionExportScopeFbDirect(fbb, "u_alu", "leaf_alu", /*is_interface=*/false));
+
+  const std::string part_hex = part_key.ToHex();
+  const std::string blob_hex = ir_blob_key.ToHex();
+
+  const auto root = CreateIrPartitionManifestDirect(
+      fbb, "svpp.ir_partition/1", "tile", "work", part_hex.c_str(), blob_hex.c_str(),
+      "tile-src-hash-00", /*ir_layout_fingerprint=*/0xCAFEBABE12345678ULL,
+      /*ir_schema_version=*/19u, /*unit_exp=*/-9, /*precision_exp=*/-12,
+      /*has_non_delay_one_step=*/false, /*has_process_templates=*/true,
+      /*eligibility_flags=*/0x3u, &params, &ports, &pkg_imports, &child_deps, &href_rules,
+      &export_signals, &export_scopes);
+  FinishIrPartitionManifestBuffer(fbb, root);
+
+  const uint8_t* ptr = fbb.GetBufferPointer();
+  return std::vector<uint8_t>(ptr, ptr + fbb.GetSize());
+}
+
+TEST(CasStoreTest, IrPartitionManifestPersistenceAndCorruption) {
+  ScopedTempDir tmp("svpp_ir_part_test");
+  CasStore store(tmp.Path());
+
+  const std::string raw_ir_str = "svpp-ir-partition-blob-payload-fedcba9876543210-tile-tile";
+  const std::span<const uint8_t> raw_ir(reinterpret_cast<const uint8_t*>(raw_ir_str.data()),
+                                        raw_ir_str.size());
+  const Blake3Digest ir_blob_key = Blake3Stream::HashBytes(raw_ir);
+  const Blake3Digest part_key = Blake3Stream::HashBytes("ir-partition-tile-w16-v1");
+  const std::vector<uint8_t> fb_bytes =
+      BuildSampleIrPartitionManifestBytes(part_key, ir_blob_key);
+
+  // Cache miss before store.
+  const auto miss_manifest = store.LoadIrPartitionManifest(part_key);
+  ASSERT_TRUE(miss_manifest.has_value());
+  EXPECT_FALSE(miss_manifest->has_value());
+  const auto miss_blob = store.LoadIrPartitionIrBlob(ir_blob_key);
+  ASSERT_TRUE(miss_blob.has_value());
+  EXPECT_FALSE(miss_blob->has_value());
+
+  // Store and reload manifest + compressed IR blob.
+  ASSERT_TRUE(store.PutIrPartitionManifest(part_key, fb_bytes).has_value());
+  ASSERT_TRUE(store.PutIrPartitionIrBlob(ir_blob_key, raw_ir, /*zstd_level=*/3).has_value());
+
+  const auto loaded = store.LoadIrPartitionManifest(part_key);
+  ASSERT_TRUE(loaded.has_value());
+  ASSERT_TRUE(loaded->has_value());
+  ASSERT_NE((*loaded)->Root(), nullptr);
+  const IrPartitionManifest* root = (*loaded)->Root();
+  EXPECT_EQ(root->schema_tag()->str(), "svpp.ir_partition/1");
+  EXPECT_EQ(root->module_name()->str(), "tile");
+  EXPECT_EQ(root->library()->str(), "work");
+  EXPECT_EQ(root->partition_key_hex()->str(), part_key.ToHex());
+  EXPECT_EQ(root->ir_blob_key_hex()->str(), ir_blob_key.ToHex());
+  EXPECT_EQ(root->module_source_hash()->str(), "tile-src-hash-00");
+  EXPECT_EQ(root->ir_layout_fingerprint(), 0xCAFEBABE12345678ULL);
+  EXPECT_EQ(root->ir_schema_version(), 19u);
+  EXPECT_EQ(root->unit_exp(), -9);
+  EXPECT_EQ(root->precision_exp(), -12);
+  EXPECT_FALSE(root->has_non_delay_one_step());
+  EXPECT_TRUE(root->has_process_templates());
+  EXPECT_EQ(root->eligibility_flags(), 0x3u);
+
+  ASSERT_NE(root->resolved_params(), nullptr);
+  ASSERT_EQ(root->resolved_params()->size(), 2u);
+  EXPECT_EQ(root->resolved_params()->Get(0)->name()->str(), "W");
+  EXPECT_EQ(root->resolved_params()->Get(0)->value_text()->str(), "32'd16");
+  EXPECT_TRUE(root->resolved_params()->Get(1)->is_type());
+
+  ASSERT_NE(root->ports(), nullptr);
+  ASSERT_EQ(root->ports()->size(), 2u);
+  EXPECT_EQ(root->ports()->Get(1)->name()->str(), "bus_io");
+  EXPECT_EQ(root->ports()->Get(1)->width(), 16u);
+  ASSERT_NE(root->ports()->Get(1)->unpacked_dims(), nullptr);
+  ASSERT_EQ(root->ports()->Get(1)->unpacked_dims()->size(), 2u);
+  EXPECT_EQ(root->ports()->Get(1)->unpacked_dims()->Get(1), 7);
+
+  ASSERT_NE(root->pkg_imports(), nullptr);
+  ASSERT_EQ(root->pkg_imports()->size(), 1u);
+  EXPECT_EQ(root->pkg_imports()->Get(0)->package_name()->str(), "tile_pkg");
+  EXPECT_EQ(root->pkg_imports()->Get(0)->interface_hash_lo(), 0xAAAABBBBCCCCDDDDULL);
+  EXPECT_EQ(root->pkg_imports()->Get(0)->interface_hash_hi(), 0x1111222233334444ULL);
+  EXPECT_EQ(root->pkg_imports()->Get(0)->source_hash()->str(), "pkg-src-hash-01");
+  EXPECT_TRUE(root->pkg_imports()->Get(0)->used_in_const_eval());
+
+  ASSERT_NE(root->child_deps(), nullptr);
+  ASSERT_EQ(root->child_deps()->size(), 1u);
+  EXPECT_EQ(root->child_deps()->Get(0)->unit_name()->str(), "leaf_alu");
+  EXPECT_EQ(root->child_deps()->Get(0)->library()->str(), "work");
+  EXPECT_EQ(root->child_deps()->Get(0)->source_hash()->str(), "leaf-src-hash-02");
+  EXPECT_EQ(root->child_deps()->Get(0)->interface_hash_lo(), 0x5555666677778888ULL);
+  EXPECT_EQ(root->child_deps()->Get(0)->interface_hash_hi(), 0x99990000AAAABBBBULL);
+  EXPECT_TRUE(root->child_deps()->Get(0)->is_nested_partition_stub());
+
+  ASSERT_NE(root->href_rules(), nullptr);
+  ASSERT_EQ(root->href_rules()->size(), 1u);
+  EXPECT_EQ(root->href_rules()->Get(0)->path_pattern()->str(), "u_alu.acc");
+
+  ASSERT_NE(root->export_signals(), nullptr);
+  ASSERT_EQ(root->export_signals()->size(), 2u);
+  ASSERT_NE(root->export_signals()->Get(1)->array_dims(), nullptr);
+  ASSERT_EQ(root->export_signals()->Get(1)->array_dims()->size(), 4u);
+  EXPECT_EQ(root->export_signals()->Get(1)->array_dims()->Get(3), 7);
+
+  ASSERT_NE(root->export_scopes(), nullptr);
+  ASSERT_EQ(root->export_scopes()->size(), 1u);
+  EXPECT_EQ(root->export_scopes()->Get(0)->rel_path()->str(), "u_alu");
+  EXPECT_EQ(root->export_scopes()->Get(0)->module_name()->str(), "leaf_alu");
+
+  const auto loaded_ir = store.LoadIrPartitionIrBlob(ir_blob_key);
+  ASSERT_TRUE(loaded_ir.has_value());
+  ASSERT_TRUE(loaded_ir->has_value());
+  EXPECT_EQ(
+      std::string_view(reinterpret_cast<const char*>((*loaded_ir)->data()), (*loaded_ir)->size()),
+      raw_ir_str);
+
+  // Single-byte corruption of on-disk manifest is rejected cleanly via BLAKE3 envelope.
+  const std::filesystem::path part_path = store.EntryPath("ir_part", part_key, "fbs");
+  std::vector<uint8_t> on_disk_manifest = WrapFlatBufferEnvelope(fb_bytes);
+  on_disk_manifest[kFlatBufferEnvelopeBytes + 4u] ^= 0x01u;
+  {
+    std::ofstream bad_out(part_path, std::ios::binary | std::ios::trunc);
+    bad_out.write(reinterpret_cast<const char*>(on_disk_manifest.data()),
+                  static_cast<std::streamsize>(on_disk_manifest.size()));
+  }
+  const auto corrupt_manifest = store.LoadIrPartitionManifest(part_key);
+  ASSERT_TRUE(corrupt_manifest.has_value());
+  EXPECT_FALSE(corrupt_manifest->has_value());
+
+  // Single-byte corruption of on-disk compressed IR blob is rejected cleanly via Zstd checksum.
+  const std::filesystem::path blob_path = store.EntryPath("ir_part_blob", ir_blob_key, "zst");
+  {
+    std::ifstream in(blob_path, std::ios::binary);
+    std::vector<uint8_t> zst_bytes((std::istreambuf_iterator<char>(in)),
+                                   std::istreambuf_iterator<char>());
+    ASSERT_FALSE(zst_bytes.empty());
+    zst_bytes.back() ^= 0x01u;
+    std::ofstream bad_blob(blob_path, std::ios::binary | std::ios::trunc);
+    bad_blob.write(reinterpret_cast<const char*>(zst_bytes.data()),
+                   static_cast<std::streamsize>(zst_bytes.size()));
+  }
+  const auto corrupt_blob = store.LoadIrPartitionIrBlob(ir_blob_key);
+  ASSERT_TRUE(corrupt_blob.has_value());
+  EXPECT_FALSE(corrupt_blob->has_value());
+
+  // Corrupt raw FlatBuffer fails PutIrPartitionManifest validation.
+  std::vector<uint8_t> bad_fb = fb_bytes;
+  bad_fb[0] ^= 0xFFu;
+  bad_fb[1] ^= 0xFFu;
+  EXPECT_FALSE(store.PutIrPartitionManifest(part_key, bad_fb).has_value());
+}
+
 }  // namespace
 }  // namespace svpp::cache

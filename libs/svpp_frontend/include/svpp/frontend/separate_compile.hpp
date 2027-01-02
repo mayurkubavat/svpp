@@ -189,6 +189,11 @@ struct ElabCacheStats {
   uint32_t unit_cas_misses = 0;                     ///< Binary `.svdb` v3 unit CAS misses during elab.
   uint32_t sema_cache_hits = 0;                     ///< `sv::sema::PartitionedElabCache` hits.
   uint32_t sema_cache_misses = 0;                   ///< `sv::sema::PartitionedElabCache` misses.
+  uint32_t ir_partition_hits = 0;                   ///< Per-module binary IR CAS partition hits.
+  uint32_t ir_partition_misses = 0;                 ///< Per-module binary IR CAS partition misses.
+  uint32_t ir_partition_fallbacks = 0;              ///< Partitioned elab fallbacks to monolithic.
+  uint32_t ir_partition_mounted_instances = 0;      ///< Total stub instances mounted from CAS.
+  uint64_t ir_partition_link_us = 0;                ///< Pure-IR partition link wall time (us).
   uint64_t elab_wall_us = 0;                        ///< Wall-clock elaboration duration (us).
   std::vector<std::string> hit_partitions;          ///< Instance paths that hit the cache.
   std::vector<std::string> missed_partitions;       ///< Instance paths newly elaborated.
@@ -288,6 +293,10 @@ struct ElaborateSnapshotOptions {
   DiagnosticBag* diagnostics_out = nullptr;
   /// Optional output receiving source buffers for diagnostic snippet rendering.
   std::shared_ptr<lang::SourceManager>* sources_out = nullptr;
+  /// Enable per-module binary IR partition caching and pure-IR linking during elaboration.
+  bool enable_ir_partitions = true;
+  /// Worker concurrency limit for partition lowering and linking (`0` = auto, `1` = serial).
+  uint32_t max_partition_jobs = 0;
 };
 
 /// @brief Result of Step 2 (`ElaborateFromLibraries`) and Step 3 (`LoadElaboratedSnapshot`).
@@ -303,6 +312,7 @@ struct ElaboratedSnapshot {
   std::string top_module;                                        ///< Primary elaborated top name.
   std::vector<std::string> top_modules;                          ///< All elaborated top names.
   uint64_t design_hash = 0;                                      ///< `ComputeSimDesignHash` value.
+  bool ir_partitioned = false;  ///< True when elaborated via per-module binary IR partition linking.
   std::vector<std::string> library_search_order;                 ///< Effective `-L` search order.
   std::unordered_map<std::string, std::string> unit_provenance;  ///< `unit_name -> library`.
   std::vector<PartitionFingerprint> partitions;                  ///< Bottom-up partition digests.

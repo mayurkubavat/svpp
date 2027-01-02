@@ -374,7 +374,8 @@ class Lowerer {
           bool preserve_port_signals = false,
           std::unordered_set<std::string> protected_modules = {},
           const HrefManifest* href_manifest = nullptr,
-          const std::unordered_set<std::string>* stub_port_preserve_modules = nullptr)
+          const std::unordered_set<std::string>* stub_port_preserve_modules = nullptr,
+          bool force_single_instance_templates = false)
       : sources_(sources),
         elab_(elab),
         diags_(diags),
@@ -382,7 +383,8 @@ class Lowerer {
         preserve_port_signals_(preserve_port_signals),
         protected_modules_(std::move(protected_modules)),
         href_manifest_(href_manifest),
-        stub_port_preserve_modules_(stub_port_preserve_modules) {}
+        stub_port_preserve_modules_(stub_port_preserve_modules),
+        force_single_instance_templates_(force_single_instance_templates) {}
 
   /// Executes the full 6-pass lowering pipeline and returns the immutable simulation IR.
   Result<ir::SimDesign> Run(std::span<const lang::ModuleItem> unit_items = {},
@@ -1794,6 +1796,7 @@ class Lowerer {
   std::unordered_set<std::string> protected_modules_;
   const HrefManifest* href_manifest_ = nullptr;
   const std::unordered_set<std::string>* stub_port_preserve_modules_ = nullptr;
+  bool force_single_instance_templates_ = false;
   PortCollapseAnalysis port_collapse_;
   mutable const lang::GenerateContext* active_gen_ctx_ = nullptr;
   mutable std::optional<size_t> active_gen_scope_;

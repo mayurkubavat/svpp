@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_hvl_expr_codec.cpp — HVL/CRV IrExpr, IrLvalue & %p Codec
+// svpp_ir/src/ir_cache_hvl_expr_codec.cpp — HVL/CRV IrExpr, IrLvalue & %p Codec
 // =============================================================================
 
 /// @file ir_cache_hvl_expr_codec.cpp
@@ -13,7 +13,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -727,4 +727,4 @@ Result<ir::IrExprPtr> ReadHvlExpr(BinReader& r, ir::IrExprPtr e, uint8_t tag) {
   return e;
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

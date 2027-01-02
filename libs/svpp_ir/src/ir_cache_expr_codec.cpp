@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_expr_codec.cpp — IrExpr & IrLvalue Binary Codec
+// svpp_ir/src/ir_cache_expr_codec.cpp — IrExpr & IrLvalue Binary Codec
 // =============================================================================
 
 /// @file ir_cache_expr_codec.cpp
@@ -13,7 +13,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -631,4 +631,4 @@ Result<ir::IrExprPtr> ReadExpr(BinReader& r) {
   return e;
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

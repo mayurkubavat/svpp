@@ -189,8 +189,9 @@ bool Lowerer::IsScopeTemplateEligible(size_t sidx) const noexcept {
       }
     }
   }
+  const uint32_t min_instances = force_single_instance_templates_ ? 1u : 2u;
   if (const auto cit = canonical_body_counts_.find(ctx.elab->canonical_body.get());
-      cit == canonical_body_counts_.end() || cit->second < 2u) {
+      cit == canonical_body_counts_.end() || cit->second < min_instances) {
     return false;
   }
   const lang::ElaboratedInstance& elab = *ctx.elab;

@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_internal.hpp — Private Binary Codec for SimDesign Cache
+// svpp_ir/src/ir_cache_internal.hpp — Private Binary Codec for SimDesign Cache
 // =============================================================================
 
 /// @file ir_cache_internal.hpp
@@ -11,7 +11,6 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
-#include <filesystem>
 #include <memory>
 #include <optional>
 #include <span>
@@ -22,16 +21,16 @@
 
 #include "svpp/base/error.hpp"
 #include "svpp/base/logic4.hpp"
+#include "svpp/ir/codec.hpp"
 #include "svpp/ir/design.hpp"
-#include "svpp/sim/ir_cache_codegen.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 inline constexpr size_t kMaxCacheElements = 32'000'000u;
 inline constexpr uint32_t kMaxCacheDepth = 4096u;
 inline constexpr uint32_t kMaxLogic4Words = 1'048'576u;  ///< 33,554,432-bit wide vector cap.
-using svpp::sim::kMaxHvlKind;
-using svpp::sim::kMaxSysFuncKind;
+using svpp::ir::kMaxHvlKind;
+using svpp::ir::kMaxSysFuncKind;
 inline constexpr uint8_t kMaxHvlKindRaw = static_cast<uint8_t>(kMaxHvlKind);
 
 struct BinWriter {
@@ -404,8 +403,6 @@ Result<ir::ProcessTemplate> ReadProcessTemplate(BinReader& r);
 Status WriteProcess(BinWriter& w, const ir::SimProcess& p);
 Result<ir::SimProcess> ReadProcess(BinReader& r);
 Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d);
-Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const uint8_t> header,
-                              std::span<const uint8_t> payload);
 
 // Signal, Local, Enum, Class & Clocking codecs (`ir_cache_crv_class_codec.cpp`)
 using SharedStructFields = std::shared_ptr<const std::vector<ir::StructFieldInfo>>;
@@ -444,4 +441,4 @@ Status WriteGateSwitch(BinWriter& w, const ir::GateSwitchIR& gs);
 Result<ir::GateSwitchIR> ReadGateSwitch(BinReader& r);
 Status ValidateDeserializedGlsAndGateSwitch(const ir::SimDesign& d);
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

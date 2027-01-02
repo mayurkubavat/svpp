@@ -30,134 +30,16 @@ namespace svpp::ir {
 
 namespace {
 
-template <class T> void AppendMove(std::vector<T>& dst, std::vector<T>& src) {
-  dst.reserve(dst.size() + src.size());
-  for (T& x : src) dst.push_back(std::move(x));
-}
-template <class T> void SpliceStrong(std::vector<T>& dst, std::vector<T>& src) { for (T& x : src) dst[x.id.Index()] = std::move(x); }
-template <class T> void SpliceU32(std::vector<T>& dst, std::vector<T>& src) { for (T& x : src) dst[x.id] = std::move(x); }
-[[nodiscard]] std::unexpected<Error> ElabErr(std::string msg) { return std::unexpected(Error::Make(ErrorCode::kElaboration, std::move(msg))); }
-[[nodiscard]] bool IsUnitPath(std::string_view p) noexcept {
-  return p.starts_with("$unit::") || (p.starts_with("__svpp_sfcu_unit_") && p.find("::") != std::string_view::npos);
-}
-[[nodiscard]] bool IsUnitScopePath(std::string_view p) noexcept {
-  return p == "$unit" || p.starts_with("$unit.") || IsUnitPath(p) || p.starts_with("__svpp_sfcu_unit_");
-}
-[[nodiscard]] bool IsPkgPath(std::string_view p) noexcept { return p.find("::") != std::string_view::npos && !IsUnitPath(p); }
+using namespace reloc_detail;
+
 [[nodiscard]] std::string RenameUnitPrimary(std::string_view p) {
-  return p.starts_with("$unit::") ? ("$unit_primary::" + std::string(p.substr(7u))) : ("$unit_primary_" + std::string(p));
+  return RenameUnitWithPrefix(p, "$unit_primary");
 }
 [[nodiscard]] std::string RenameUnitScopePath(std::string_view p) {
-  if (p == "$unit") return "$unit_primary";
-  if (p.starts_with("$unit.")) return "$unit_primary" + std::string(p.substr(5u));
-  return RenameUnitPrimary(p);
+  return RenameUnitScopePathWithPrefix(p, "$unit_primary");
 }
 [[nodiscard]] std::string RenameUnitItem(std::string_view p) {
-  return (IsUnitPath(p) || p.starts_with("$unit.")) ? RenameUnitScopePath(p) : ("$unit_primary::" + std::string(p));
-}
-[[nodiscard]] std::optional<std::string_view> RelPath(std::string_view full, std::string_view root) noexcept {
-  if (full == root) return std::string_view{};
-  if (full.size() > root.size() && full.starts_with(root) && full[root.size()] == '.') return full.substr(root.size() + 1u);
-  return std::nullopt;
-}
-[[nodiscard]] NetKind MergeNetKind(NetKind a, NetKind b) noexcept {
-  if (a == NetKind::kSupply0 || b == NetKind::kSupply0) return NetKind::kSupply0;
-  if (a == NetKind::kSupply1 || b == NetKind::kSupply1) return NetKind::kSupply1;
-  return (a == NetKind::kVar || a == NetKind::kWire) ? ((b == NetKind::kVar) ? a : b) : a;
-}
-[[nodiscard]] bool SameArrayDims(const std::vector<ArrayDimInfo>& a, const std::vector<ArrayDimInfo>& b) noexcept {
-  if (a.size() != b.size()) return false;
-  for (size_t i = 0; i < a.size(); ++i)
-    if (a[i].left != b[i].left || a[i].right != b[i].right || a[i].count != b[i].count) return false;
-  return true;
-}
-[[nodiscard]] bool ParamTextMatches(std::string_view expected, const Logic4& actual) {
-  const auto u32 = (actual.IsKnown() && actual.IsSigned() && actual.Width() == 32u) ? actual.ToU64() : std::nullopt;
-  if (expected == actual.FormatCompactSv() || (u32 && expected == std::to_string(static_cast<int32_t>(*u32)))) return true;
-  if (!actual.IsKnown()) return false;
-  const auto u = actual.ToU64();
-  if (!u.has_value()) return false;
-  if (expected == std::to_string(*u)) return true;
-  if (actual.IsSigned() && actual.Width() >= 1u && actual.Width() <= 64u) {
-    const uint64_t sign_bit = uint64_t{1} << (actual.Width() - 1u);
-    const uint64_t mask = (actual.Width() == 64u) ? ~uint64_t{0} : ((uint64_t{1} << actual.Width()) - 1u);
-    const uint64_t raw = *u & mask;
-    if (expected == std::to_string(static_cast<int64_t>((raw & sign_bit) ? (raw | ~mask) : raw))) return true;
-  }
-  return false;
-}
-[[nodiscard]] bool StmtTargetsOnly(const IrStmt* st, const std::unordered_set<uint32_t>& sigs,
-                                   const std::unordered_set<uint32_t>& arrs) noexcept {
-  if (!st) return false;
-  bool saw = false, all_ok = true;
-  auto check = [&](auto&& self, const IrStmt* s) -> void {
-    if (!s || !all_ok) return;
-    if (const auto* blk = std::get_if<BlockIrStmt>(&s->node)) {
-      for (const IrStmtPtr& sub : blk->stmts) self(self, sub.get());
-    } else if (const auto* fr = std::get_if<ForIrStmt>(&s->node)) {
-      self(self, fr->body.get());
-    } else if (const auto* asn = std::get_if<AssignIrStmt>(&s->node)) {
-      saw = true;
-      if (const auto* sl = std::get_if<SignalLval>(&asn->lhs.target)) {
-        if (!sl->signal.IsValid() || !sigs.contains(sl->signal.raw)) all_ok = false;
-      } else if (const auto* al = std::get_if<std::unique_ptr<ArrayLval>>(&asn->lhs.target)) {
-        if (!(*al) || !(*al)->array.IsValid() || !arrs.contains((*al)->array.raw)) all_ok = false;
-      } else if (const auto* arl = std::get_if<ArrayRefLval>(&asn->lhs.target)) {
-        if (!arl->array.IsValid() || !arrs.contains(arl->array.raw)) all_ok = false;
-      } else if (const auto* hl = std::get_if<std::unique_ptr<HvlIndexLval>>(&asn->lhs.target)) {
-        if (!(*hl) || !(*hl)->handle_sig.IsValid() || !sigs.contains((*hl)->handle_sig.raw)) all_ok = false;
-      } else { all_ok = false; }
-    } else if (!std::holds_alternative<NopStmt>(s->node)) {
-      all_ok = false;
-    }
-  };
-  check(check, st);
-  return saw && all_ok;
-}
-void CollectStmtWriteSignals(const IrStmt* st, std::vector<SignalId>& out) {
-  if (!st) return;
-  if (const auto* blk = std::get_if<BlockIrStmt>(&st->node)) {
-    for (const IrStmtPtr& sub : blk->stmts) CollectStmtWriteSignals(sub.get(), out);
-  } else if (const auto* fr = std::get_if<ForIrStmt>(&st->node)) {
-    CollectStmtWriteSignals(fr->body.get(), out);
-  } else if (const auto* asn = std::get_if<AssignIrStmt>(&st->node)) {
-    if (const auto* sl = std::get_if<SignalLval>(&asn->lhs.target); sl && sl->signal.IsValid())
-      out.push_back(sl->signal);
-    else if (const auto* hl = std::get_if<std::unique_ptr<HvlIndexLval>>(&asn->lhs.target);
-             hl && (*hl) && (*hl)->handle_sig.IsValid())
-      out.push_back((*hl)->handle_sig);
-  }
-}
-void DedupSignalIds(std::vector<SignalId>& v) {
-  std::sort(v.begin(), v.end(), [](SignalId a, SignalId b) { return a.raw < b.raw; });
-  v.erase(std::unique(v.begin(), v.end()), v.end());
-}
-void RebuildGateSwitchMaps(GateSwitchIR& gs) {
-  gs.net_meta_by_net.clear(); gs.driver_meta_by_key.clear(); gs.driver_meta_by_proc.clear();
-  for (size_t i = 0; i < gs.net_meta.size(); ++i)
-    if (gs.net_meta[i].net.IsValid()) gs.net_meta_by_net[gs.net_meta[i].net.raw] = i;
-  for (size_t i = 0; i < gs.driver_meta.size(); ++i) {
-    const auto& dm = gs.driver_meta[i];
-    if (dm.net.IsValid() && dm.driver.IsValid()) gs.driver_meta_by_key[GateSwitchIR::MakeDriverKey(dm.net, dm.driver)] = i;
-    if (dm.proc.IsValid()) gs.driver_meta_by_proc[dm.proc.raw] = i;
-  }
-}
-[[nodiscard]] uint32_t MapSubprogramId(uint32_t id, const IdRelocationTable& reloc) noexcept {
-  const auto it = reloc.subprogram_overrides.find(id);
-  return (it != reloc.subprogram_overrides.end()) ? it->second : (id + reloc.subprogram_offset);
-}
-void MergeNet(const SimNet& p_net, SimNet& dst_net, uint32_t file_off, IdRelocationTable& reloc) {
-  const auto drv_base = static_cast<uint32_t>(dst_net.drivers.size());
-  dst_net.kind = MergeNetKind(dst_net.kind, p_net.kind);
-  if (!dst_net.resolution_fn && p_net.resolution_fn) dst_net.resolution_fn = MapSubprogramId(*p_net.resolution_fn, reloc);
-  for (NetDriverSlot d : p_net.drivers) {
-    if (d.id.IsValid()) d.id = DriverId(drv_base + d.id.raw);
-    if (d.loc.file != 0u) d.loc.file += file_off;
-    if (d.loc.expansion_file != 0u) d.loc.expansion_file += file_off;
-    dst_net.drivers.push_back(d);
-  }
-  reloc.net_driver_overrides[p_net.id.raw] = {dst_net.id, DriverId(drv_base)};
-  reloc.net_overrides[p_net.id.raw] = dst_net.id;
+  return RenameUnitItemWithPrefix(p, "$unit_primary");
 }
 
 }  // namespace

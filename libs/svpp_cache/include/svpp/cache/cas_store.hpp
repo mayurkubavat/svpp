@@ -20,6 +20,7 @@
 
 #include "svpp/base/error.hpp"
 #include "svpp/cache/dep_manifest_generated.h"
+#include "svpp/cache/ir_partition_generated.h"
 #include "svpp/cache/primary_snapshot_generated.h"
 
 namespace svpp::cache {
@@ -356,6 +357,29 @@ struct MappedPrimarySnapshot {
   }
 };
 
+/// @brief Owning handle combining a read-only `MappedFile` and its verified
+///        `IrPartitionManifest` root.
+struct MappedIrPartition {
+  /// @brief Backing read-only memory mapping keeping @ref root valid.
+  MappedFile mapping;
+  /// @brief Verified zero-copy root pointer into @ref mapping.
+  const IrPartitionManifest* root = nullptr;
+
+  /// @brief Returns the verified `IrPartitionManifest` root pointer.
+  /// @return Verified `IrPartitionManifest` pointer (or `nullptr` if uninitialized).
+  [[nodiscard]] const IrPartitionManifest* Root() const noexcept { return root; }
+
+  /// @brief Dereferences directly to the verified `IrPartitionManifest` table.
+  /// @return Verified `IrPartitionManifest` pointer.
+  [[nodiscard]] const IrPartitionManifest* operator->() const noexcept { return root; }
+
+  /// @brief Returns the verified zero-copy FlatBuffers payload slice inside @ref mapping.
+  /// @return Verified FlatBuffers payload byte span.
+  [[nodiscard]] std::span<const uint8_t> PayloadSpan() const noexcept {
+    return mapping.PayloadSpan();
+  }
+};
+
 /// @brief Sharded, NFS-safe, content-addressed disk store for compressed blobs and FlatBuffers.
 ///
 /// Entries are laid out as `<root>/<namespace>/<2-hex>/<64-hex>.<ext>` and published via
@@ -482,6 +506,49 @@ class CasStore {
   /// @param max_output_bytes Hard cap on decompressed bytes (default 2 GiB).
   /// @return Optional decompressed IR payload bytes (`std::nullopt` on miss or corruption).
   [[nodiscard]] Result<std::optional<std::vector<uint8_t>>> LoadPrimarySnapshotIrBlob(
+      const Blake3Digest& blob_key, size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
+
+  /// @brief Verifies and stores an `IrPartitionManifest` FlatBuffer under `"ir_part"`.
+  ///
+  /// Wraps the payload in the 48-byte BLAKE3 integrity envelope via `PutVerifiedFlatBuffer`.
+  ///
+  /// @param key 256-bit BLAKE3 partition manifest key.
+  /// @param fb_bytes Serialized `IrPartitionManifest` FlatBuffer bytes.
+  /// @return `OkStatus()` on success, `ErrorCode::kInvalidOption` if verification fails,
+  ///         or `ErrorCode::kIo` on filesystem error.
+  [[nodiscard]] Status PutIrPartitionManifest(const Blake3Digest& key,
+                                              std::span<const uint8_t> fb_bytes) const;
+
+  /// @brief Memory-maps and verifies an `IrPartitionManifest` from `"ir_part"`.
+  ///
+  /// Missing files, broken BLAKE3 envelopes, or corrupt/truncated FlatBuffers payloads
+  /// return `std::nullopt` cleanly.
+  ///
+  /// @param key 256-bit BLAKE3 partition manifest key.
+  /// @return Optional `MappedIrPartition` holding both the mapping and verified root pointer.
+  [[nodiscard]] Result<std::optional<MappedIrPartition>> LoadIrPartitionManifest(
+      const Blake3Digest& key) const;
+
+  /// @brief Compresses and stores a per-module IR partition blob under `"ir_part_blob"`.
+  ///
+  /// Uses Zstd compression with content checksum verification enabled via `PutCompressedBlob`.
+  ///
+  /// @param blob_key 256-bit BLAKE3 key of the uncompressed partition IR blob.
+  /// @param raw_ir_bytes Uncompressed serialized IR bytes.
+  /// @param zstd_level Zstd compression level (default `3`).
+  /// @return `OkStatus()` on success, or an error status on compression/I/O failure.
+  [[nodiscard]] Status PutIrPartitionIrBlob(const Blake3Digest& blob_key,
+                                            std::span<const uint8_t> raw_ir_bytes,
+                                            int zstd_level = 3) const;
+
+  /// @brief Reads and decompresses a per-module IR partition blob from `"ir_part_blob"`.
+  ///
+  /// Missing entries or corrupt/truncated Zstd frames return `std::nullopt` cleanly.
+  ///
+  /// @param blob_key 256-bit BLAKE3 key of the uncompressed partition IR blob.
+  /// @param max_output_bytes Hard cap on decompressed bytes (default 2 GiB).
+  /// @return Optional decompressed IR payload bytes (`std::nullopt` on miss or corruption).
+  [[nodiscard]] Result<std::optional<std::vector<uint8_t>>> LoadIrPartitionIrBlob(
       const Blake3Digest& blob_key, size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
 
  private:

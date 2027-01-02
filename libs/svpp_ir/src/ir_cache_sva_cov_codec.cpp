@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_sva_cov_codec.cpp — Covergroup & Concurrent SVA Codec
+// svpp_ir/src/ir_cache_sva_cov_codec.cpp — Covergroup & Concurrent SVA Codec
 // =============================================================================
 
 /// @file ir_cache_sva_cov_codec.cpp
@@ -13,7 +13,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -673,4 +673,4 @@ Result<ir::SimConcurrentAssert> ReadConcurrentAssert(BinReader& r) {
   return a;
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

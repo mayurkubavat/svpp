@@ -516,7 +516,8 @@ CompileResult RunCompilePipeline(
         options.preserve_port_signals || has_upf_pkg, std::move(protected_mods),
         options.href_manifest ? &*options.href_manifest : nullptr,
         options.stub_port_preserve_modules.empty() ? nullptr
-                                                   : &options.stub_port_preserve_modules);
+                                                   : &options.stub_port_preserve_modules,
+        options.force_single_instance_templates);
     auto design = lowerer.Run(cu->unit_items, prepared.tokens, net_types, &prepared.directives);
     if (!design.has_value() || res.diagnostics.HasErrors()) {
       if (!res.diagnostics.HasErrors() && !design.has_value()) {

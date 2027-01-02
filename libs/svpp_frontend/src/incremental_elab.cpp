@@ -429,10 +429,7 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   }
 
   // Build winning unit index (`unit_name -> (lib_idx, unit_ptr)`) honoring `-L` search order.
-  struct ResolvedUnit {
-    size_t lib_idx = 0;
-    const AnalyzedUnitRecord* rec = nullptr;
-  };
+  using sc_detail::ResolvedUnit;
   std::unordered_map<std::string, ResolvedUnit> unit_index;
   std::unordered_map<std::string, ResolvedUnit> pkg_index;
   for (size_t li = 0; li < libs.size(); ++li) {
@@ -736,7 +733,17 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     virtual_files.emplace_back(std::move(vpath), se.content);
   }
   CompileResult comp;
-  {
+  if (auto part_out = sc_detail::TryElaborateFromLibrariesPartitioned(
+          options, libs, ordered_pkgs, ordered_units, resolved_root_names,
+          snap.effective_compile_opts, snap.cache_stats.ir_partition_fallbacks);
+      part_out.has_value()) {
+    comp = std::move(part_out->comp);
+    snap.ir_partitioned = true;
+    snap.cache_stats.ir_partition_hits = part_out->ir_partition_hits;
+    snap.cache_stats.ir_partition_misses = part_out->ir_partition_misses;
+    snap.cache_stats.ir_partition_mounted_instances = part_out->ir_partition_mounted_instances;
+    snap.cache_stats.ir_partition_link_us = part_out->ir_partition_link_us;
+  } else {
     detail::ScopedAnalyzedSvdbRegistry svdb_guard(any_analyzed_svdb ? &analyzed_svdbs : nullptr);
     comp = detail::CompileVirtualFilesWithDiagnostics(virtual_files, snap.effective_compile_opts);
   }

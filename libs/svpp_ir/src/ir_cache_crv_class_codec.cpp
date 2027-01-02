@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_crv_class_codec.cpp — Signal, Local, Enum, Class & Clocking
+// svpp_ir/src/ir_cache_crv_class_codec.cpp — Signal, Local, Enum, Class & Clocking
 // =============================================================================
 
 /// @file ir_cache_crv_class_codec.cpp
@@ -12,7 +12,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -757,4 +757,4 @@ Status ReadDpiArgExtra(BinReader& r, ir::SubprogramArgMeta& arg) {
   return OkStatus();
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

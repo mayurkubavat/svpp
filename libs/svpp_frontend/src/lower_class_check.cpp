@@ -503,21 +503,17 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
   const auto pkg_it = class_decl_pkg_.find(cls);
   const std::string owner_pkg = (pkg_it != class_decl_pkg_.end()) ? pkg_it->second : std::string{};
   class_pkg_by_id_.push_back(owner_pkg);
-  const lang::ElaboratedInstance* base_owner = (base_cid->Index() < class_owner_inst_by_id_.size())
-                                                   ? class_owner_inst_by_id_[base_cid->Index()]
-                                                   : nullptr;
+  const lang::ElaboratedInstance* base_owner =
+      (base_cid->Index() < class_owner_inst_by_id_.size()) ? class_owner_inst_by_id_[base_cid->Index()] : nullptr;
   class_owner_inst_by_id_.push_back(base_owner);
-  enclosing_class_by_id_.push_back((base_cid->Index() < enclosing_class_by_id_.size())
-                                       ? enclosing_class_by_id_[base_cid->Index()]
-                                       : ClassId::Invalid());
+  enclosing_class_by_id_.push_back(
+      (base_cid->Index() < enclosing_class_by_id_.size()) ? enclosing_class_by_id_[base_cid->Index()] : ClassId::Invalid());
   class_param_envs_.emplace_back();
   BindDefaultClassParams(cid, *cls);
   ApplyClassSpecOverrides(cid, *cls, spec);
 
-  const std::string canonical =
-      FormatCanonicalClassSpecName(canon_base, *cls, class_param_envs_[cid.Index()]);
-  const bool pkg_colliding_base =
-      (base_owner == nullptr) && (StripPkgPrefix(canon_base) != canon_base);
+  const std::string canonical = FormatCanonicalClassSpecName(canon_base, *cls, class_param_envs_[cid.Index()]);
+  const bool pkg_colliding_base = (base_owner == nullptr) && (StripPkgPrefix(canon_base) != canon_base);
   const std::string base_key(StripPkgPrefix(StripTrailingSpecParams(spec.base_class_name)));
   const std::string alt_alias =
       (!pkg_colliding_base && base_key != canon_base)
@@ -535,10 +531,12 @@ void Lowerer::InstantiateClassSpecialization(const std::string& mangled,
     design_.classes[cid.Index()].name = canonical;
     design_.class_by_name.emplace(canonical, cid);
   }
-  if (alias_mangled)
-    design_.class_by_name.emplace(mangled, target_cid);
-  if (!alt_alias.empty() && alt_alias != mangled && alt_alias != canonical)
-    design_.class_by_name.emplace(alt_alias, target_cid);
+  if (alias_mangled) design_.class_by_name.emplace(mangled, target_cid);
+  if (!alt_alias.empty() && alt_alias != mangled && alt_alias != canonical) design_.class_by_name.emplace(alt_alias, target_cid);
+  if (base_owner == nullptr) {
+    if (!owner_pkg.empty() && !canonical.starts_with(owner_pkg + "::")) design_.class_by_name.try_emplace(owner_pkg + "::" + canonical, target_cid);
+    else if (owner_pkg.empty() && !canonical.starts_with("$unit::")) design_.class_by_name.try_emplace("$unit::" + canonical, target_cid);
+  }
   if (is_default_capable && canonical == default_canon) {
     RedirectBareDefaultClassMaps(design_, inst_local_classes_, pkg_classes_, unit_classes_by_name_,
                                  *base_cid, target_cid, base_owner, owner_pkg, canon_base,

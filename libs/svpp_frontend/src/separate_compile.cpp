@@ -656,6 +656,7 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
       std::unordered_set<std::string> refs = unit_level_refs;
       std::unordered_set<std::string> pkgs = unit_level_pkgs;
       sc_detail::CollectDepsInItems(pkg.items, refs, pkgs);
+      pkgs.insert(bmi.imported_packages.begin(), bmi.imported_packages.end());
       pkgs.erase(pkg.name);
       AnalyzedUnitRecord rec{
           .kind = DesignUnitKind::kPackage,
@@ -689,6 +690,7 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
       std::unordered_set<std::string> refs = unit_level_refs;
       std::unordered_set<std::string> pkgs = unit_level_pkgs;
       sc_detail::CollectDepsInItems(m.items, refs, pkgs);
+      pkgs.insert(bmi.imported_packages.begin(), bmi.imported_packages.end());
       sc_detail::CollectPortInterfaceRefs(m, refs);
       refs.erase(m.name);
 

@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_stmt_codec.cpp — IrStmt, Sensitivity & Gate Binary Codec
+// svpp_ir/src/ir_cache_stmt_codec.cpp — IrStmt, Sensitivity & Gate Binary Codec
 // =============================================================================
 
 /// @file ir_cache_stmt_codec.cpp
@@ -13,7 +13,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 Status WriteSensitivity(BinWriter& w, const ir::Sensitivity& s) {
   w.U32(s.signal.raw);
@@ -571,4 +571,4 @@ Result<std::optional<ir::GateEvalSpec>> ReadGateSpec(BinReader& r) {
   return std::optional<ir::GateEvalSpec>{std::move(gs)};
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

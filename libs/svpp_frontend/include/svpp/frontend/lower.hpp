@@ -151,6 +151,9 @@ struct CompileOptions {
   lang::PartitionedElabCache* partition_cache = nullptr;
   /// Optional persistent CAS directory for binary preprocessed units & `uvm_pkg`.
   std::optional<std::filesystem::path> unit_cache_dir;
+  /// Emit `ProcessTemplate` entries even for single-instance scopes so standalone cached
+  /// module partitions mounted across multiple instances share one template set.
+  bool force_single_instance_templates = false;
 };
 
 /// @brief Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret

@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_crv_codec.cpp — CRV Constraint IR Binary Codec
+// svpp_ir/src/ir_cache_crv_codec.cpp — CRV Constraint IR Binary Codec
 // =============================================================================
 
 /// @file ir_cache_crv_codec.cpp
@@ -13,7 +13,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -610,4 +610,4 @@ Result<ir::ConstraintClassIR> ReadConstraintClass(BinReader& r) {
   return cc;
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

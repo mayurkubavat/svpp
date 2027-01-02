@@ -115,6 +115,11 @@ add_library(
   src/separate_compile.cpp
   src/separate_compile_snapshot.cpp
   src/incremental_elab.cpp
+  src/ir_partition_elig.cpp
+  src/ir_partition_elig_ast.cpp
+  src/ir_partition_stub.cpp
+  src/ir_partition_codec.cpp
+  src/ir_partition_cache.cpp
   src/msie_href.cpp
   src/msie_stub.cpp)
 
@@ -127,4 +132,8 @@ target_include_directories(
 
 target_link_libraries(svpp_frontend PUBLIC sv::db sv::sema sv::syntax svpp::cache svpp::ir
                                     PRIVATE yyjson::yyjson)
+if(SVPP_ENABLE_PARALLEL)
+  target_link_libraries(svpp_frontend PRIVATE Taskflow::Taskflow)
+  target_compile_definitions(svpp_frontend PRIVATE SVPP_HAS_TASKFLOW=1)
+endif()
 svpp_apply_strict_cxx(svpp_frontend)

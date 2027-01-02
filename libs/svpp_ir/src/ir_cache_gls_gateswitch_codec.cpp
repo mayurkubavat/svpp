@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_gls_gateswitch_codec.cpp — GLS & Gate/Switch Codec
+// svpp_ir/src/ir_cache_gls_gateswitch_codec.cpp — GLS & Gate/Switch Codec
 // =============================================================================
 
 /// @file ir_cache_gls_gateswitch_codec.cpp
@@ -17,7 +17,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -770,4 +770,4 @@ Status ValidateDeserializedGlsAndGateSwitch(const ir::SimDesign& d) {
   return OkStatus();
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

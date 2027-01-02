@@ -34,6 +34,9 @@ Status SaveElaboratedSnapshot(const ElaboratedSnapshot& snapshot,
   }
   yyjson_mut_obj_add_val(doc, root, "top_modules", tms);
   yyjson_mut_obj_add_uint(doc, root, "design_hash", snapshot.design_hash);
+  if (snapshot.ir_partitioned) {
+    yyjson_mut_obj_add_bool(doc, root, "ir_partitioned", true);
+  }
   yyjson_mut_obj_add_sint(doc, root, "timescale_unit_exp", snapshot.design.timescale.unit_exp);
   yyjson_mut_obj_add_sint(doc, root, "timescale_precision_exp",
                           snapshot.design.timescale.precision_exp);
@@ -254,6 +257,10 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshotMetaOnly(const std::filesystem:
   }
   if (yyjson_val* dh = yyjson_obj_get(root, "design_hash"); dh != nullptr && yyjson_is_uint(dh)) {
     snap.design_hash = yyjson_get_uint(dh);
+  }
+  if (yyjson_val* ip = yyjson_obj_get(root, "ir_partitioned");
+      ip != nullptr && yyjson_is_bool(ip)) {
+    snap.ir_partitioned = yyjson_get_bool(ip);
   }
   if (yyjson_val* hto = yyjson_obj_get(root, "has_timescale_override");
       hto != nullptr && yyjson_is_bool(hto)) {
@@ -523,7 +530,7 @@ Result<ElaboratedSnapshot> LoadElaboratedSnapshot(const std::filesystem::path& p
   }
   snap.design = std::move(*comp.design);
   const uint64_t actual_hash = ComputeSimDesignHash(snap.design);
-  if (snap.design_hash != 0u && actual_hash != snap.design_hash) {
+  if (!snap.ir_partitioned && snap.design_hash != 0u && actual_hash != snap.design_hash) {
     return std::unexpected(Error::Make(
         ErrorCode::kIo,
         fmt::format("snapshot '{}' design fingerprint mismatch on load", path.string())));

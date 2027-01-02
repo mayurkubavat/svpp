@@ -1,29 +1,17 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_validate.cpp — Post-Load Template & Slot Validation
+// svpp_ir/src/ir_cache_validate.cpp — Post-Load Template & Slot Validation
 // =============================================================================
 
 /// @file ir_cache_validate.cpp
 /// @brief Exhaustive post-deserialization bounds and tag validation for `.ircache` v8
 ///        `ProcessTemplate` tables, tagged signal/array slots, processes, and subprograms.
 
-#include <fmt/format.h>
-
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
-
 #include <algorithm>
-#include <atomic>
-#include <cerrno>
-#include <cstring>
-#include <fstream>
 #include <unordered_set>
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 namespace {
 
@@ -730,71 +718,4 @@ Status ValidateDeserializedTemplateSlots(const ir::SimDesign& d) {
   return ValidateDeserializedGlsAndGateSwitch(d);
 }
 
-Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const uint8_t> header,
-                              std::span<const uint8_t> payload) {
-  std::error_code ec;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kIo, fmt::format("failed to create IR cache parent directory '{}': {}",
-                                      path.parent_path().string(), ec.message())));
-    }
-  }
-  static std::atomic<uint64_t> tmp_seq{0u};
-  const uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-#ifdef _WIN32
-  const auto pid = static_cast<uint64_t>(::_getpid());
-#else
-  const auto pid = static_cast<uint64_t>(::getpid());
-#endif
-  std::filesystem::path tmp_path = path;
-  tmp_path += fmt::format(".tmp.{}.{}", pid, seq);
-  auto io_err = [](std::string_view verb, const std::filesystem::path& p, int err) {
-    return Error::Make(ErrorCode::kIo,
-                       err != 0 ? fmt::format("{} '{}': {}", verb, p.string(), std::strerror(err))
-                                : fmt::format("{} '{}'", verb, p.string()));
-  };
-  {
-    errno = 0;
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-      return std::unexpected(io_err("failed to open IR cache", tmp_path, errno));
-    }
-    auto write_span = [&](std::span<const uint8_t> sp) {
-      if (!sp.empty()) {
-        ofs.write(reinterpret_cast<const char*>(sp.data()), static_cast<std::streamsize>(sp.size()));
-      }
-    };
-    write_span(header);
-    write_span(payload);
-    ofs.flush();
-    const bool write_ok = ofs.good();
-    const int write_err = errno;
-    ofs.close();
-    if (!write_ok || ofs.fail()) {
-      std::filesystem::remove(tmp_path, ec);
-      return std::unexpected(io_err("failed writing IR cache", path, write_err));
-    }
-  }
-  ec.clear();
-  std::filesystem::rename(tmp_path, path, ec);
-#ifdef _WIN32
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(path, rm_ec);
-    ec.clear();
-    std::filesystem::rename(tmp_path, path, ec);
-  }
-#endif
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo,
-        fmt::format("failed atomically installing IR cache '{}': {}", path.string(), ec.message())));
-  }
-  return OkStatus();
-}
-
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

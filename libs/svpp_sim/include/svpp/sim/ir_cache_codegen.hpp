@@ -29,90 +29,19 @@
 
 #include "svpp/base/error.hpp"
 #include "svpp/base/logic4.hpp"
+#include "svpp/ir/codec.hpp"
 #include "svpp/ir/design.hpp"
 
 namespace svpp::sim {
 
-/// @brief Canonical binary `.ircache` format schema version shared by the core
-///        serializer/deserializer and CLI cache key computation.
-inline constexpr uint32_t kIrCacheSchemaVersion = 19u;
-
-/// @brief Highest valid `ir::HvlKind` enumerator for `.ircache` codec bounds and fingerprinting.
-inline constexpr ir::HvlKind kMaxHvlKind = ir::HvlKind::kFixedArrayRef;
-
-/// @brief Highest valid `ir::SysFuncKind` enumerator for `.ircache` codec bounds and fingerprinting.
-inline constexpr ir::SysFuncKind kMaxSysFuncKind = ir::SysFuncKind::kSystem;
-
-/// @brief Highest valid `ir::DpiTypeKind` enumerator for `.ircache` codec bounds and
-///        fingerprinting.
-inline constexpr ir::DpiTypeKind kMaxDpiTypeKind = ir::DpiTypeKind::kUnpackedStruct;
-
-/// @brief Computes the compile-time 64-bit FNV-1a structural layout fingerprint for `.ircache`.
-///
-/// Folds `kIrCacheSchemaVersion`, core IR structure sizes (`SimSignal`, `SimArray`,
-/// `SimClockingBlock`, `LocalSlotMeta`, `SubprogramArgMeta`, `IrExpr`, `IrStmt`, `GlsTimingIR`, `UdpDefIR`,
-/// `UdpInstanceIR`, `SpecifyPathIR`, `TimingCheckIR`, `GateSwitchIR`, `SwitchPrimitiveIR`,
-/// `PullPrimitiveIR`, `NetAliasIR`, `NetStrengthDelayIR`, `DriverStrengthDelayIR`,
-/// `ArrayElemNetBridgeIR`, `CIndexedPathHop`, `CArrayIndexExpr`, `CArraySizeExpr`,
-/// `ForeachConstraintItem`), maximum enum enumerators (`HvlKind`, `SysFuncKind`, `DpiTypeKind`,
-/// `GlsEdgeKind`, `TimingCheckKind`, `SwitchPrimKind`, `StrengthLevel`), `IrExpr::node` and
-/// `IrStmt::node` variant alternative counts, and `SVPP_VERSION` (when defined) so any ABI or IR
-/// layout change automatically invalidates stale `.ircache` artifacts.
-/// @return Deterministic 64-bit structural layout fingerprint for the current build.
-[[nodiscard]] constexpr uint64_t ComputeIrCacheStructuralFingerprint() noexcept {
-  uint64_t h = 14695981039346656037ULL;
-  auto mix_u64 = [&](uint64_t v) noexcept {
-    for (uint32_t i = 0; i < 8u; ++i) {
-      h ^= (v >> (i * 8u)) & 0xFFu;
-      h *= 1099511628211ULL;
-    }
-  };
-  mix_u64(static_cast<uint64_t>(kIrCacheSchemaVersion));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::SimSignal)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::SimArray)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::SimClockingBlock)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::LocalSlotMeta)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::SubprogramArgMeta)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::IrExpr)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::IrStmt)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::GlsTimingIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::UdpDefIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::UdpInstanceIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::SpecifyPathIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::TimingCheckIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::GateSwitchIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::SwitchPrimitiveIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::PullPrimitiveIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::NetAliasIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::NetStrengthDelayIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::DriverStrengthDelayIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::ArrayElemNetBridgeIR)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::CIndexedPathHop)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::CArrayIndexExpr)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::CArraySizeExpr)));
-  mix_u64(static_cast<uint64_t>(sizeof(ir::ForeachConstraintItem)));
-  mix_u64(static_cast<uint64_t>(kMaxHvlKind));
-  mix_u64(static_cast<uint64_t>(kMaxSysFuncKind));
-  mix_u64(static_cast<uint64_t>(kMaxDpiTypeKind));
-  mix_u64(static_cast<uint64_t>(ir::GlsEdgeKind::kEdgex0));
-  mix_u64(static_cast<uint64_t>(ir::TimingCheckKind::kFullSkew));
-  mix_u64(static_cast<uint64_t>(ir::SwitchPrimKind::kRtranif1));
-  mix_u64(static_cast<uint64_t>(ir::StrengthLevel::kSupply));
-  mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrExpr::node)>));
-  mix_u64(static_cast<uint64_t>(std::variant_size_v<decltype(ir::IrStmt::node)>));
-#ifdef SVPP_VERSION
-  constexpr std::string_view kVer = SVPP_VERSION;
-  mix_u64(static_cast<uint64_t>(kVer.size()));
-  for (const char c : kVer) {
-    h ^= static_cast<uint64_t>(static_cast<unsigned char>(c));
-    h *= 1099511628211ULL;
-  }
-#endif
-  return h;
-}
-
-/// @brief Compile-time structural layout fingerprint folded into `.ircache` digests and CLI keys.
-inline constexpr uint64_t kIrCacheLayoutFingerprint = ComputeIrCacheStructuralFingerprint();
+// Re-exported from `svpp::ir` so callers in `svpp::sim` and files using both
+// `svpp::ir` and `svpp::sim` resolve to one canonical entity without ambiguity.
+using ir::ComputeIrCacheStructuralFingerprint;
+using ir::kIrCacheLayoutFingerprint;
+using ir::kIrCacheSchemaVersion;
+using ir::kMaxDpiTypeKind;
+using ir::kMaxHvlKind;
+using ir::kMaxSysFuncKind;
 
 /// @brief Integrity metadata for a serialized `svpp::ir::SimDesign` binary cache.
 struct IrCacheMetadata {
@@ -156,19 +85,9 @@ struct IrCacheMetadata {
     const std::filesystem::path& path, std::string_view expected_source_fingerprint = {},
     IrCacheMetadata* out_meta = nullptr);
 
-/// @brief Serializes an elaborated `ir::SimDesign` into an in-memory binary buffer prefixed with
-///        `kIrCacheSchemaVersion` and `kIrCacheLayoutFingerprint`.
-/// @param design Elaborated simulation design IR to serialize.
-/// @return Encoded binary payload buffer, or an error status on serialization failure.
-[[nodiscard]] Result<std::vector<uint8_t>> SerializeSimDesignToBuffer(const ir::SimDesign& design);
-
-/// @brief Deserializes and validates an `ir::SimDesign` from an in-memory binary buffer produced
-///        by `SerializeSimDesignToBuffer()`.
-/// @param payload Encoded binary buffer including schema version and layout fingerprint prefix.
-/// @return Validated `ir::SimDesign` with rebuilt path indices and precomputed expression types,
-///         or an error status on corruption or schema/fingerprint mismatch.
-[[nodiscard]] Result<ir::SimDesign> DeserializeSimDesignFromBuffer(
-    std::span<const uint8_t> payload);
+// Re-exported from `svpp::ir` for backward compatibility without ADL ambiguity.
+using ir::DeserializeSimDesignFromBuffer;
+using ir::SerializeSimDesignToBuffer;
 
 /// @brief Native C++20 codegen tier specialization mode.
 enum class NativeCodegenMode : uint8_t {

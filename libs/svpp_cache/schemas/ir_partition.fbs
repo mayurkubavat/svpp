@@ -1,0 +1,94 @@
+// FlatBuffers schema for per-module IR partition manifests.
+//
+// Regenerate `libs/svpp_cache/include/svpp/cache/ir_partition_generated.h` with:
+//   flatc --cpp --scoped-enums --filename-suffix _generated \
+//         -o libs/svpp_cache/include/svpp/cache \
+//         libs/svpp_cache/schemas/ir_partition.fbs
+
+namespace svpp.cache;
+
+table PartitionHrefRuleFb {
+  path_pattern: string (required);
+  perms: ubyte;
+}
+
+table PartitionParamFb {
+  name: string (required);
+  value_text: string (required);
+  is_type: bool = false;
+}
+
+table PartitionPortFb {
+  name: string (required);
+  dir: ubyte;
+  width: uint;
+  is_signed: bool;
+  four_state: bool;
+  is_net: bool;
+  net_kind: ubyte;
+  packed_msb: int;
+  packed_lsb: int;
+  unpacked_dims: [int];
+}
+
+table PartitionPkgImportFb {
+  package_name: string (required);
+  interface_hash_lo: ulong;
+  interface_hash_hi: ulong;
+  source_hash: string;
+  used_in_const_eval: bool = false;
+}
+
+table PartitionChildDepFb {
+  unit_name: string (required);
+  library: string;
+  source_hash: string;
+  interface_hash_lo: ulong;
+  interface_hash_hi: ulong;
+  is_nested_partition_stub: bool = false;
+}
+
+table PartitionExportSignalFb {
+  rel_path: string (required);
+  width: uint;
+  is_signed: bool;
+  four_state: bool;
+  is_net: bool;
+  net_kind: ubyte;
+  is_array: bool;
+  array_elem_count: uint;
+  array_low: int;
+  array_high: int;
+  array_dims: [int32];
+}
+
+table PartitionExportScopeFb {
+  rel_path: string (required);
+  module_name: string (required);
+  is_interface: bool;
+}
+
+table IrPartitionManifest {
+  schema_tag: string (required);
+  module_name: string (required);
+  library: string;
+  partition_key_hex: string (required);
+  ir_blob_key_hex: string (required);
+  module_source_hash: string (required);
+  ir_layout_fingerprint: ulong;
+  ir_schema_version: uint;
+  unit_exp: int;
+  precision_exp: int;
+  has_non_delay_one_step: bool;
+  has_process_templates: bool;
+  eligibility_flags: uint;
+  resolved_params: [PartitionParamFb];
+  ports: [PartitionPortFb];
+  pkg_imports: [PartitionPkgImportFb];
+  child_deps: [PartitionChildDepFb];
+  href_rules: [PartitionHrefRuleFb];
+  export_signals: [PartitionExportSignalFb];
+  export_scopes: [PartitionExportScopeFb];
+}
+
+root_type IrPartitionManifest;

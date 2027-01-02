@@ -1,5 +1,5 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_hvl_stmt_codec.cpp — HVL/SVA/CRV IrStmt & Subprogram Codec
+// svpp_ir/src/ir_cache_hvl_stmt_codec.cpp — HVL/SVA/CRV IrStmt & Subprogram Codec
 // =============================================================================
 
 /// @file ir_cache_hvl_stmt_codec.cpp
@@ -13,7 +13,7 @@
 
 #include "ir_cache_internal.hpp"
 
-namespace svpp::sim::ir_cache_detail {
+namespace svpp::ir::ir_cache_detail {
 
 Status WriteHvlStmt(BinWriter& w, const ir::IrStmt& stmt) {
   return std::visit(
@@ -734,4 +734,4 @@ Result<ir::SimProcess> ReadProcess(BinReader& r) {
   return p;
 }
 
-}  // namespace svpp::sim::ir_cache_detail
+}  // namespace svpp::ir::ir_cache_detail

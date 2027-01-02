@@ -219,8 +219,9 @@ int HandleElaborateSubcommand(int argc, char** argv) {
             "[--cache-dir <dir>] [-o <snapshot>]\n"
             "  Step 2 of 3-step flow: resolve logical libraries and write a .svppsnap snapshot.\n"
             "  Supports repeated -top/--top or positional tops, --config, -L, -G, -timescale,\n"
-            "  -override_timescale, --dpi-export-stub-out <path>, --json,\n"
-            "  --primary-top <mod>, --primary <path_or_key>, --href <file>, --gen-href <file>.\n");
+            "  -override_timescale, --no-ir-partitions, --jobs <N>, --dpi-export-stub-out <path>,\n"
+            "  --json, --primary-top <mod>, --primary <path_or_key>, --href <file>, "
+            "--gen-href <file>.\n");
         return 0;
       }
       std::string_view val;
@@ -262,6 +263,38 @@ int HandleElaborateSubcommand(int argc, char** argv) {
           PrintCliError(opt_err.error(), in.diag_opts, json_mode);
           return static_cast<int>(opt_err.error().CliExitCode());
         }
+        continue;
+      }
+      if (arg == "--no-ir-partitions") {
+        eopts.enable_ir_partitions = false;
+        continue;
+      }
+      if (MatchCliFlagValue(argc, argv, i, {"--jobs", "-jobs"}, val, opt_err)) {
+        if (!opt_err.has_value()) {
+          PrintCliError(opt_err.error(), in.diag_opts, json_mode);
+          return static_cast<int>(opt_err.error().CliExitCode());
+        }
+        uint64_t parsed_jobs = 0u;
+        bool jobs_ok = !val.empty();
+        for (char c : val) {
+          if (c < '0' || c > '9') {
+            jobs_ok = false;
+            break;
+          }
+          parsed_jobs = parsed_jobs * 10u + static_cast<uint64_t>(c - '0');
+          if (parsed_jobs > 1024u) {
+            jobs_ok = false;
+            break;
+          }
+        }
+        if (!jobs_ok) {
+          const auto err = svpp::Error::Make(
+              svpp::ErrorCode::kInvalidOption,
+              fmt::format("invalid --jobs value '{}' (expected 0..1024)", val));
+          PrintCliError(err, in.diag_opts, json_mode);
+          return static_cast<int>(svpp::ExitCode::kUsage);
+        }
+        eopts.max_partition_jobs = static_cast<uint32_t>(parsed_jobs);
         continue;
       }
       if (arg == "--json") {
@@ -467,6 +500,15 @@ int HandleElaborateSubcommand(int argc, char** argv) {
     yyjson_mut_obj_add_uint(doc, root, "cache_hits", snap->cache_stats.cache_hits);
     yyjson_mut_obj_add_uint(doc, root, "cache_misses", snap->cache_stats.cache_misses);
     yyjson_mut_obj_add_uint(doc, root, "sema_cache_hits", snap->cache_stats.sema_cache_hits);
+    yyjson_mut_obj_add_uint(doc, root, "ir_partition_hits", snap->cache_stats.ir_partition_hits);
+    yyjson_mut_obj_add_uint(doc, root, "ir_partition_misses",
+                            snap->cache_stats.ir_partition_misses);
+    yyjson_mut_obj_add_uint(doc, root, "ir_partition_fallbacks",
+                            snap->cache_stats.ir_partition_fallbacks);
+    yyjson_mut_obj_add_uint(doc, root, "ir_partition_mounted_instances",
+                            snap->cache_stats.ir_partition_mounted_instances);
+    yyjson_mut_obj_add_uint(doc, root, "ir_partition_link_us",
+                            snap->cache_stats.ir_partition_link_us);
     yyjson_mut_obj_add_bool(doc, root, "binary_cache", wrote_binary_cache);
     yyjson_mut_obj_add_uint(doc, root, "elab_wall_us", snap->cache_stats.elab_wall_us);
     if (!snap->snapshot_path.empty()) {

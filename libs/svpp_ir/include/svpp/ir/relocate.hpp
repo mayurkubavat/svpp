@@ -31,9 +31,11 @@
 #pragma once
 
 #include <cstdint>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 #include "svpp/base/error.hpp"
 #include "svpp/base/ids.hpp"
@@ -154,5 +156,49 @@ struct LinkSplitResult {
 [[nodiscard]] Result<LinkSplitResult> LinkPrimaryAndOverlay(const SimDesign& primary_dut,
                                                             SimDesign&& tb_overlay,
                                                             const LinkSplitOptions& opts);
+
+/// @brief Specification for mounting one cached module partition into one or more
+///        explicit stub instance paths inside a host skeleton `SimDesign`.
+struct PartitionMountSpec {
+  /// Immutable cached `SimDesign` for this module specialization (non-owning).
+  const SimDesign* partition_design = nullptr;
+  /// Module name of the partition root scope.
+  std::string module_name;
+  /// Explicit hierarchical full paths of stub scopes in `host_skeleton` to replace.
+  std::vector<std::string> target_stub_full_paths;
+  /// Expected resolved parameter key-value strings checked against stub and root `localparams`.
+  std::unordered_map<std::string, std::string> expected_params;
+};
+
+/// @brief Execution options controlling `LinkModulePartitions()`.
+struct LinkPartitionsOptions {
+  /// Worker concurrency limit (`0` = automatic hardware concurrency, `1` = deterministic serial).
+  uint32_t max_jobs = 0u;
+};
+
+/// @brief Linked design and telemetry produced by `LinkModulePartitions()`.
+struct LinkPartitionsResult {
+  SimDesign design;                 ///< Linked runnable simulation design.
+  uint32_t mounted_partitions = 0;  ///< Number of distinct partition specs mounted.
+  uint32_t mounted_instances = 0;   ///< Total stub instances replaced across all partitions.
+  uint32_t remapped_signals = 0;    ///< Total stub signals/XMRs mapped to partition signals.
+  uint32_t merged_inout_nets = 0;   ///< Total boundary `inout` nets merged into host nets.
+  uint32_t deduped_pkg_syms = 0;    ///< Shared package symbols deduplicated against host.
+};
+
+/// @brief Links one or more cached module partition `SimDesign`s into a host skeleton
+///        `SimDesign` in a single deterministic pass with optional parallel clone/remap.
+///
+/// Mount tasks are sorted canonically by stub full path so serial (`max_jobs = 1`) and
+/// parallel (`max_jobs != 1`) runs produce bit-identical `SimDesign` output.
+/// @param host_skeleton Host skeleton `SimDesign` containing empty-body stubs at each target path.
+/// @param mounts Partition mount specifications binding each partition to explicit stub paths.
+/// @param opts Parallelism and linking options.
+/// @return `LinkPartitionsResult` with the linked runnable `SimDesign` and telemetry, or an
+///         error status on missing/duplicate stub paths, parameter mismatch, incompatible
+///         package symbols, or unbound top-level ports.
+[[nodiscard]] Result<LinkPartitionsResult> LinkModulePartitions(
+    SimDesign&& host_skeleton, std::span<const PartitionMountSpec> mounts,
+    const LinkPartitionsOptions& opts = {});
 
 }  // namespace svpp::ir

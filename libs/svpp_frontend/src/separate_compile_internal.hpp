@@ -63,10 +63,33 @@ struct LibraryDiskData {
   std::vector<std::string> include_dirs;
 };
 
+/// Resolved winning design-unit entry (`lib_idx` into loaded libraries + record pointer).
+struct ResolvedUnit {
+  size_t lib_idx = 0;
+  const AnalyzedUnitRecord* rec = nullptr;
+};
+
+/// Output of per-module binary IR partition elaboration and pure-IR linking.
+struct PartitionedElabOutput {
+  CompileResult comp;
+  uint32_t ir_partition_hits = 0;
+  uint32_t ir_partition_misses = 0;
+  uint32_t ir_partition_mounted_instances = 0;
+  uint64_t ir_partition_link_us = 0;
+};
+
 [[nodiscard]] Result<LibraryDiskData> LoadLibraryDiskData(const std::filesystem::path& lib_root_dir,
                                                           std::string_view library_name);
 [[nodiscard]] Result<LibraryDiskData> LoadLibraryDiskDataAtDir(const std::filesystem::path& lib_dir,
                                                                std::string_view library_name);
+
+/// Attempts partitioned per-module binary IR elaboration with CAS hydration and parallel miss
+/// lowering; returns `std::nullopt` for transparent monolithic fallback.
+[[nodiscard]] std::optional<PartitionedElabOutput> TryElaborateFromLibrariesPartitioned(
+    const ElaborateSnapshotOptions& options, std::span<const LibraryDiskData> libs,
+    std::span<const ResolvedUnit> ordered_pkgs, std::span<const ResolvedUnit> ordered_units,
+    std::span<const std::string> resolved_root_names, const CompileOptions& effective_compile_opts,
+    uint32_t& fallbacks_out);
 
 /// Computes bottom-up `PartitionFingerprint`s over a lowered `SimDesign` and updates `ElabCache`.
 void ComputeAndUpdatePartitionCache(
