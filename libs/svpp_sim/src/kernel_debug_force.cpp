@@ -205,7 +205,7 @@ Status Kernel::Impl::ApplyForceArrayElem(const ir::SimDesign& design, StateBuffe
   SVPP_ASSIGN_OR_RETURN(const bool changed, state.ForceArrayElem(arr, linear_idx, sized));
   if (changed) {
     if (const auto after = state.ReadArrayElem(arr, linear_idx); after.has_value()) {
-      NotifyArrayElemChanged(arr, linear_idx, *after);
+      NotifyArrayElemChanged(arr, linear_idx, &*after);
     }
   }
   return OkStatus();
@@ -232,7 +232,7 @@ Status Kernel::Impl::ApplyReleaseArrayElem(const ir::SimDesign& design, StateBuf
   }
   if (const auto after = state.ReadArrayElem(arr, linear_idx); after.has_value()) {
     if (changed || (prev.has_value() && *after != *prev)) {
-      NotifyArrayElemChanged(arr, linear_idx, *after);
+      NotifyArrayElemChanged(arr, linear_idx, &*after);
     }
   }
   return OkStatus();

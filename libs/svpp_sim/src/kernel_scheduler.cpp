@@ -86,6 +86,7 @@ Result<RunResult> Kernel::Impl::RunSlice(const RunSliceOpts& slice) {
 
   pending_stop.reset();
   active_slice_interactive = slice.stop_on_time_limit_pauses || options.interactive_stop;
+  active_slice_delta_bounded = (slice.max_deltas > 0u);
   if (term_state == SimTermState::kFinishedBySysTask ||
       term_state == SimTermState::kStoppedBySvStop || term_state == SimTermState::kEventExhausted) {
     if (slice.run_final_on_done && term_state != SimTermState::kStoppedBySvStop &&

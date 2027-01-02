@@ -1103,11 +1103,34 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     return need_sig_dt || need_arr_dt;
   }
 
-  [[nodiscard]] bool CanFilterParallelUnchangedWrites() const noexcept {
-    return gls_timing == nullptr && gate_switch == nullptr && proc_assigns.empty() &&
-           xprop_overlay_ == nullptr && active_hdl_mirrors_.empty() &&
-           !signal_unique_writer_flags_.empty() && !HookWantsSignalChanges() &&
-           (owner_kernel_ == nullptr || owner_kernel_->lp_ == nullptr);
+  [[nodiscard]] bool HasNoSignalObservers(SignalId sig) const noexcept {
+    return !phase_profile_enabled_ && lp_prev_state.empty() && !debugger.HasActiveBreakpoints() &&
+           !HookWantsSignalChanges() &&
+           (owner_kernel_ == nullptr || owner_kernel_->code_cov_ == nullptr) && !vcd.IsOpen() &&
+           (gls_timing == nullptr || in_gls_commit_ || !gls_timing->IsTimedSignal(sig));
+  }
+
+  [[nodiscard]] bool CanFilterParallelUnchangedWrites(bool for_ff_nba) const noexcept {
+    if (gls_timing != nullptr || gate_switch != nullptr || !proc_assigns.empty() ||
+        xprop_overlay_ != nullptr || !active_hdl_mirrors_.empty() ||
+        signal_unique_writer_flags_.empty() ||
+        (owner_kernel_ != nullptr && owner_kernel_->lp_ != nullptr)) {
+      return false;
+    }
+    if (!for_ff_nba) {
+      if (owner_kernel_ != nullptr) {
+        if (owner_kernel_->vpi_ckpt_hook_ != nullptr) return false;
+        if (owner_kernel_->hook_ != nullptr && owner_kernel_->hook_->MayMutateState() &&
+            (HookWantsSignalChanges() || WantsBranchDecisions())) {
+          return false;
+        }
+      }
+      return true;
+    }
+    return !active_slice_interactive && !active_slice_delta_bounded &&
+           !debugger.HasActiveBreakpoints() &&
+           (owner_kernel_ == nullptr ||
+            (owner_kernel_->hook_ == nullptr && owner_kernel_->vpi_ckpt_hook_ == nullptr));
   }
 
   [[nodiscard]] bool CanDropUnchangedParallelSigWrite(const StateBuffer& state, SignalId sig,
@@ -1157,6 +1180,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   }
   bool pre_timestep_ran_at_now = false;
   bool active_slice_interactive = false;
+  bool active_slice_delta_bounded = false;
 
   [[nodiscard]] bool HookWantsSignalChanges() const noexcept {
     return owner_kernel_ != nullptr && owner_kernel_->hook_ != nullptr &&
@@ -2465,7 +2489,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                              uint32_t linear_idx, const Logic4& val);
   Status ApplyReleaseArrayElem(const ir::SimDesign& design, StateBuffer& state, ArrayId arr,
                                uint32_t linear_idx);
-  void NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx, const Logic4& after_val);
+  void NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx, const Logic4* after_val);
   void RequeueActiveFront(ProcessId pid);
   Result<RunResult> RunSlice(const RunSliceOpts& slice);
   Status RunActiveRegionWave(const ir::SimDesign& design, StateBuffer& state, uint64_t now,

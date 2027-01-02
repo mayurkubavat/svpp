@@ -354,8 +354,7 @@ Result<bool> StateBuffer::Deposit(SignalId id, const Logic4& value) {
         Error::Make(ErrorCode::kSignalNotFound, fmt::format("invalid SignalId({})", id.raw)));
   }
   const SignalLayout& lay = signals_[id.Index()];
-  const bool exact = (value.Width() == lay.width && value.IsSigned() == lay.is_signed &&
-                      (lay.four_state || value.IsKnown()));
+  const bool exact = (value.Width() == lay.width && (lay.four_state || value.IsKnown()));
   Logic4 tmp;
   const Logic4* src = &value;
   if (!exact) {
@@ -391,8 +390,7 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
   }
   const SignalLayout& lay = signals_[id.Index()];
   if (lay.word_count == 1u) {
-    const bool exact = (value.Width() == lay.width && value.IsSigned() == lay.is_signed &&
-                        (lay.four_state || value.IsKnown()));
+    const bool exact = (value.Width() == lay.width && (lay.four_state || value.IsKnown()));
     Logic4 tmp;
     const Logic4* src = &value;
     if (!exact) {
@@ -405,11 +403,11 @@ Result<bool> StateBuffer::DepositWithChange(SignalId id, const Logic4& value, Lo
     const size_t idx = static_cast<size_t>(lay.word_offset);
     const uint32_t prev_v = val_words_[idx];
     const uint32_t prev_x = xz_words_[idx];
+    if (prev_v == nv0 && prev_x == nx0) return false;
     val_words_[idx] = nv0;
     xz_words_[idx] = nx0;
-    if (dirty_tracking_enabled_ && (prev_v != nv0 || prev_x != nx0)) MarkSignalDirty(id);
+    if (dirty_tracking_enabled_) MarkSignalDirty(id);
     if (!IsSignalForcedFast(id)) {
-      if (prev_v == nv0 && prev_x == nx0) return false;
       prev_eff = Logic4::FromWordPair(lay.width, lay.is_signed, prev_v, prev_x);
       new_eff = Logic4::FromWordPair(lay.width, lay.is_signed, nv0, nx0);
       return true;
@@ -744,12 +742,16 @@ Result<bool> StateBuffer::WriteArrayElem(ArrayId id, uint32_t flat_index, const 
   if (flat_index >= lay.elem_count) {
     return false;
   }
-  Logic4 sized = value.Resize(lay.elem_width, lay.is_signed);
-  if (!lay.four_state) {
-    sized = sized.ToTwoState();
+  const bool exact = (value.Width() == lay.elem_width && (lay.four_state || value.IsKnown()));
+  Logic4 sized;
+  const Logic4* src = &value;
+  if (!exact) {
+    sized = value.Resize(lay.elem_width, lay.is_signed);
+    if (!lay.four_state) sized = sized.ToTwoState();
+    src = &sized;
   }
-  const auto new_v = sized.ValWords();
-  const auto new_x = sized.XzWords();
+  const auto new_v = src->ValWords();
+  const auto new_x = src->XzWords();
   if (!lay.storage_allocated) {
     const auto init_v = array_init_vals_[id.Index()].ValWords();
     const auto init_x = array_init_vals_[id.Index()].XzWords();

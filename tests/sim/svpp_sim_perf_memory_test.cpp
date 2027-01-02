@@ -2652,4 +2652,519 @@ endmodule
   EXPECT_EQ(scalar_sigs, parallel_sigs);
 }
 
+// =============================================================================
+// 24. Observer-Free Signal/Net Commit Fast Paths & Hook Parity
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, CommitSignalWriteObserverFreeFastPathAndNetParity) {
+  struct SigChangeRec {
+    uint64_t time = 0;
+    uint32_t sig_raw = 0;
+    Logic4 value;
+    bool operator==(const SigChangeRec&) const noexcept = default;
+  };
+  struct VcRecorderHook final : PhaseHook {
+    std::vector<SigChangeRec> log;
+    [[nodiscard]] bool WantsSignalChanges() const noexcept override { return true; }
+    [[nodiscard]] bool MayMutateState() const noexcept override { return false; }
+    [[nodiscard]] bool WantsDeltaEvents() const noexcept override { return false; }
+    [[nodiscard]] bool WantsAssertionEvents() const noexcept override { return false; }
+    void OnValueChange(uint64_t time, uint32_t /*delta*/, SignalId sig, const Logic4& value,
+                       ProcessId /*driver*/) override {
+      log.push_back(SigChangeRec{.time = time, .sig_raw = sig.raw, .value = value});
+    }
+  };
+
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic clk = 0;
+  logic rst_n = 0;
+  logic [3:0] step = 0;
+  logic [127:0] wide_q = 128'h0;
+  logic [127:0] wide_comb;
+  logic signed [31:0] s_reg = 32'sd0;
+  logic [31:0] u_src = 32'h0;
+  logic [127:0] fan_out;
+  logic [7:0] pos_cnt = 0;
+  logic [7:0] neg_cnt = 0;
+  logic [31:0] forced_sig = 32'h10;
+  logic [31:0] forced_obs;
+
+  wire [127:0] disj_bus;
+  logic signed [31:0] d_lo = 32'sd0;
+  logic [31:0] d_mid = 32'h0;
+  logic [63:0] d_hi = 64'h0;
+  assign disj_bus[31:0] = d_lo;
+  assign disj_bus[63:32] = d_mid;
+  assign disj_bus[127:64] = d_hi;
+
+  always #5 clk = ~clk;
+
+  always_comb begin
+    wide_comb = wide_q ^ {disj_bus[63:0], disj_bus[127:64]};
+    fan_out = wide_comb + 128'h1;
+    forced_obs = forced_sig + 32'h5;
+  end
+
+  always_ff @(posedge clk) begin
+    pos_cnt <= pos_cnt + 8'd1;
+    if (!rst_n) begin
+      wide_q <= 128'h0123_4567_89AB_CDEF_FEDC_BA98_7654_3210;
+      s_reg <= 32'sd7;
+      d_lo <= 32'sd1;
+      d_mid <= 32'h2;
+      d_hi <= 64'h3;
+    end else begin
+      step <= step + 4'd1;
+      // Alternating unchanged and changed wide/signed/disjoint-net writes.
+      if (step[0]) begin
+        wide_q <= wide_q ^ 128'h0001_0002_0003_0004_0005_0006_0007_0008;
+        u_src <= u_src + 32'h11;
+        s_reg <= $signed(u_src);
+        d_lo <= d_lo - 32'sd3;
+        d_mid <= d_mid + 32'h100;
+        d_hi <= d_hi ^ 64'hA5A5_5A5A_1234_5678;
+      end else begin
+        wide_q <= wide_q;
+        s_reg <= s_reg;
+        d_lo <= d_lo;
+        d_mid <= d_mid;
+        d_hi <= d_hi;
+      end
+      forced_sig <= forced_sig + 32'h1;
+    end
+  end
+
+  always_ff @(negedge clk) begin
+    neg_cnt <= neg_cnt + 8'd1;
+  end
+
+  initial begin
+    #3 force forced_sig = 32'hCAFE_0001;
+    #9 rst_n = 1'b1;
+    repeat (6) @(posedge clk);
+    #1 release forced_sig;
+    repeat (4) @(posedge clk);
+    #1;
+    $display("POS=%0d NEG=%0d S=%0d F=%08h FO=%08h W=%032h",
+             pos_cnt, neg_cnt, s_reg, forced_sig, forced_obs, fan_out);
+    $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("observer_free_fastpath.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  auto run_case = [&](BackendKind bk, uint32_t threads, VcRecorderHook* hook) {
+    RunOptions opts;
+    opts.backend = bk;
+    opts.threads = threads;
+    Kernel k(*design, opts);
+    if (hook != nullptr) k.SetPhaseHook(hook);
+    auto r = k.Run();
+    EXPECT_TRUE(r.has_value()) << (r.has_value() ? "" : r.error().Format());
+    std::vector<Logic4> sigs;
+    sigs.reserve(design->signals.size());
+    for (size_t i = 0u; i < design->signals.size(); ++i) {
+      sigs.push_back(k.State().ReadEffective(SignalId(static_cast<uint32_t>(i))).value());
+    }
+    return std::pair{r.has_value() ? r->stdout_text : std::string{}, std::move(sigs)};
+  };
+
+  const auto [out_s_nohook, sigs_s_nohook] = run_case(BackendKind::kCpuScalar, 1u, nullptr);
+  const auto [out_p_nohook, sigs_p_nohook] = run_case(BackendKind::kCpuParallel, 4u, nullptr);
+  VcRecorderHook hook_s;
+  VcRecorderHook hook_p;
+  const auto [out_s_hook, sigs_s_hook] = run_case(BackendKind::kCpuScalar, 1u, &hook_s);
+  const auto [out_p_hook, sigs_p_hook] = run_case(BackendKind::kCpuParallel, 4u, &hook_p);
+
+  EXPECT_EQ(out_s_nohook, out_p_nohook);
+  EXPECT_EQ(out_s_nohook, out_s_hook);
+  EXPECT_EQ(out_s_hook, out_p_hook);
+  EXPECT_EQ(sigs_s_nohook, sigs_p_nohook);
+  EXPECT_EQ(sigs_s_nohook, sigs_s_hook);
+  EXPECT_EQ(sigs_s_hook, sigs_p_hook);
+  EXPECT_GT(hook_s.log.size(), 0u);
+  EXPECT_EQ(hook_s.log, hook_p.log);
+  EXPECT_EQ(sigs_s_nohook[design->FindSignal("top.pos_cnt")->Index()].ToU64().value_or(0u), 11u);
+  EXPECT_EQ(sigs_s_nohook[design->FindSignal("top.neg_cnt")->Index()].ToU64().value_or(0u), 10u);
+}
+
+// =============================================================================
+// 25. Comb Unchanged-Write Filter Under VC Hook & Delta-Bounded FF NBA Safety
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, ParallelCombUnchangedFilterWithVcHookAndFfDeltaBoundedSafety) {
+  // Part A: Comb unchanged-write filtering active under WantsSignalChanges() == true.
+  struct SigTransition {
+    uint64_t time = 0;
+    uint32_t sig_raw = 0;
+    Logic4 val;
+    bool operator==(const SigTransition&) const noexcept = default;
+  };
+  struct VcHook final : PhaseHook {
+    std::vector<SigTransition> events;
+    [[nodiscard]] bool WantsSignalChanges() const noexcept override { return true; }
+    [[nodiscard]] bool MayMutateState() const noexcept override { return false; }
+    [[nodiscard]] bool WantsDeltaEvents() const noexcept override { return false; }
+    [[nodiscard]] bool WantsAssertionEvents() const noexcept override { return false; }
+    void OnValueChange(uint64_t time, uint32_t /*delta*/, SignalId sig, const Logic4& value,
+                       ProcessId /*driver*/) override {
+      events.push_back(SigTransition{.time = time, .sig_raw = sig.raw, .val = value});
+    }
+  };
+
+  std::string comb_sv = R"sv(
+module comb_unit (
+  input  logic [31:0] a,
+  input  logic        en,
+  output logic [31:0] y_const,
+  output logic [31:0] y_var,
+  output logic [95:0] y_wide
+);
+  always_comb begin
+    y_const = 32'hA5A5_5A5A;
+    y_var   = en ? (a ^ 32'h1357_9BDF) : 32'h0000_0001;
+    y_wide  = en ? {a, ~a, a + 32'h7} : 96'h1111_2222_3333_4444_5555_6666;
+  end
+endmodule
+
+module top;
+  logic [31:0] a = 32'h0;
+  logic en = 1'b0;
+  logic [3:0] x_src = 4'b10x1;
+  bit [3:0] two_state_dst;
+  always_comb two_state_dst = x_src;
+)sv";
+  for (int i = 0; i < 32; ++i) {
+    comb_sv += fmt::format(
+        "  logic [31:0] yc_{0}, yv_{0}; logic [95:0] yw_{0};\n"
+        "  comb_unit u_{0} (.a(a + 32'd{0}), .en(en), .y_const(yc_{0}), .y_var(yv_{0}), "
+        ".y_wide(yw_{0}));\n",
+        i);
+  }
+  comb_sv += R"sv(
+  initial begin
+    #5 a = 32'h1;
+    #5 a = 32'h2;
+    #5 en = 1'b1; a = 32'h10;
+    #5 a = 32'h10;
+    #5 en = 1'b0; a = 32'h20;
+    #5 x_src = 4'b1100;
+    #5 $finish;
+  end
+endmodule
+)sv";
+
+  auto comb_design = CompileString("comb_vc_filter.sv", comb_sv);
+  ASSERT_TRUE(comb_design.has_value()) << comb_design.error().Format();
+
+  auto run_comb = [&](BackendKind bk, uint32_t threads) {
+    RunOptions opts;
+    opts.backend = bk;
+    opts.threads = threads;
+    opts.xprop.warn_two_state = true;
+    VcHook hook;
+    Kernel k(*comb_design, opts);
+    k.SetPhaseHook(&hook);
+    auto r = k.Run();
+    EXPECT_TRUE(r.has_value()) << (r.has_value() ? "" : r.error().Format());
+    return std::tuple{r.has_value() ? r->xprop_2state_losses : 0ull, std::move(hook.events)};
+  };
+  const auto [x2s_s, evs_s] = run_comb(BackendKind::kCpuScalar, 1u);
+  const auto [x2s_p, evs_p] = run_comb(BackendKind::kCpuParallel, 4u);
+  EXPECT_GT(x2s_s, 0u);
+  EXPECT_EQ(x2s_s, x2s_p);
+  EXPECT_GT(evs_s.size(), 0u);
+  EXPECT_EQ(evs_s, evs_p);
+
+  // Part B: Delta-bounded StepDelta(1) pause between Active and NBA + ExternalDeposit must not
+  // drop a restoring `q <= old_val` NBA write.
+  constexpr std::string_view kFfSv = R"sv(
+module top;
+  logic clk = 1'b0;
+  logic [31:0] d = 32'h1111_2222;
+  logic [31:0] q = 32'h1111_2222;
+  always_ff @(posedge clk) begin
+    q <= d;
+  end
+  initial begin
+    #10 clk = 1'b1;
+    #10 $finish;
+  end
+endmodule
+)sv";
+  auto ff_design = CompileString("ff_delta_bounded_nba.sv", std::string(kFfSv));
+  ASSERT_TRUE(ff_design.has_value()) << ff_design.error().Format();
+  const SignalId q_sig = *ff_design->FindSignal("top.q");
+  const SignalId clk_sig = *ff_design->FindSignal("top.clk");
+
+  for (BackendKind bk : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+    RunOptions opts;
+    opts.backend = bk;
+    opts.threads = (bk == BackendKind::kCpuParallel) ? 4u : 1u;
+    Kernel k(*ff_design, opts);
+    // Step delta-by-delta until t=10 after `always_ff @(posedge clk)` has queued `q <= d`
+    // in Active, right before the NBA region commits.
+    bool injected = false;
+    for (int step = 0; step < 32; ++step) {
+      auto sr = k.StepDelta(1u);
+      ASSERT_TRUE(sr.has_value()) << sr.error().Format();
+      if (sr->end_time == 10u && k.State().ReadEffective(clk_sig)->ToU64().value_or(0u) == 1u) {
+        // Advance one more delta so the posedge-triggered `always_ff` executes in Active.
+        auto sr2 = k.StepDelta(1u);
+        ASSERT_TRUE(sr2.has_value()) << sr2.error().Format();
+        ASSERT_EQ(sr2->end_time, 10u);
+        ASSERT_TRUE(k.ExternalDeposit(q_sig, Logic4::FromU64(32u, 0xDEAD'BEEFu, false)).has_value());
+        ASSERT_EQ(k.State().ReadEffective(q_sig)->ToU64().value_or(0u), 0xDEAD'BEEFu);
+        injected = true;
+        break;
+      }
+    }
+    ASSERT_TRUE(injected);
+    auto fin = k.Run();
+    ASSERT_TRUE(fin.has_value()) << fin.error().Format();
+    EXPECT_EQ(k.State().ReadEffective(q_sig)->ToU64().value_or(0u), 0x1111'2222u)
+        << "Restoring `q <= old_val` NBA must not be dropped during delta-bounded StepDelta";
+  }
+}
+
+// =============================================================================
+// 26. CommitArrayWrite & WriteArrayElem Fast Paths, Forces, Lazy Init & Hooks
+// =============================================================================
+
+TEST(SvppSimPerfMemoryTest, CommitArrayWriteAndWriteArrayElemFastPathParity) {
+  struct ArrChangeRec {
+    uint64_t time = 0;
+    uint32_t arr_raw = 0;
+    uint32_t idx = 0;
+    Logic4 val;
+    bool operator==(const ArrChangeRec&) const noexcept = default;
+  };
+  struct ArrHook final : PhaseHook {
+    std::vector<ArrChangeRec> events;
+    [[nodiscard]] bool WantsSignalChanges() const noexcept override { return true; }
+    [[nodiscard]] bool MayMutateState() const noexcept override { return false; }
+    [[nodiscard]] bool WantsDeltaEvents() const noexcept override { return false; }
+    [[nodiscard]] bool WantsAssertionEvents() const noexcept override { return false; }
+    void OnArrayValueChange(uint64_t time, uint32_t /*delta*/, svpp::ArrayId arr,
+                            uint32_t linear_idx, const Logic4& value,
+                            ProcessId /*driver*/) override {
+      events.push_back(
+          ArrChangeRec{.time = time, .arr_raw = arr.raw, .idx = linear_idx, .val = value});
+    }
+  };
+
+  constexpr std::string_view kSv = R"sv(
+module top;
+  logic [31:0] mem [0:7];
+  logic signed [15:0] smem [0:3];
+  logic [95:0] wide_mem [0:3];
+  bit   [31:0] bmem [0:3];
+  logic [31:0] lazy_mem [0:2047];
+  logic [31:0] obs = 32'h0;
+  int obs_wakes = 0;
+
+  always @(*) begin
+    obs = mem[0] ^ mem[1] ^ {16'h0, smem[0]} ^ wide_mem[0][31:0] ^ bmem[0] ^ lazy_mem[512];
+    obs_wakes = obs_wakes + 1;
+  end
+
+  initial begin
+    // Matching init writes on lazy_mem (under initreg=0 or initreg=1 tested below).
+    #2 lazy_mem[512] = 32'h0000_0000;
+    #2 lazy_mem[512] = 32'hFFFF_FFFF;
+    #2 lazy_mem[512] = 32'h1234_5678;
+    #2 lazy_mem[512] = 32'h1234_5678;  // unchanged write
+    #2 mem[0] = 32'hAAAA_BBBB;
+    #2 mem[0] = 32'hAAAA_BBBB;         // unchanged full write
+    #2 mem[0][15:8] = 8'hBB;           // unchanged partial-slice write
+    #2 mem[0][15:8] = 8'h55;           // changed partial-slice write
+    #2 mem[1] = 32'h1122_3344;
+    #2 smem[0] = 16'hFFFF;             // signedness mismatch exact-width write
+    #2 smem[0] = -16'sd1;              // unchanged write
+    #2 wide_mem[0] = 96'h0123_4567_89AB_CDEF_55AA_33CC;
+    #2 wide_mem[0] = 96'h0123_4567_89AB_CDEF_55AA_33CC;  // unchanged wide write
+    #2 bmem[0] = 32'h0000_00FF;
+    #2 bmem[0] = 32'h0000_00FF;        // unchanged 2-state write
+    #2 bmem[0] = 32'hxxxx_0000;        // 2-state X coercion to 0
+    #2 $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("array_write_fastpath.sv", std::string(kSv));
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const svpp::ArrayId mem_arr = *design->FindArray("top.mem");
+  const svpp::ArrayId lazy_arr = *design->FindArray("top.lazy_mem");
+  const SignalId obs_sig = *design->FindSignal("top.obs");
+  const SignalId wakes_sig = *design->FindSignal("top.obs_wakes");
+
+  for (svpp::sim::InitRegMode irm : {svpp::sim::InitRegMode::kZero, svpp::sim::InitRegMode::kOne}) {
+    auto run_arr = [&](BackendKind bk, uint32_t threads, ArrHook* hook) {
+      RunOptions opts;
+      opts.backend = bk;
+      opts.threads = threads;
+      opts.initreg.mode = irm;
+      opts.initreg.mode_explicit = true;
+      Kernel k(*design, opts);
+      if (hook != nullptr) k.SetPhaseHook(hook);
+      auto r = k.Run();
+      EXPECT_TRUE(r.has_value()) << (r.has_value() ? "" : r.error().Format());
+      return std::tuple{
+          k.State().ReadEffective(obs_sig).value(),
+          k.State().ReadEffective(wakes_sig).value(),
+          k.State().ReadArrayElem(mem_arr, 0u).value(),
+          k.State().ReadArrayElem(lazy_arr, 512u).value(),
+      };
+    };
+
+    const auto res_s_nh = run_arr(BackendKind::kCpuScalar, 1u, nullptr);
+    const auto res_p_nh = run_arr(BackendKind::kCpuParallel, 4u, nullptr);
+    ArrHook hook_s;
+    ArrHook hook_p;
+    const auto res_s_h = run_arr(BackendKind::kCpuScalar, 1u, &hook_s);
+    const auto res_p_h = run_arr(BackendKind::kCpuParallel, 4u, &hook_p);
+
+    EXPECT_EQ(res_s_nh, res_p_nh);
+    EXPECT_EQ(res_s_nh, res_s_h);
+    EXPECT_EQ(res_s_h, res_p_h);
+    EXPECT_EQ(hook_s.events, hook_p.events);
+    EXPECT_EQ(std::get<2>(res_s_nh).ToU64().value_or(0u), 0xAAAA'55BBu);
+    EXPECT_EQ(std::get<3>(res_s_nh).ToU64().value_or(0u), 0x1234'5678u);
+
+    // Count lazy_mem[512] callbacks: initreg=0 skips t=2 (0->0), initreg=1 fires at t=2 (all1->0).
+    size_t lazy_cbs = 0u;
+    for (const auto& ev : hook_s.events) {
+      if (ev.arr_raw == lazy_arr.raw && ev.idx == 512u) ++lazy_cbs;
+    }
+    EXPECT_EQ(lazy_cbs, (irm == svpp::sim::InitRegMode::kZero) ? 2u : 3u);
+  }
+
+  // Forced array element: writes while forced must not emit callbacks; release restores driven.
+  constexpr std::string_view kForceArrSv = R"sv(
+module top;
+  logic [31:0] arr [0:3];
+  initial begin
+    #2 arr[1] = 32'h1111_1111;
+    #6 arr[1] = 32'h2222_2222;
+    #4 arr[1][7:0] = 8'h99;
+    #8 $finish;
+  end
+endmodule
+)sv";
+  auto fdesign = CompileString("force_array_write.sv", std::string(kForceArrSv));
+  ASSERT_TRUE(fdesign.has_value()) << fdesign.error().Format();
+  const svpp::ArrayId farr = *fdesign->FindArray("top.arr");
+
+  ArrHook fhook;
+  Kernel fk(*fdesign);
+  fk.SetPhaseHook(&fhook);
+  // Step past t=2 write, force arr[1]=0xCCCC_CCCC at t=4, let t=8 and t=12 writes run under force,
+  // then release at t=14.
+  ASSERT_TRUE(fk.RunUntil(4u).has_value());
+  ASSERT_EQ(fk.State().ReadArrayElem(farr, 1u)->ToU64().value_or(0u), 0x1111'1111u);
+  ASSERT_TRUE(fk.ExternalForceArrayElem(farr, 1u, Logic4::FromU64(32u, 0xCCCC'CCCCu, false)).has_value());
+  const size_t cbs_after_force = fhook.events.size();
+  ASSERT_TRUE(fk.RunUntil(14u).has_value());
+  // Writes at t=8 and t=12 happened while forced: zero new OnArrayValueChange callbacks!
+  EXPECT_EQ(fhook.events.size(), cbs_after_force);
+  EXPECT_EQ(fk.State().ReadArrayElem(farr, 1u)->ToU64().value_or(0u), 0xCCCC'CCCCu);
+  ASSERT_TRUE(fk.ExternalReleaseArrayElem(farr, 1u).has_value());
+  // Release restores underlying driven value updated by t=8 full write + t=12 slice write.
+  EXPECT_EQ(fk.State().ReadArrayElem(farr, 1u)->ToU64().value_or(0u), 0x2222'2299u);
+  EXPECT_EQ(fhook.events.size(), cbs_after_force + 1u);
+  ASSERT_TRUE(fk.Run().has_value());
+}
+
+TEST(SvppSimPerfMemoryTest, MutatingPhaseHookMidCombWavePreservesUnchangedWrite) {
+  // Custom PhaseHook inherits default `MayMutateState() == true`. When `a` changes in a
+  // combinational wave, it synchronously mutates `b` via `ExternalDeposit(b, 1)` before the
+  // higher-PID `always_comb b = x & y;` commits its unchanged write `0`. Comb unchanged-write
+  // filtering must stay disabled so `b` is restored to `0` identically in scalar and parallel.
+  struct MidCombMutatingHook final : PhaseHook {
+    Kernel* kernel = nullptr;
+    SignalId a_sig = SignalId::Invalid();
+    SignalId b_sig = SignalId::Invalid();
+    uint32_t mutations = 0u;
+    [[nodiscard]] bool WantsSignalChanges() const noexcept override { return true; }
+    [[nodiscard]] bool WantsDeltaEvents() const noexcept override { return false; }
+    [[nodiscard]] bool WantsAssertionEvents() const noexcept override { return false; }
+    void OnValueChange(uint64_t time, uint32_t /*delta*/, SignalId sig, const Logic4& value,
+                       ProcessId /*driver*/) override {
+      if (time == 10u && sig == a_sig && value.ToU64().value_or(0u) == 1u && mutations == 0u) {
+        ++mutations;
+        EXPECT_TRUE(kernel->ExternalDeposit(b_sig, Logic4::FromU64(1u, 1u, false)).has_value());
+      }
+    }
+  };
+
+  std::string sv = R"sv(
+module heavy_comb_pad (
+  input  logic [31:0] in_v,
+  output logic [31:0] out_v
+);
+  always_comb begin
+    logic [31:0] acc;
+    acc = in_v;
+    for (int k = 0; k < 16; k++) acc = (acc << 1) ^ (acc >> 3) ^ 32'(k * 13 + 7);
+    out_v = acc;
+  end
+endmodule
+
+module top;
+  logic x = 1'b0;
+  logic y = 1'b0;
+  logic a = 1'b0;
+  logic b = 1'b0;
+  logic [31:0] pad_in = 32'h0;
+  always_comb a = x;
+)sv";
+  // Pad enough parallel comb work so `kCpuParallel` exceeds `kParallelCostCutoff` and runs
+  // multi-threaded comb evaluation with `b = x & y` at a higher ProcessId than `a = x`.
+  for (int i = 0; i < 16; ++i) {
+    sv += fmt::format(
+        "  logic [31:0] pad_out_{0};\n"
+        "  heavy_comb_pad u_pad_{0} (.in_v(pad_in + 32'd{0}), .out_v(pad_out_{0}));\n",
+        i);
+  }
+  sv += R"sv(
+  always_comb b = x & y;
+
+  initial begin
+    #10 begin
+      x = 1'b1;
+      pad_in = 32'h1234_5678;
+    end
+    #10 $finish;
+  end
+endmodule
+)sv";
+
+  auto design = CompileString("mutating_hook_mid_comb.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+  const SignalId a_sig = *design->FindSignal("top.a");
+  const SignalId b_sig = *design->FindSignal("top.b");
+
+  for (BackendKind bk : {BackendKind::kCpuScalar, BackendKind::kCpuParallel}) {
+    RunOptions opts;
+    opts.backend = bk;
+    opts.threads = (bk == BackendKind::kCpuParallel) ? 4u : 1u;
+    Kernel k(*design, opts);
+    MidCombMutatingHook hook;
+    hook.kernel = &k;
+    hook.a_sig = a_sig;
+    hook.b_sig = b_sig;
+    EXPECT_TRUE(hook.MayMutateState());
+    k.SetPhaseHook(&hook);
+    auto r = k.Run();
+    ASSERT_TRUE(r.has_value()) << r.error().Format();
+    EXPECT_EQ(hook.mutations, 1u);
+    EXPECT_EQ(k.State().ReadEffective(a_sig)->ToU64().value_or(99u), 1u);
+    EXPECT_EQ(k.State().ReadEffective(b_sig)->ToU64().value_or(99u), 0u)
+        << "Higher-PID unchanged comb write `b = x & y` must overwrite mid-wave ExternalDeposit";
+  }
+}
+
 }  // namespace

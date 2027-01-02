@@ -416,6 +416,16 @@ class PhaseHook {
   ///         hook.
   [[nodiscard]] virtual bool WantsSignalChanges() const noexcept { return true; }
 
+  /// @brief Returns true if callbacks on this hook may mutate simulator state
+  ///        (e.g., via `ExternalDeposit`, `vpi_put_value`, or `cbNBASynch`).
+  ///
+  /// Defaults to `true` for safety. Pure read-only observers (such as waveform
+  /// recorders) may override this to `false` (forwarding to any chained hook)
+  /// to keep parallel combinational unchanged-write filtering active.
+  ///
+  /// @return True when callbacks on this hook may mutate simulator state.
+  [[nodiscard]] virtual bool MayMutateState() const noexcept { return true; }
+
   /// @brief Returns true iff this hook observes exact per-delta combinational wave boundaries.
   ///
   /// Defaults to `true` for backward compatibility so delta-accurate recorders preserve every

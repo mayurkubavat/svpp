@@ -199,6 +199,12 @@ class FstRecorder final : public sim::PhaseHook {
            (chained_ != nullptr && chained_->WantsSignalChanges());
   }
 
+  /// @brief Reports whether the optional chained hook may mutate simulator state.
+  /// @return True iff `chained_` is attached and may mutate simulator state; `false` otherwise.
+  [[nodiscard]] bool MayMutateState() const noexcept override {
+    return chained_ != nullptr && chained_->MayMutateState();
+  }
+
   /// @brief Reports whether the optional chained hook observes exact delta boundaries.
   /// @return True iff `chained_` is attached and wants delta events; `false` otherwise.
   [[nodiscard]] bool WantsDeltaEvents() const noexcept override {

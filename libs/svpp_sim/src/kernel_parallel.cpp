@@ -394,7 +394,7 @@ Status Kernel::Impl::RunSplittableCombBlock(const ir::SimDesign& design, StateBu
       .nparts = nparts,
       .record_branches = WantsBranchDecisions(),
       .record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr),
-      .filter_unchanged = CanFilterParallelUnchangedWrites(),
+      .filter_unchanged = CanFilterParallelUnchangedWrites(/*for_ff_nba=*/false),
   };
 
   auto work = [](void* raw, uint32_t w) {
@@ -464,7 +464,7 @@ Status Kernel::Impl::RunParallelCombWave(const ir::SimDesign& design, StateBuffe
       (owner_kernel_->options_.backend == BackendKind::kCpuParallel && plan.num_partitions > 1u);
   const bool record_branches = WantsBranchDecisions();
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
-  const bool can_filter_comb = CanFilterParallelUnchangedWrites();
+  const bool can_filter_comb = CanFilterParallelUnchangedWrites(/*for_ff_nba=*/false);
   const bool no_observer_fast_env =
       owner_kernel_ != nullptr && !HookWantsSignalChanges() && !record_branches &&
       owner_kernel_->code_cov_ == nullptr && owner_kernel_->lp_ == nullptr &&
@@ -647,7 +647,8 @@ Status Kernel::Impl::RunParallelFfWave(const ir::SimDesign& design, StateBuffer&
   const bool record_branches = WantsBranchDecisions();
   const bool record_cov = (owner_kernel_ != nullptr && owner_kernel_->code_cov_ != nullptr);
   const bool can_filter_nba = narrow_nba_queue.empty() && nba_signal_queue.empty() &&
-                              nba_synch_callbacks.empty() && CanFilterParallelUnchangedWrites();
+                              nba_synch_callbacks.empty() &&
+                              CanFilterParallelUnchangedWrites(/*for_ff_nba=*/true);
 
   uint32_t active_workers = 1u;
   if (!dispatch_parallel) {

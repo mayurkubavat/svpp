@@ -455,7 +455,7 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
   }
   net_drivers[ni][di] = (new_ptr == &resized_buf)
                             ? std::move(resized_buf)
-                            : (slice_val.IsSigned() ? slice_val.Resize(slot.width, false)
+                            : (slice_val.IsSigned() ? slice_val.ResizeForAssign(slot.width, false)
                                                     : slice_val);
 
   const auto nr_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
@@ -501,7 +501,8 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
     return;
   }
   if (can_fast_net && ni < net_disjoint_state_.size() && net_disjoint_state_[ni] == 2u) {
-    const ir::SimSignal& meta = design.signals[net.signal.Index()];
+    const size_t sidx = net.signal.Index();
+    const ir::SimSignal& meta = design.signals[sidx];
     const Logic4& drv_val = net_drivers[ni][di];
     if (!meta.four_state && !drv_val.IsKnown()) {
       WarnTwoStateXLoss(design, meta.full_path, net.signal, std::nullopt, drv_val,
@@ -512,7 +513,19 @@ void Kernel::Impl::CommitNetDriverWrite(const ir::SimDesign& design, StateBuffer
         state.DepositSliceWithChange(net.signal, slot.bit_lsb, slot.width, drv_val, prev, cur);
     if (ni < net_resolved_clean_.size()) net_resolved_clean_[ni] = 1u;
     finish_net_resolve();
-    if (changed.has_value() && *changed) OnSignalChanged(net.signal, prev, cur, driver);
+    if (changed.has_value() && *changed) {
+      const uint8_t hflags = (sidx < signal_hook_flags_.size()) ? signal_hook_flags_[sidx]
+                                                                : static_cast<uint8_t>(0xFFu);
+      if (HasNoSignalObservers(net.signal) && (hflags & ~kHookStaticFanout) == 0u) [[likely]] {
+        if ((hflags & kHookStaticFanout) != 0u) {
+          for (ProcessId pid : static_fanout[sidx]) {
+            if (pid != driver) EnqueueActive(pid);
+          }
+        }
+      } else {
+        OnSignalChanged(net.signal, prev, cur, driver);
+      }
+    }
     return;
   }
   std::vector<Logic4> full_drivers;

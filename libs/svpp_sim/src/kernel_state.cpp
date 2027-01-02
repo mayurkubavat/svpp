@@ -52,8 +52,7 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
     WarnTwoStateXLoss(design, meta.full_path, sig, std::nullopt, new_val,
                       owner_kernel_ != nullptr ? owner_kernel_->now_ : 0u);
   }
-  const bool exact = (new_val.Width() == meta.width && new_val.IsSigned() == meta.is_signed &&
-                      (meta.four_state || new_val.IsKnown()));
+  const bool exact = (new_val.Width() == meta.width && (meta.four_state || new_val.IsKnown()));
   Logic4 sized_buf;
   const Logic4* val_ptr = &new_val;
   if (!exact) {
@@ -61,11 +60,22 @@ void Kernel::Impl::CommitSignalWrite(const ir::SimDesign& design, StateBuffer& s
     if (!meta.four_state) sized_buf = sized_buf.ToTwoState();
     val_ptr = &sized_buf;
   }
+  const size_t sidx = sig.Index();
+  const uint8_t hflags =
+      (sidx < signal_hook_flags_.size()) ? signal_hook_flags_[sidx] : static_cast<uint8_t>(0xFFu);
   if (gate_switch != nullptr && !in_gate_switch_commit_ && driver.IsValid() &&
-      (sig.Index() >= signal_hook_flags_.size() ||
-       (signal_hook_flags_[sig.Index()] & kHookGlsOrGateSwitch) != 0u)) {
+      (hflags & kHookGlsOrGateSwitch) != 0u) {
     const uint64_t cur_now = (owner_kernel_ != nullptr) ? owner_kernel_->now_ : 0u;
     if (InterceptGateSwitchDirectWrite(state, sig, *val_ptr, driver, cur_now)) return;
+  }
+  if (HasNoSignalObservers(sig) && (hflags & ~kHookStaticFanout) == 0u) [[likely]] {
+    const auto changed = state.Deposit(sig, *val_ptr);
+    if (changed.has_value() && *changed && (hflags & kHookStaticFanout) != 0u) {
+      for (ProcessId pid : static_fanout[sidx]) {
+        if (pid != driver) EnqueueActive(pid);
+      }
+    }
+    return;
   }
   Logic4 prev, cur;
   const auto changed = CommitOrInterceptGls(design, state, sig, *val_ptr, prev, cur, driver);
@@ -521,42 +531,46 @@ void Kernel::Impl::CommitArrayWrite(StateBuffer& state, ArrayId arr, uint32_t li
       return;
     }
   }
-  const auto old_val = state.ReadArrayElem(arr, linear_idx);
-  if (!old_val.has_value()) {
-    return;
-  }
-  const Logic4 updated =
-      slice_lsb.has_value()
-          ? ApplySliceWrite(state.ReadArrayElemDriven(arr, linear_idx).value_or(*old_val), val,
-                            *slice_lsb, slice_width)
-          : val;
-  const auto wr = state.WriteArrayElem(arr, linear_idx, updated);
-  if (!wr.has_value()) {
-    return;
-  }
-  const auto after_val = state.ReadArrayElem(arr, linear_idx);
-  if (after_val.has_value() && *after_val != *old_val) {
-    NotifyArrayElemChanged(arr, linear_idx, *after_val);
-    if (owner_kernel_ != nullptr && arr.Index() < sva_by_async_abort_array.size() &&
-        !sva_by_async_abort_array[arr.Index()].empty()) {
-      CheckAsyncSvaAbortsForArray(owner_kernel_->design_, state, arr, owner_kernel_->now_);
+  Result<bool> wr = false;
+  if (!slice_lsb.has_value()) {
+    wr = state.WriteArrayElem(arr, linear_idx, val);
+  } else {
+    const auto driven = state.ReadArrayElemDriven(arr, linear_idx);
+    if (!driven.has_value()) {
+      return;
     }
+    const Logic4 updated = ApplySliceWrite(*driven, val, *slice_lsb, slice_width);
+    wr = state.WriteArrayElem(arr, linear_idx, updated);
+  }
+  if (!wr.has_value() || !*wr) {
+    return;
+  }
+  std::optional<Logic4> after_val;
+  if (owner_kernel_ != nullptr && (vcd.IsOpen() || HookWantsSignalChanges())) {
+    if (auto cur = state.ReadArrayElem(arr, linear_idx); cur.has_value()) {
+      after_val = std::move(*cur);
+    }
+  }
+  NotifyArrayElemChanged(arr, linear_idx, after_val ? &*after_val : nullptr);
+  if (owner_kernel_ != nullptr && arr.Index() < sva_by_async_abort_array.size() &&
+      !sva_by_async_abort_array[arr.Index()].empty()) {
+    CheckAsyncSvaAbortsForArray(owner_kernel_->design_, state, arr, owner_kernel_->now_);
   }
 }
 
 void Kernel::Impl::NotifyArrayElemChanged(ArrayId arr, uint32_t linear_idx,
-                                          const Logic4& after_val) {
+                                          const Logic4* after_val) {
   InvalidateSimArrayViews(arr);
   if (const bool want_vc = HookWantsSignalChanges();
-      owner_kernel_ != nullptr && (vcd.IsOpen() || want_vc)) {
+      after_val != nullptr && owner_kernel_ != nullptr && (vcd.IsOpen() || want_vc)) {
     const auto wv_t0 = phase_profile_enabled_ ? std::chrono::steady_clock::now()
                                               : std::chrono::steady_clock::time_point{};
     if (vcd.IsOpen()) {
-      vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, after_val);
+      vcd.RecordArrayChange(owner_kernel_->now_, arr, linear_idx, *after_val);
     }
     if (want_vc) {
       owner_kernel_->hook_->OnArrayValueChange(owner_kernel_->now_, current_delta, arr, linear_idx,
-                                               after_val, ProcessId::Invalid());
+                                               *after_val, ProcessId::Invalid());
     }
     if (phase_profile_enabled_) [[unlikely]] {
       phase_stats_.wave_dump_ns +=
