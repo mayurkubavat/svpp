@@ -17,4 +17,5 @@ Checks: >
   readability-simplify-boolean-expr
 WarningsAsErrors: '*'
 HeaderFilterRegex: '(libs|apps)/svpp.*/(include|src)/.*\.(hpp|h)$'
+ExcludeHeaderFilterRegex: '.*_generated\.h$'
 FormatStyle: file

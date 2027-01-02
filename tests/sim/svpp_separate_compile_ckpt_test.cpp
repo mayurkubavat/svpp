@@ -5,6 +5,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cstdlib>
 #include <filesystem>
@@ -12,6 +13,7 @@
 #include <string>
 #include <vector>
 
+#include "sv/db/svdb.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/frontend/separate_compile.hpp"
 #include "svpp/sim/checkpoint.hpp"
@@ -824,6 +826,527 @@ TEST(SvppSeparateCompileCkptTest, IrCacheStructuralFingerprintMismatchHardEvicts
   for (const auto& entry : std::filesystem::directory_iterator(tmp.dir)) {
     EXPECT_EQ(entry.path().filename().string().find(".tmp."), std::string::npos);
   }
+}
+
+TEST(SvppSeparateCompileCkptTest, AnalyzeWritesSvdbV3AndElaborateHydratesWithCasHits) {
+  ScopedTempDir tmp("svdb_v3_sep");
+  const auto lib_dir = tmp.dir / "libs";
+  const auto inc_dir = tmp.dir / "inc";
+  std::filesystem::create_directories(inc_dir);
+  const auto hdr_svh = inc_dir / "lane_cfg.svh";
+  const auto rtl_sv = tmp.dir / "rtl.sv";
+  const auto tb_sv = tmp.dir / "tb.sv";
+
+  WriteText(hdr_svh, "localparam int LANE_ADD = 7;\n");
+  WriteText(rtl_sv, R"(
+module lane_core(input logic [7:0] a, output logic [7:0] y);
+  `include "lane_cfg.svh"
+  assign y = a + 8'(LANE_ADD);
+endmodule
+)");
+  WriteText(tb_sv, R"(
+module top;
+  logic [7:0] a = 8'd10, y;
+  lane_core u_lane(.a(a), .y(y));
+  initial begin
+    #5;
+    $display("SVDB_V3 y=%0d", y);
+    $finish;
+  end
+endmodule
+)");
+
+  AnalyzeOptions rtl_opts{.work_library = "rtl_lib", .lib_root_dir = lib_dir};
+  rtl_opts.compile_opts.include_dirs = {inc_dir};
+  auto a_rtl = AnalyzeToLibrary({rtl_sv}, rtl_opts);
+  ASSERT_TRUE(a_rtl.has_value()) << a_rtl.error().Format();
+  ASSERT_EQ(a_rtl->analyzed_units.size(), 1u);
+  const auto& rtl_rec = a_rtl->analyzed_units[0];
+  EXPECT_FALSE(rtl_rec.cached_svdb_relpath.empty());
+  EXPECT_FALSE(rtl_rec.included_files.empty());
+
+  const auto rtl_svdb = lib_dir / "rtl_lib" / rtl_rec.cached_svdb_relpath;
+  ASSERT_TRUE(std::filesystem::is_regular_file(rtl_svdb));
+  auto svdb_view = sv::db::MappedSvdbView::Open(rtl_svdb);
+  ASSERT_TRUE(svdb_view.has_value()) << svdb_view.error().Format();
+  EXPECT_EQ(svdb_view->Header().format_version, sv::db::kSvdbFormatVersion);
+
+  // Verify LogicalLibrary persists cached_svdb_relpath and included_files across disk reload.
+  auto reloaded_lib = LoadLogicalLibrary(lib_dir, "rtl_lib");
+  ASSERT_TRUE(reloaded_lib.has_value()) << reloaded_lib.error().Format();
+  const auto* reloaded_unit = reloaded_lib->FindUnit("lane_core");
+  ASSERT_NE(reloaded_unit, nullptr);
+  EXPECT_EQ(reloaded_unit->cached_svdb_relpath, rtl_rec.cached_svdb_relpath);
+  EXPECT_EQ(reloaded_unit->included_files, rtl_rec.included_files);
+
+  AnalyzeOptions tb_opts{.work_library = "tb_lib", .lib_root_dir = lib_dir};
+  auto a_tb = AnalyzeToLibrary({tb_sv}, tb_opts);
+  ASSERT_TRUE(a_tb.has_value()) << a_tb.error().Format();
+  ASSERT_EQ(a_tb->analyzed_units.size(), 1u);
+  ASSERT_TRUE(
+      std::filesystem::is_regular_file(lib_dir / "tb_lib" / a_tb->analyzed_units[0].cached_svdb_relpath));
+
+  ElaborateSnapshotOptions eopts;
+  eopts.lib_root_dir = lib_dir;
+  eopts.library_search_order = {"tb_lib", "rtl_lib"};
+  eopts.top_module = "top";
+  eopts.compile_opts.cu_mode = CompilationUnitMode::kSfcu;
+  auto elab = ElaborateFromLibraries(eopts);
+  ASSERT_TRUE(elab.has_value()) << elab.error().Format();
+  EXPECT_GT(elab->cache_stats.unit_cas_hits, 0u);
+
+  Kernel k_elab(elab->design);
+  auto r_elab = k_elab.Run();
+  ASSERT_TRUE(r_elab.has_value()) << r_elab.error().Format();
+
+  CompileOptions ref_opts;
+  ref_opts.include_dirs = {inc_dir};
+  ref_opts.cu_mode = CompilationUnitMode::kSfcu;
+  auto ref_design = CompileFiles({rtl_sv, tb_sv}, ref_opts);
+  ASSERT_TRUE(ref_design.has_value()) << ref_design.error().Format();
+  Kernel k_ref(*ref_design);
+  auto r_ref = k_ref.Run();
+  ASSERT_TRUE(r_ref.has_value()) << r_ref.error().Format();
+
+  EXPECT_EQ(r_elab->stdout_text, "SVDB_V3 y=17\n");
+  EXPECT_EQ(r_elab->stdout_text, r_ref->stdout_text);
+  ExpectStateBuffersBitIdentical(*ref_design, k_elab.State(), k_ref.State());
+}
+
+TEST(SvppSeparateCompileCkptTest, ReducedInterfaceSummary128BitEarlyCutoff) {
+  ScopedTempDir tmp("svbmi_128");
+  const auto lib_dir = tmp.dir / "libs";
+
+  const std::string base_src = R"(
+package cfg_pkg;
+  typedef logic [7:0] word_t;
+endpackage
+module calc #(parameter int W = 8) (
+  input logic [W-1:0] a,
+  output logic [W-1:0] y
+);
+  assign y = a + W'(1);
+endmodule
+)";
+  const std::string comment_and_body_edit = R"(
+// Extra comment shifting line numbers cleanly.
+
+package cfg_pkg;
+  typedef logic [7:0] word_t;
+endpackage
+
+module calc #(parameter int W = 8) (
+  input logic [W-1:0] a,
+  output logic [W-1:0] y
+);
+  // Internal implementation changed; public interface unchanged.
+  logic [W-1:0] tmp_val;
+  always_comb tmp_val = a + W'(2);
+  assign y = tmp_val;
+endmodule
+)";
+  const std::string port_and_param_edit = R"(
+package cfg_pkg;
+  typedef logic [15:0] word_t;
+endpackage
+module calc #(parameter int W = 16) (
+  input logic [W-1:0] a,
+  output logic [W-1:0] y
+);
+  assign y = a + W'(1);
+endmodule
+)";
+
+  const AnalyzeOptions opts{.work_library = "work", .lib_root_dir = lib_dir};
+  auto a1 = AnalyzeBuffersToLibrary({{"calc.sv", base_src}}, opts);
+  ASSERT_TRUE(a1.has_value()) << a1.error().Format();
+  ASSERT_GE(a1->analyzed_units.size(), 2u);
+  const uint64_t h1_lo = a1->analyzed_units[0].interface_sig_hash;
+  const uint64_t h1_hi = a1->analyzed_units[0].interface_sig_hash_hi;
+  EXPECT_TRUE(h1_lo != 0u || h1_hi != 0u);
+
+  auto a2 = AnalyzeBuffersToLibrary({{"calc.sv", comment_and_body_edit}}, opts);
+  ASSERT_TRUE(a2.has_value()) << a2.error().Format();
+  EXPECT_EQ(a2->analyzed_units[0].interface_sig_hash, h1_lo);
+  EXPECT_EQ(a2->analyzed_units[0].interface_sig_hash_hi, h1_hi);
+
+  auto a3 = AnalyzeBuffersToLibrary({{"calc.sv", port_and_param_edit}}, opts);
+  ASSERT_TRUE(a3.has_value()) << a3.error().Format();
+  EXPECT_TRUE(a3->analyzed_units[0].interface_sig_hash != h1_lo ||
+              a3->analyzed_units[0].interface_sig_hash_hi != h1_hi);
+}
+
+TEST(SvppSeparateCompileCkptTest, UnitCasPersistentTwoTierDepManifestAndInvalidation) {
+  ScopedTempDir tmp("unit_cas_dep");
+  const auto inc_dir = tmp.dir / "inc";
+  const auto cas_dir = tmp.dir / "cas";
+  std::filesystem::create_directories(inc_dir);
+
+  const auto hdr_svh = inc_dir / "pkg_vals.svh";
+  const auto pkg_sv = tmp.dir / "my_pkg.sv";
+  const auto tb_sv = tmp.dir / "tb.sv";
+
+  WriteText(hdr_svh, "localparam int MAGIC_VAL = 42;\n");
+  WriteText(pkg_sv, R"(
+`define HDR_PATH "pkg_vals.svh"
+package my_pkg;
+  `include `HDR_PATH
+  function automatic int compute(int x);
+    return x + MAGIC_VAL;
+  endfunction
+endpackage
+)");
+  WriteText(tb_sv, R"(
+module top;
+  import my_pkg::*;
+  initial begin
+    $display("CAS_VAL=%0d", compute(10));
+    $finish;
+  end
+endmodule
+)");
+
+  CompileOptions opts;
+  opts.include_dirs = {inc_dir};
+  opts.cu_mode = CompilationUnitMode::kSfcu;
+  opts.unit_cache_dir = cas_dir;
+
+  // 1. Cold run: 2 misses, 0 hits, resolved_dep_files captures macro-expanded include header.
+  CompileResult cold = CompileFilesWithDiagnostics({pkg_sv, tb_sv}, opts);
+  ASSERT_TRUE(cold.Ok()) << cold.diagnostics.FirstError().Format();
+  EXPECT_EQ(cold.unit_cas_misses, 2u);
+  EXPECT_EQ(cold.unit_cas_hits, 0u);
+  const std::string canon_hdr = std::filesystem::weakly_canonical(hdr_svh).string();
+  EXPECT_NE(std::ranges::find(cold.resolved_dep_files, canon_hdr), cold.resolved_dep_files.end());
+
+  Kernel k_cold(*cold.design);
+  auto r_cold = k_cold.Run();
+  ASSERT_TRUE(r_cold.has_value()) << r_cold.error().Format();
+  EXPECT_EQ(r_cold->stdout_text, "CAS_VAL=52\n");
+
+  // 2. Warm run: 2 hits, 0 misses, resolved_dep_files still includes hdr_svh, bit-identical sim.
+  CompileResult warm = CompileFilesWithDiagnostics({pkg_sv, tb_sv}, opts);
+  ASSERT_TRUE(warm.Ok()) << warm.diagnostics.FirstError().Format();
+  EXPECT_EQ(warm.unit_cas_hits, 2u);
+  EXPECT_EQ(warm.unit_cas_misses, 0u);
+  EXPECT_NE(std::ranges::find(warm.resolved_dep_files, canon_hdr), warm.resolved_dep_files.end());
+
+  Kernel k_warm(*warm.design);
+  auto r_warm = k_warm.Run();
+  ASSERT_TRUE(r_warm.has_value()) << r_warm.error().Format();
+  EXPECT_EQ(r_warm->stdout_text, r_cold->stdout_text);
+  ExpectStateBuffersBitIdentical(*cold.design, k_warm.State(), k_cold.State());
+
+  // 3. Edit ONLY included header -> my_pkg.sv invalidates cleanly (1 miss), tb.sv still hits!
+  WriteText(hdr_svh, "localparam int MAGIC_VAL = 100;\n");
+  CompileResult inv = CompileFilesWithDiagnostics({pkg_sv, tb_sv}, opts);
+  ASSERT_TRUE(inv.Ok()) << inv.diagnostics.FirstError().Format();
+  EXPECT_EQ(inv.unit_cas_misses, 1u);
+  EXPECT_EQ(inv.unit_cas_hits, 1u);
+
+  Kernel k_inv(*inv.design);
+  auto r_inv = k_inv.Run();
+  ASSERT_TRUE(r_inv.has_value()) << r_inv.error().Format();
+  EXPECT_EQ(r_inv->stdout_text, "CAS_VAL=110\n");
+
+  // 4. Subsequent warm run hits both units again with the updated header digest.
+  CompileResult warm2 = CompileFilesWithDiagnostics({pkg_sv, tb_sv}, opts);
+  ASSERT_TRUE(warm2.Ok()) << warm2.diagnostics.FirstError().Format();
+  EXPECT_EQ(warm2.unit_cas_hits, 2u);
+  EXPECT_EQ(warm2.unit_cas_misses, 0u);
+}
+
+TEST(SvppSeparateCompileCkptTest, ResolveLibMapClosureFollowsNestedIncludesAndGlobs) {
+  ScopedTempDir tmp("libmap_closure");
+  const auto sub_dir = tmp.dir / "sub";
+  const auto inc_a = tmp.dir / "inc_a";
+  const auto inc_b = sub_dir / "inc_b";
+  std::filesystem::create_directories(inc_a);
+  std::filesystem::create_directories(inc_b);
+
+  const auto cell_a = sub_dir / "cell_a.sv";
+  const auto cell_b = sub_dir / "cell_b.sv";
+  const auto top_cell = tmp.dir / "top_cell.sv";
+  const auto child_map = sub_dir / "child.map";
+  const auto top_map = tmp.dir / "top.map";
+
+  WriteText(cell_a, "module cell_a; endmodule\n");
+  WriteText(cell_b, "module cell_b; endmodule\n");
+  WriteText(top_cell, "module top_cell; endmodule\n");
+  WriteText(child_map, "library cell_lib cell_*.sv -incdir inc_b;\n");
+  WriteText(top_map, "include sub/child.map;\nlibrary work_lib top_cell.sv -incdir inc_a;\n");
+
+  const std::vector<std::filesystem::path> inputs = {top_map};
+  auto closure = ResolveLibMapClosure(inputs);
+  ASSERT_TRUE(closure.has_value()) << closure.error().Format();
+
+  const std::string canon_top = std::filesystem::weakly_canonical(top_map).string();
+  const std::string canon_child = std::filesystem::weakly_canonical(child_map).string();
+  ASSERT_EQ(closure->map_files.size(), 2u);
+  EXPECT_EQ(closure->map_files[0], canon_top);
+  EXPECT_EQ(closure->map_files[1], canon_child);
+
+  ASSERT_EQ(closure->entries.size(), 2u);
+  EXPECT_EQ(closure->entries[0].name, "cell_lib");
+  ASSERT_EQ(closure->entries[0].files.size(), 2u);
+  EXPECT_EQ(closure->entries[0].files[0], std::filesystem::weakly_canonical(cell_a).string());
+  EXPECT_EQ(closure->entries[0].files[1], std::filesystem::weakly_canonical(cell_b).string());
+  ASSERT_EQ(closure->entries[0].incdirs.size(), 1u);
+  EXPECT_EQ(closure->entries[0].incdirs[0], std::filesystem::weakly_canonical(inc_b).string());
+
+  EXPECT_EQ(closure->entries[1].name, "work_lib");
+  ASSERT_EQ(closure->entries[1].files.size(), 1u);
+  EXPECT_EQ(closure->entries[1].files[0], std::filesystem::weakly_canonical(top_cell).string());
+  ASSERT_EQ(closure->entries[1].incdirs.size(), 1u);
+  EXPECT_EQ(closure->entries[1].incdirs[0], std::filesystem::weakly_canonical(inc_a).string());
+
+  // Missing lib.map returns kIo cleanly.
+  const std::vector<std::filesystem::path> missing_inputs = {tmp.dir / "missing.map"};
+  auto bad = ResolveLibMapClosure(missing_inputs);
+  ASSERT_FALSE(bad.has_value());
+  EXPECT_EQ(bad.error().code, ErrorCode::kIo);
+}
+
+TEST(SvppSeparateCompileCkptTest, UnitCasIncludeShadowingInvalidatesOnEarlierIncdirAndRootDir) {
+  ScopedTempDir tmp("unit_cas_shadow");
+  const auto inc1 = tmp.dir / "inc1";
+  const auto inc2 = tmp.dir / "inc2";
+  const auto root_dir = tmp.dir / "src";
+  const auto cas_dir = tmp.dir / "cas";
+  std::filesystem::create_directories(inc1);
+  std::filesystem::create_directories(inc2);
+  std::filesystem::create_directories(root_dir);
+
+  WriteText(inc2 / "cfg.svh", "localparam int SH_VAL = 11;\n");
+  const auto top_sv = root_dir / "top.sv";
+  WriteText(top_sv, R"(
+module top;
+  `include "cfg.svh"
+  initial begin
+    $display("SH_VAL=%0d", SH_VAL);
+    $finish;
+  end
+endmodule
+)");
+
+  CompileOptions opts;
+  opts.include_dirs = {inc1, inc2};
+  opts.unit_cache_dir = cas_dir;
+
+  auto run_once = [&](size_t exp_hits, size_t exp_misses, std::string_view exp_out) {
+    CompileResult r = CompileFilesWithDiagnostics({top_sv}, opts);
+    ASSERT_TRUE(r.Ok()) << r.diagnostics.FirstError().Format();
+    EXPECT_EQ(r.unit_cas_hits, exp_hits);
+    EXPECT_EQ(r.unit_cas_misses, exp_misses);
+    Kernel k(*r.design);
+    auto sim = k.Run();
+    ASSERT_TRUE(sim.has_value()) << sim.error().Format();
+    EXPECT_EQ(sim->stdout_text, exp_out);
+  };
+
+  // Cold miss + warm hit resolving inc2/cfg.svh.
+  run_once(0u, 1u, "SH_VAL=11\n");
+  run_once(1u, 0u, "SH_VAL=11\n");
+
+  // Adding higher-priority inc1/cfg.svh MUST invalidate Unit CAS via directory listing snapshot.
+  WriteText(inc1 / "cfg.svh", "localparam int SH_VAL = 22;\n");
+  run_once(0u, 1u, "SH_VAL=22\n");
+  run_once(1u, 0u, "SH_VAL=22\n");
+
+  // Adding root_dir/cfg.svh (including file's own directory) MUST also invalidate Unit CAS.
+  WriteText(root_dir / "cfg.svh", "localparam int SH_VAL = 33;\n");
+  run_once(0u, 1u, "SH_VAL=33\n");
+  run_once(1u, 0u, "SH_VAL=33\n");
+}
+
+TEST(SvppSeparateCompileCkptTest, ResolveLibMapClosureHandlesSlashStarGlobsAndIncludes) {
+  ScopedTempDir tmp("libmap_globs");
+  const auto rtl_dir = tmp.dir / "rtl";
+  const auto maps_dir = tmp.dir / "maps";
+  std::filesystem::create_directories(rtl_dir);
+  std::filesystem::create_directories(maps_dir);
+
+  const auto a_sv = rtl_dir / "a.sv";
+  const auto b_sv = rtl_dir / "b.sv";
+  const auto c_sv = rtl_dir / "c.sv";
+  WriteText(a_sv, "module a; endmodule\n");
+  WriteText(b_sv, "module b; endmodule\n");
+  WriteText(c_sv, "module c; endmodule\n");
+
+  const auto extra_map = tmp.dir / "extra.map";
+  const auto m1_map = maps_dir / "m1.map";
+  const auto m2_map = maps_dir / "m2.map";
+  const auto top_map = tmp.dir / "top.map";
+
+  WriteText(extra_map, "library extra_lib ./rtl/a.sv;\n");
+  WriteText(m1_map, "library map1_lib ../rtl/b.sv;\n");
+  WriteText(m2_map, "library map2_lib ../rtl/c.sv;\n");
+  WriteText(top_map,
+            "library rtl ./rtl/*.sv;\n"
+            "include ./extra.map;\n"
+            "include ./maps/*.map;\n");
+
+  const std::vector<std::filesystem::path> inputs = {top_map};
+  auto closure = ResolveLibMapClosure(inputs);
+  ASSERT_TRUE(closure.has_value()) << closure.error().Format();
+
+  ASSERT_EQ(closure->map_files.size(), 4u);
+  EXPECT_EQ(closure->map_files[0], std::filesystem::weakly_canonical(top_map).string());
+  EXPECT_EQ(closure->map_files[1], std::filesystem::weakly_canonical(extra_map).string());
+  EXPECT_EQ(closure->map_files[2], std::filesystem::weakly_canonical(m1_map).string());
+  EXPECT_EQ(closure->map_files[3], std::filesystem::weakly_canonical(m2_map).string());
+
+  ASSERT_EQ(closure->entries.size(), 4u);
+  EXPECT_EQ(closure->entries[0].name, "rtl");
+  EXPECT_EQ(closure->entries[0].files.size(), 3u);
+  EXPECT_EQ(closure->entries[1].name, "extra_lib");
+  EXPECT_EQ(closure->entries[2].name, "map1_lib");
+  EXPECT_EQ(closure->entries[3].name, "map2_lib");
+}
+
+TEST(SvppSeparateCompileCkptTest, UnitCasConflictingTimeunitWithIncludeFailsColdAndWarm) {
+  ScopedTempDir tmp("unit_cas_bad_ts");
+  const auto inc_dir = tmp.dir / "inc";
+  const auto cas_dir = tmp.dir / "cas";
+  std::filesystem::create_directories(inc_dir);
+
+  WriteText(inc_dir / "ts_hdr.svh", "localparam int K = 1;\n");
+  const auto bad_sv = tmp.dir / "bad_ts.sv";
+  WriteText(bad_sv, R"(
+module bad_ts;
+  timeunit 1ns;
+  timeunit 10ns;
+  `include "ts_hdr.svh"
+endmodule
+)");
+
+  CompileOptions opts;
+  opts.include_dirs = {inc_dir};
+  opts.unit_cache_dir = cas_dir;
+
+  CompileResult cold = CompileFilesWithDiagnostics({bad_sv}, opts);
+  EXPECT_FALSE(cold.Ok());
+  EXPECT_TRUE(cold.diagnostics.HasErrors());
+
+  CompileResult warm = CompileFilesWithDiagnostics({bad_sv}, opts);
+  EXPECT_FALSE(warm.Ok());
+  EXPECT_TRUE(warm.diagnostics.HasErrors());
+  EXPECT_EQ(warm.unit_cas_hits, 0u);
+}
+
+TEST(SvppSeparateCompileCkptTest, InlineWaiverInIncludedHeaderPreservedAcrossCasAndAnalyze) {
+  ScopedTempDir tmp("waiver_inc_cas");
+  const auto inc_dir = tmp.dir / "inc";
+  const auto cas_dir = tmp.dir / "cas";
+  const auto lib_dir = tmp.dir / "libs";
+  std::filesystem::create_directories(inc_dir);
+
+  WriteText(inc_dir / "waived_hdr.svh",
+            "`define INC_VAL 1\n"
+            "`define INC_VAL 2 // svlang:waive W1501\n");
+  const auto top_sv = tmp.dir / "top.sv";
+  WriteText(top_sv, R"(
+`include "waived_hdr.svh"
+module top;
+  initial begin
+    $display("V=%0d", `INC_VAL);
+    $finish;
+  end
+endmodule
+)");
+
+  // 1. Unit CAS: --no-inline-waivers run followed by default inline-waivers-enabled run.
+  CompileOptions no_waive_opts;
+  no_waive_opts.include_dirs = {inc_dir};
+  no_waive_opts.unit_cache_dir = cas_dir;
+  no_waive_opts.enable_inline_waivers = false;
+  CompileResult r_nowaive = CompileFilesWithDiagnostics({top_sv}, no_waive_opts);
+  ASSERT_TRUE(r_nowaive.Ok()) << r_nowaive.diagnostics.FirstError().Format();
+  EXPECT_GE(r_nowaive.diagnostics.WarningCount(), 1u);
+  EXPECT_EQ(r_nowaive.diagnostics.WaivedCount(), 0u);
+
+  CompileOptions waive_opts = no_waive_opts;
+  waive_opts.enable_inline_waivers = true;
+  CompileResult r_waive = CompileFilesWithDiagnostics({top_sv}, waive_opts);
+  ASSERT_TRUE(r_waive.Ok()) << r_waive.diagnostics.FirstError().Format();
+  EXPECT_EQ(r_waive.diagnostics.WarningCount(), 0u);
+  EXPECT_GE(r_waive.diagnostics.WaivedCount(), 1u);
+
+  // 2. Analyze (--no-inline-waivers) -> Elaborate (inline waivers enabled) preserves waiver.
+  AnalyzeOptions aopts{.work_library = "work", .lib_root_dir = lib_dir};
+  aopts.compile_opts.include_dirs = {inc_dir};
+  aopts.compile_opts.enable_inline_waivers = false;
+  auto ares = AnalyzeToLibrary({top_sv}, aopts);
+  ASSERT_TRUE(ares.has_value()) << ares.error().Format();
+
+  ElaborateSnapshotOptions eopts;
+  eopts.lib_root_dir = lib_dir;
+  eopts.library_search_order = {"work"};
+  eopts.top_module = "top";
+  eopts.compile_opts.enable_inline_waivers = true;
+  auto elab = ElaborateFromLibraries(eopts);
+  ASSERT_TRUE(elab.has_value()) << elab.error().Format();
+  EXPECT_EQ(elab->diagnostics.WarningCount(), 0u);
+  EXPECT_GE(elab->diagnostics.WaivedCount(), 1u);
+  EXPECT_GT(elab->cache_stats.unit_cas_hits, 0u);
+}
+
+TEST(SvppSeparateCompileCkptTest, AnalyzeSvdbInvalidatesOnTimescaleAndOptionMismatch) {
+  ScopedTempDir tmp("svdb_ts_opts");
+  const auto lib_dir = tmp.dir / "libs";
+  const auto dut_sv = tmp.dir / "dut.sv";
+
+  WriteText(dut_sv,
+            "`timescale 1ns/1ps\n"
+            "module top;\n"
+            "  initial begin #1; $display(\"TS_OK\"); $finish; end\n"
+            "endmodule\n");
+
+  AnalyzeOptions aopts{.work_library = "work", .lib_root_dir = lib_dir};
+  auto a1 = AnalyzeToLibrary({dut_sv}, aopts);
+  ASSERT_TRUE(a1.has_value()) << a1.error().Format();
+  ASSERT_EQ(a1->analyzed_units.size(), 1u);
+  const std::string svdb1 = a1->analyzed_units[0].cached_svdb_relpath;
+
+  ElaborateSnapshotOptions eopts;
+  eopts.lib_root_dir = lib_dir;
+  eopts.library_search_order = {"work"};
+  eopts.top_module = "top";
+  auto e1 = ElaborateFromLibraries(eopts);
+  ASSERT_TRUE(e1.has_value()) << e1.error().Format();
+  EXPECT_GT(e1->cache_stats.unit_cas_hits, 0u);
+  EXPECT_EQ(e1->design.timescale.unit_exp, -9);
+  EXPECT_EQ(e1->design.timescale.precision_exp, -12);
+
+  // Edit ONLY `timescale (identical tokens!) -> re-analyze -> elaborate picks up new timescale.
+  WriteText(dut_sv,
+            "`timescale 1us/1ns\n"
+            "module top;\n"
+            "  initial begin #1; $display(\"TS_OK\"); $finish; end\n"
+            "endmodule\n");
+  auto a2 = AnalyzeToLibrary({dut_sv}, aopts);
+  ASSERT_TRUE(a2.has_value()) << a2.error().Format();
+  ASSERT_EQ(a2->analyzed_units.size(), 1u);
+  EXPECT_NE(a2->analyzed_units[0].cached_svdb_relpath, svdb1);
+
+  auto e2 = ElaborateFromLibraries(eopts);
+  ASSERT_TRUE(e2.has_value()) << e2.error().Format();
+  EXPECT_GT(e2->cache_stats.unit_cas_hits, 0u);
+  EXPECT_EQ(e2->design.timescale.unit_exp, -6);
+  EXPECT_EQ(e2->design.timescale.precision_exp, -9);
+
+  // Elaborating with mismatched edition or vcs_compat_ops cleanly rejects stale .svdb hydration.
+  ElaborateSnapshotOptions e_ed = eopts;
+  e_ed.compile_opts.lrm_edition = lang::LrmEdition::kSv2012;
+  auto res_ed = ElaborateFromLibraries(e_ed);
+  ASSERT_TRUE(res_ed.has_value()) << res_ed.error().Format();
+  EXPECT_EQ(res_ed->cache_stats.unit_cas_hits, 0u);
+
+  ElaborateSnapshotOptions e_vcs = eopts;
+  e_vcs.compile_opts.vcs_compat_ops = true;
+  auto res_vcs = ElaborateFromLibraries(e_vcs);
+  ASSERT_TRUE(res_vcs.has_value()) << res_vcs.error().Format();
+  EXPECT_EQ(res_vcs->cache_stats.unit_cas_hits, 0u);
 }
 
 }  // namespace

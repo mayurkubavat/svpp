@@ -6,6 +6,7 @@ PROJECT_NUMBER         = 1.15.0
 PROJECT_BRIEF          = "Full C++23 internal architecture, libraries, CLI, and native workbench host"
 OUTPUT_DIRECTORY       = out/docs/doxygen/internals
 INPUT                  = libs/svpp_base \
+                         libs/svpp_cache \
                          libs/svpp_ir \
                          libs/svpp_frontend \
                          libs/svpp_sim \

@@ -540,16 +540,91 @@ endmodule
   ASSERT_TRUE(err_reason.has_value());
   EXPECT_FALSE(err_reason->empty());
 
-  // 3. `-libmap` remains ineligible and logs ineligibility reason.
-  const auto libmap = dir / "lib.map";
-  WriteTextFile(libmap, "library work *.sv;\n");
-  const auto lib_cache = dir / "libmap.ircache";
-  const auto r_libmap =
-      RunSvpp({"--ir-cache", lib_cache.string(), "-libmap", libmap.string(), "--json", sv.string()});
-  ASSERT_EQ(r_libmap.exit_code, 0) << r_libmap.Combined();
-  EXPECT_EQ(ExtractJsonStringField(r_libmap.stdout_text, "ir_cache_status"),
-            std::optional<std::string>("miss_ineligible"))
-      << r_libmap.stdout_text;
+  // 3. `-libmap` is cache-eligible (`miss_saved` -> `hit`) and invalidates cleanly when either
+  //    a mapped library `.sv` file or `lib.map` itself is edited.
+  const auto lm_dir = dir / "libmap_case";
+  const auto lib_a_cell = lm_dir / "lib_a" / "cell.sv";
+  const auto lib_b_cell = lm_dir / "lib_b" / "cell.sv";
+  const auto lm_top = lm_dir / "top_cfg.sv";
+  const auto libmap = lm_dir / "lib.map";
+  const auto lib_cache = lm_dir / "libmap.ircache";
+  WriteTextFile(lib_a_cell, "module lm_leaf; initial $display(\"LM_VAL=11\"); endmodule\n");
+  WriteTextFile(lib_b_cell, "module lm_leaf; initial $display(\"LM_VAL=99\"); endmodule\n");
+  WriteTextFile(lm_top, R"(
+module lm_top;
+  lm_leaf u0();
+  initial begin
+    #1 $finish;
+  end
+endmodule
+config cfg_lm;
+  design lm_top;
+  default liblist lib_a;
+endconfig
+)");
+  WriteTextFile(libmap, "library lib_a " + lib_a_cell.string() + ";\n");
+
+  const std::vector<std::string> lm_args = {
+      "--ir-cache", lib_cache.string(), "-libmap", libmap.string(),
+      "-config",    "cfg_lm",           "--json",  lm_top.string(),
+  };
+  const auto r_lm1 = RunSvpp(lm_args);
+  ASSERT_EQ(r_lm1.exit_code, 0) << r_lm1.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_lm1.stdout_text, "used_binary_cache"),
+            std::optional<bool>(false))
+      << r_lm1.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_lm1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r_lm1.stdout_text;
+  const auto lm_k1 = ExtractJsonStringField(r_lm1.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(lm_k1.has_value());
+  EXPECT_NE(ExtractJsonStringField(r_lm1.stdout_text, "stdout").value_or("").find("LM_VAL=11"),
+            std::string::npos);
+
+  // Warm run -> hit!
+  const auto r_lm_hit = RunSvpp(lm_args);
+  ASSERT_EQ(r_lm_hit.exit_code, 0) << r_lm_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_lm_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r_lm_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_lm_hit.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("hit"))
+      << r_lm_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_lm_hit.stdout_text, "ir_cache_key"), lm_k1);
+
+  // Edit mapped library `.sv` file -> invalidates & updates output!
+  WriteTextFile(lib_a_cell, "module lm_leaf; initial $display(\"LM_VAL=22\"); endmodule\n");
+  const auto r_lm2 = RunSvpp(lm_args);
+  ASSERT_EQ(r_lm2.exit_code, 0) << r_lm2.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r_lm2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r_lm2.stdout_text;
+  const auto lm_k2 = ExtractJsonStringField(r_lm2.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(lm_k2.has_value());
+  EXPECT_NE(*lm_k2, *lm_k1);
+  EXPECT_NE(ExtractJsonStringField(r_lm2.stdout_text, "stdout").value_or("").find("LM_VAL=22"),
+            std::string::npos);
+
+  // Edit `lib.map` itself to point `lib_a` at `lib_b/cell.sv` -> invalidates & updates output!
+  WriteTextFile(libmap, "library lib_a " + lib_b_cell.string() + ";\n");
+  const auto r_lm3 = RunSvpp(lm_args);
+  ASSERT_EQ(r_lm3.exit_code, 0) << r_lm3.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r_lm3.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r_lm3.stdout_text;
+  const auto lm_k3 = ExtractJsonStringField(r_lm3.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(lm_k3.has_value());
+  EXPECT_NE(*lm_k3, *lm_k2);
+  EXPECT_NE(ExtractJsonStringField(r_lm3.stdout_text, "stdout").value_or("").find("LM_VAL=99"),
+            std::string::npos);
+
+  // Subsequent warm run hits cleanly.
+  const auto r_lm3_hit = RunSvpp(lm_args);
+  ASSERT_EQ(r_lm3_hit.exit_code, 0) << r_lm3_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_lm3_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r_lm3_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_lm3_hit.stdout_text, "ir_cache_key"), lm_k3);
 
   (void)std::filesystem::remove_all(dir, ec);
 }
@@ -820,6 +895,553 @@ endmodule
             std::string::npos);
 
   std::error_code ec;
+  (void)std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SvppIrCacheCliReuseTest, DepManifestTracksMacroIncludeAndIgnoresDeadIfdefInclude) {
+  const auto dir = MakeTempDir("macro_dep_manifest");
+  const auto inc_dir = dir / "inc";
+  const auto cache_dir = dir / "cache";
+  const auto real_hdr = inc_dir / "real_hdr.svh";
+  const auto dead_hdr = inc_dir / "dead_hdr.svh";
+  const auto sv = dir / "macro_top.sv";
+
+  WriteTextFile(real_hdr, "`define MACRO_VAL 17\n");
+  WriteTextFile(dead_hdr, "`define DEAD_VAL 1\n");
+  WriteTextFile(sv, R"(
+`ifdef NEVER_DEFINED
+`include "dead_hdr.svh"
+`endif
+`define HDR_FILE "real_hdr.svh"
+`include `HDR_FILE
+module macro_top;
+  initial begin
+    $display("MACRO_VAL=%0d", `MACRO_VAL);
+    $finish;
+  end
+endmodule
+)");
+
+  const std::vector<std::string> args = {
+      "--ir-cache-dir", cache_dir.string(), "-I", inc_dir.string(), "--json", sv.string(),
+  };
+
+  // 1. Cold run: miss_saved, captures macro-expanded include in FlatBuffers DepManifest.
+  const auto r1 = RunSvpp(args);
+  ASSERT_EQ(r1.exit_code, 0) << r1.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r1.stdout_text;
+  const auto k1 = ExtractJsonStringField(r1.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k1.has_value());
+  EXPECT_NE(ExtractJsonStringField(r1.stdout_text, "stdout").value_or("").find("MACRO_VAL=17"),
+            std::string::npos);
+
+  // 2. Edit `` `ifdef NEVER_DEFINED `` dead include: DepManifest ignores it -> cache HIT!
+  WriteTextFile(dead_hdr, "`define DEAD_VAL 999\n");
+  const auto r_dead = RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-I",
+                               inc_dir.string(), "--json", sv.string()});
+  ASSERT_EQ(r_dead.exit_code, 0) << r_dead.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_dead.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r_dead.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_dead.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("hit"))
+      << r_dead.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_dead.stdout_text, "ir_cache_key"), k1);
+
+  // 3. Edit macro-expanded `real_hdr.svh`: DepManifest invalidates cleanly -> new output!
+  WriteTextFile(real_hdr, "`define MACRO_VAL 88\n");
+  const auto r2 = RunSvpp(args);
+  ASSERT_EQ(r2.exit_code, 0) << r2.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2.stdout_text, "used_binary_cache"), std::optional<bool>(false))
+      << r2.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r2.stdout_text;
+  const auto k2 = ExtractJsonStringField(r2.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k2.has_value());
+  EXPECT_NE(*k2, *k1);
+  EXPECT_NE(ExtractJsonStringField(r2.stdout_text, "stdout").value_or("").find("MACRO_VAL=88"),
+            std::string::npos);
+
+  // 4. Warm run hits updated artifact cleanly.
+  const auto r2_hit = RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-I",
+                               inc_dir.string(), "--json", sv.string()});
+  ASSERT_EQ(r2_hit.exit_code, 0) << r2_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r2_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2_hit.stdout_text, "ir_cache_key"), k2);
+
+  std::error_code ec;
+  (void)std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SvppIrCacheCliReuseTest, EnvIrCacheDirEnableAndNoCacheOptOut) {
+  const auto dir = MakeTempDir("env_ircache");
+  const auto env_cache_dir = dir / "env_cache";
+  const auto sv = dir / "env_top.sv";
+  WriteTextFile(sv, R"(
+module env_top;
+  initial begin
+    $display("ENV_CACHE_OK");
+    $finish;
+  end
+endmodule
+)");
+
+  // 1. Default (neither CLI flags nor SVPP_IR_CACHE_DIR): frozen `--json` omits ir_cache_status.
+  const auto r_default = RunSvpp({"--json", sv.string()}, std::nullopt,
+                                 {{"SVPP_IR_CACHE_DIR", ""}, {"SVPP_NO_CACHE", ""}});
+  ASSERT_EQ(r_default.exit_code, 0) << r_default.Combined();
+  EXPECT_FALSE(ExtractJsonStringField(r_default.stdout_text, "ir_cache_status").has_value())
+      << r_default.stdout_text;
+  EXPECT_FALSE(ExtractJsonBoolField(r_default.stdout_text, "used_binary_cache").has_value())
+      << r_default.stdout_text;
+
+  // 2. SVPP_IR_CACHE_DIR enables directory IR caching (`miss_saved` -> `hit`).
+  const std::vector<std::pair<std::string, std::string>> env_on = {
+      {"SVPP_IR_CACHE_DIR", env_cache_dir.string()},
+      {"SVPP_NO_CACHE", "0"},
+  };
+  const auto r_cold = RunSvpp({"--json", sv.string()}, std::nullopt, env_on);
+  ASSERT_EQ(r_cold.exit_code, 0) << r_cold.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r_cold.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r_cold.stdout_text;
+  const auto k_env = ExtractJsonStringField(r_cold.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k_env.has_value());
+
+  const auto r_warm = RunSvpp({"--json", sv.string()}, std::nullopt, env_on);
+  ASSERT_EQ(r_warm.exit_code, 0) << r_warm.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_warm.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r_warm.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_warm.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("hit"))
+      << r_warm.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_warm.stdout_text, "ir_cache_key"), k_env);
+
+  // 3. SVPP_NO_CACHE=1 disables SVPP_IR_CACHE_DIR cleanly.
+  const auto r_optout =
+      RunSvpp({"--json", sv.string()}, std::nullopt,
+              {{"SVPP_IR_CACHE_DIR", env_cache_dir.string()}, {"SVPP_NO_CACHE", "1"}});
+  ASSERT_EQ(r_optout.exit_code, 0) << r_optout.Combined();
+  EXPECT_FALSE(ExtractJsonStringField(r_optout.stdout_text, "ir_cache_status").has_value())
+      << r_optout.stdout_text;
+
+  // 4. SVPP_IR_CACHE_DIR=off disables IR caching cleanly.
+  const auto r_off = RunSvpp({"--json", sv.string()}, std::nullopt,
+                             {{"SVPP_IR_CACHE_DIR", "off"}, {"SVPP_NO_CACHE", "0"}});
+  ASSERT_EQ(r_off.exit_code, 0) << r_off.Combined();
+  EXPECT_FALSE(ExtractJsonStringField(r_off.stdout_text, "ir_cache_status").has_value())
+      << r_off.stdout_text;
+
+  std::error_code ec;
+  (void)std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SvppIrCacheCliReuseTest, YLibDirShadowingAdditionInvalidatesDepManifest) {
+  const auto dir = MakeTempDir("ylib_shadow");
+  const auto cache_dir = dir / "cache";
+  const auto y_first = dir / "y_first";
+  const auto y_second = dir / "y_second";
+  const auto top_sv = dir / "top.sv";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::create_directories(y_first, ec));
+  ASSERT_TRUE(std::filesystem::create_directories(y_second, ec));
+
+  WriteTextFile(y_second / "scell.sv", R"(
+module scell(output logic [7:0] q);
+  assign q = 8'd12;
+endmodule
+)");
+  WriteTextFile(top_sv, R"(
+module top;
+  logic [7:0] q;
+  scell u(.q(q));
+  initial begin
+    #1 $display("SC=%0d", q);
+    $finish;
+  end
+endmodule
+)");
+
+  const std::vector<std::string> base_args = {
+      "--ir-cache-dir", cache_dir.string(), "-y", y_first.string(),
+      "-y",             y_second.string(),  "--json", top_sv.string(),
+  };
+
+  // 1. Cold run resolves `scell` from `y_second` (`y_first` is empty).
+  const auto r1 = RunSvpp(base_args);
+  ASSERT_EQ(r1.exit_code, 0) << r1.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r1.stdout_text;
+  const auto k1 = ExtractJsonStringField(r1.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k1.has_value());
+  EXPECT_NE(ExtractJsonStringField(r1.stdout_text, "stdout").value_or("").find("SC=12"),
+            std::string::npos);
+
+  // 2. Warm run hits cleanly.
+  const auto r1_hit = RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-y",
+                               y_first.string(), "-y", y_second.string(), "--json",
+                               top_sv.string()});
+  ASSERT_EQ(r1_hit.exit_code, 0) << r1_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r1_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r1_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r1_hit.stdout_text, "ir_cache_key"), k1);
+
+  // 3. Add a new shadowing `scell.sv` into `y_first`: LibDirSnapshot detects new entry -> miss!
+  WriteTextFile(y_first / "scell.sv", R"(
+module scell(output logic [7:0] q);
+  assign q = 8'd77;
+endmodule
+)");
+  const auto r2 = RunSvpp(base_args);
+  ASSERT_EQ(r2.exit_code, 0) << r2.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2.stdout_text, "used_binary_cache"), std::optional<bool>(false))
+      << r2.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r2.stdout_text;
+  const auto k2 = ExtractJsonStringField(r2.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k2.has_value());
+  EXPECT_NE(*k2, *k1);
+  EXPECT_NE(ExtractJsonStringField(r2.stdout_text, "stdout").value_or("").find("SC=77"),
+            std::string::npos);
+
+  // 4. Subsequent run hits the shadowed cache entry cleanly.
+  const auto r2_hit = RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-y",
+                               y_first.string(), "-y", y_second.string(), "--json",
+                               top_sv.string()});
+  ASSERT_EQ(r2_hit.exit_code, 0) << r2_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r2_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2_hit.stdout_text, "ir_cache_key"), k2);
+
+  (void)std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SvppIrCacheCliReuseTest, IncludePathShadowingInvalidatesDirectCliDepManifest) {
+  const auto dir = MakeTempDir("inc_shadow");
+  const auto cache_dir = dir / "cache";
+  const auto dir1 = dir / "inc1";
+  const auto dir2 = dir / "inc2";
+  const auto src_dir = dir / "src";
+  const auto top_sv = src_dir / "top.sv";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::create_directories(dir1, ec));
+  ASSERT_TRUE(std::filesystem::create_directories(dir2, ec));
+  ASSERT_TRUE(std::filesystem::create_directories(src_dir, ec));
+
+  WriteTextFile(dir2 / "cfg.svh", "`define SHADOW_X 1\n");
+  WriteTextFile(top_sv, R"(
+`include "cfg.svh"
+module inc_shadow_top;
+  initial begin
+    $display("SHADOW_X=%0d", `SHADOW_X);
+    $finish;
+  end
+endmodule
+)");
+
+  const std::vector<std::string> base_args = {
+      "--ir-cache-dir", cache_dir.string(), "-I", dir1.string(),
+      "-I",             dir2.string(),      "--json", top_sv.string(),
+  };
+
+  // 1. Cold run: resolves `cfg.svh` from `dir2` (`dir1` is empty).
+  const auto r1 = RunSvpp(base_args);
+  ASSERT_EQ(r1.exit_code, 0) << r1.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r1.stdout_text;
+  const auto k1 = ExtractJsonStringField(r1.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k1.has_value());
+  EXPECT_NE(ExtractJsonStringField(r1.stdout_text, "stdout").value_or("").find("SHADOW_X=1"),
+            std::string::npos);
+
+  // 2. Warm run hits cleanly.
+  const auto r1_hit =
+      RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-I", dir1.string(),
+               "-I", dir2.string(), "--json", top_sv.string()});
+  ASSERT_EQ(r1_hit.exit_code, 0) << r1_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r1_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r1_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r1_hit.stdout_text, "ir_cache_key"), k1);
+
+  // 3. Create shadowing `dir1/cfg.svh` in earlier `-I dir1`: must invalidate and produce X=2!
+  WriteTextFile(dir1 / "cfg.svh", "`define SHADOW_X 2\n");
+  const auto r2 = RunSvpp(base_args);
+  ASSERT_EQ(r2.exit_code, 0) << r2.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2.stdout_text, "used_binary_cache"), std::optional<bool>(false))
+      << r2.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r2.stdout_text;
+  const auto k2 = ExtractJsonStringField(r2.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k2.has_value());
+  EXPECT_NE(*k2, *k1);
+  EXPECT_NE(ExtractJsonStringField(r2.stdout_text, "stdout").value_or("").find("SHADOW_X=2"),
+            std::string::npos);
+
+  // 4. Warm run hits updated key `k2`.
+  const auto r2_hit =
+      RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-I", dir1.string(),
+               "-I", dir2.string(), "--json", top_sv.string()});
+  ASSERT_EQ(r2_hit.exit_code, 0) << r2_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r2_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r2_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r2_hit.stdout_text, "ir_cache_key"), k2);
+
+  // 5. Create root-dir shadowing `<dir_of_top.sv>/cfg.svh`: must invalidate and produce X=3!
+  WriteTextFile(src_dir / "cfg.svh", "`define SHADOW_X 3\n");
+  const auto r3 = RunSvpp(base_args);
+  ASSERT_EQ(r3.exit_code, 0) << r3.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r3.stdout_text, "used_binary_cache"), std::optional<bool>(false))
+      << r3.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r3.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r3.stdout_text;
+  const auto k3 = ExtractJsonStringField(r3.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k3.has_value());
+  EXPECT_NE(*k3, *k2);
+  EXPECT_NE(ExtractJsonStringField(r3.stdout_text, "stdout").value_or("").find("SHADOW_X=3"),
+            std::string::npos);
+
+  // 6. Warm run hits updated key `k3`.
+  const auto r3_hit =
+      RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache", "-I", dir1.string(),
+               "-I", dir2.string(), "--json", top_sv.string()});
+  ASSERT_EQ(r3_hit.exit_code, 0) << r3_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r3_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r3_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r3_hit.stdout_text, "ir_cache_key"), k3);
+
+  (void)std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SvppIrCacheCliReuseTest, LibmapGlobAndIncludeClosureInvalidatesCache) {
+  const auto dir = MakeTempDir("libmap_glob_inc");
+  const auto cache_dir = dir / "cache";
+  const auto rtl_a = dir / "rtl" / "cell_a.sv";
+  const auto extra_cell = dir / "extra" / "cell_e.sv";
+  const auto extra_alt = dir / "extra_alt" / "cell_e.sv";
+  const auto map_cell = dir / "map_rtl" / "cell_m.sv";
+  const auto extra_map = dir / "extra.map";
+  const auto sub_map = dir / "maps" / "m1.map";
+  const auto root_map = dir / "lib.map";
+  const auto top_sv = dir / "top.sv";
+
+  WriteTextFile(rtl_a, "module rtl_a(output logic [7:0] q); assign q = 8'd10; endmodule\n");
+  WriteTextFile(extra_cell,
+                "module extra_cell(output logic [7:0] q); assign q = 8'd20; endmodule\n");
+  WriteTextFile(extra_alt,
+                "module extra_cell(output logic [7:0] q); assign q = 8'd25; endmodule\n");
+  WriteTextFile(map_cell, "module map_cell(output logic [7:0] q); assign q = 8'd30; endmodule\n");
+  WriteTextFile(extra_map, "library extra_lib ./extra/*.sv;\n");
+  WriteTextFile(sub_map, "library map_lib ../map_rtl/*.sv;\n");
+  WriteTextFile(root_map,
+                "library rtl ./rtl/*.sv;\ninclude ./extra.map;\ninclude ./maps/*.map;\n");
+  WriteTextFile(top_sv, R"(
+module top;
+  logic [7:0] qa, qe, qm;
+  rtl_a u_a(.q(qa));
+  extra_cell u_e(.q(qe));
+  map_cell u_m(.q(qm));
+  initial begin
+    #1 $display("A=%0d E=%0d M=%0d", qa, qe, qm);
+    $finish;
+  end
+endmodule
+config cfg_glob;
+  design top;
+  default liblist rtl extra_lib map_lib;
+endconfig
+)");
+
+  const std::vector<std::string> args = {
+      "--ir-cache-dir", cache_dir.string(), "-libmap", root_map.string(),
+      "-config",        "cfg_glob",         "--json",  top_sv.string(),
+  };
+
+  // 1. Cold run: miss_saved.
+  const auto r1 = RunSvpp(args);
+  ASSERT_EQ(r1.exit_code, 0) << r1.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r1.stdout_text;
+  const auto k1 = ExtractJsonStringField(r1.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k1.has_value());
+  EXPECT_NE(ExtractJsonStringField(r1.stdout_text, "stdout").value_or("").find("A=10 E=20 M=30"),
+            std::string::npos);
+
+  // 2. Warm run: hit.
+  const auto r1_hit = RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache",
+                               "-libmap", root_map.string(), "-config", "cfg_glob", "--json",
+                               top_sv.string()});
+  ASSERT_EQ(r1_hit.exit_code, 0) << r1_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r1_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r1_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r1_hit.stdout_text, "ir_cache_key"), k1);
+
+  // 3. Edit glob-matched `rtl/cell_a.sv` -> invalidates cleanly!
+  WriteTextFile(rtl_a, "module rtl_a(output logic [7:0] q); assign q = 8'd15; endmodule\n");
+  const auto r2 = RunSvpp(args);
+  ASSERT_EQ(r2.exit_code, 0) << r2.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r2.stdout_text;
+  const auto k2 = ExtractJsonStringField(r2.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k2.has_value());
+  EXPECT_NE(*k2, *k1);
+  EXPECT_NE(ExtractJsonStringField(r2.stdout_text, "stdout").value_or("").find("A=15 E=20 M=30"),
+            std::string::npos);
+
+  // 4. Edit included `extra.map` -> invalidates cleanly!
+  WriteTextFile(extra_map, "library extra_lib ./extra_alt/*.sv;\n");
+  const auto r3 = RunSvpp(args);
+  ASSERT_EQ(r3.exit_code, 0) << r3.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r3.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r3.stdout_text;
+  const auto k3 = ExtractJsonStringField(r3.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k3.has_value());
+  EXPECT_NE(*k3, *k2);
+  EXPECT_NE(ExtractJsonStringField(r3.stdout_text, "stdout").value_or("").find("A=15 E=25 M=30"),
+            std::string::npos);
+
+  // 5. Edit file matched via glob-included `./maps/*.map` -> invalidates cleanly!
+  WriteTextFile(map_cell, "module map_cell(output logic [7:0] q); assign q = 8'd35; endmodule\n");
+  const auto r4 = RunSvpp(args);
+  ASSERT_EQ(r4.exit_code, 0) << r4.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r4.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r4.stdout_text;
+  const auto k4 = ExtractJsonStringField(r4.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k4.has_value());
+  EXPECT_NE(*k4, *k3);
+  EXPECT_NE(ExtractJsonStringField(r4.stdout_text, "stdout").value_or("").find("A=15 E=25 M=35"),
+            std::string::npos);
+
+  // 6. Warm run hits cleanly.
+  const auto r4_hit = RunSvpp({"--ir-cache-dir", cache_dir.string(), "--require-ir-cache",
+                               "-libmap", root_map.string(), "-config", "cfg_glob", "--json",
+                               top_sv.string()});
+  ASSERT_EQ(r4_hit.exit_code, 0) << r4_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r4_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r4_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r4_hit.stdout_text, "ir_cache_key"), k4);
+
+  std::error_code ec;
+  (void)std::filesystem::remove_all(dir, ec);
+}
+
+TEST(SvppIrCacheCliReuseTest, CrossCwdUnitCasAndIrCacheDirInvalidateOnIncludeEdit) {
+  const auto dir = MakeTempDir("cross_cwd_cas");
+  const auto cwd_a = dir / "cwd_a";
+  const auto cwd_b = dir / "cwd_b";
+  const auto unit_cas = dir / "unit_cas";
+  const auto ir_cache_dir = dir / "ir_cache";
+  const auto inc_dir = cwd_a / "inc";
+  const auto defs_hdr = inc_dir / "defs.svh";
+  const auto pkg_sv = cwd_a / "pkg_u.sv";
+  const auto top_sv = cwd_a / "top.sv";
+  std::error_code ec;
+  ASSERT_TRUE(std::filesystem::create_directories(cwd_a, ec));
+  ASSERT_TRUE(std::filesystem::create_directories(cwd_b, ec));
+
+  WriteTextFile(defs_hdr, "`define CROSS_VAL 41\n");
+  WriteTextFile(pkg_sv, R"(
+`include "defs.svh"
+package cross_pkg;
+  localparam int PVAL = `CROSS_VAL;
+endpackage
+)");
+  WriteTextFile(top_sv, R"(
+module cross_top;
+  initial begin
+    $display("CROSS=%0d", cross_pkg::PVAL);
+    $finish;
+  end
+endmodule
+)");
+
+  const std::vector<std::pair<std::string, std::string>> cas_env = {
+      {"SVPP_CACHE_DIR", unit_cas.string()},
+      {"SVPP_NO_CACHE", "0"},
+      {"SVPP_IR_CACHE_DIR", ""},
+  };
+
+  // 1. Populate Unit CAS from CWD A with relative `-I inc`.
+  const auto r_a =
+      RunSvpp({"-sfcu", "-I", "inc", "--json", "pkg_u.sv", "top.sv"}, cwd_a, cas_env);
+  ASSERT_EQ(r_a.exit_code, 0) << r_a.Combined();
+  EXPECT_NE(ExtractJsonStringField(r_a.stdout_text, "stdout").value_or("").find("CROSS=41"),
+            std::string::npos);
+
+  // 2. Run from CWD B with `--ir-cache-dir` and absolute paths.
+  const std::vector<std::string> b_args = {
+      "--ir-cache-dir", ir_cache_dir.string(), "-sfcu", "-I", inc_dir.string(), "--json",
+      pkg_sv.string(),  top_sv.string(),
+  };
+  const auto r_b1 = RunSvpp(b_args, cwd_b, cas_env);
+  ASSERT_EQ(r_b1.exit_code, 0) << r_b1.Combined();
+  EXPECT_EQ(ExtractJsonStringField(r_b1.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r_b1.stdout_text;
+  const auto k1 = ExtractJsonStringField(r_b1.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k1.has_value());
+  EXPECT_NE(ExtractJsonStringField(r_b1.stdout_text, "stdout").value_or("").find("CROSS=41"),
+            std::string::npos);
+
+  // 3. Warm run from CWD B hits `--ir-cache-dir` cleanly.
+  const auto r_b1_hit = RunSvpp({"--ir-cache-dir", ir_cache_dir.string(), "--require-ir-cache",
+                                 "-sfcu", "-I", inc_dir.string(), "--json", pkg_sv.string(),
+                                 top_sv.string()},
+                                cwd_b, cas_env);
+  ASSERT_EQ(r_b1_hit.exit_code, 0) << r_b1_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_b1_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r_b1_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_b1_hit.stdout_text, "ir_cache_key"), k1);
+
+  // 4. Edit `inc/defs.svh`, then re-run from CWD B: both IR cache and Unit CAS invalidate!
+  WriteTextFile(defs_hdr, "`define CROSS_VAL 92\n");
+  const auto r_b2 = RunSvpp(b_args, cwd_b, cas_env);
+  ASSERT_EQ(r_b2.exit_code, 0) << r_b2.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_b2.stdout_text, "used_binary_cache"),
+            std::optional<bool>(false))
+      << r_b2.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_b2.stdout_text, "ir_cache_status"),
+            std::optional<std::string>("miss_saved"))
+      << r_b2.stdout_text;
+  const auto k2 = ExtractJsonStringField(r_b2.stdout_text, "ir_cache_key");
+  ASSERT_TRUE(k2.has_value());
+  EXPECT_NE(*k2, *k1);
+  EXPECT_NE(ExtractJsonStringField(r_b2.stdout_text, "stdout").value_or("").find("CROSS=92"),
+            std::string::npos);
+
+  // 5. Warm run from CWD B hits updated entry cleanly.
+  const auto r_b2_hit = RunSvpp({"--ir-cache-dir", ir_cache_dir.string(), "--require-ir-cache",
+                                 "-sfcu", "-I", inc_dir.string(), "--json", pkg_sv.string(),
+                                 top_sv.string()},
+                                cwd_b, cas_env);
+  ASSERT_EQ(r_b2_hit.exit_code, 0) << r_b2_hit.Combined();
+  EXPECT_EQ(ExtractJsonBoolField(r_b2_hit.stdout_text, "used_binary_cache"),
+            std::optional<bool>(true))
+      << r_b2_hit.stdout_text;
+  EXPECT_EQ(ExtractJsonStringField(r_b2_hit.stdout_text, "ir_cache_key"), k2);
+
   (void)std::filesystem::remove_all(dir, ec);
 }
 

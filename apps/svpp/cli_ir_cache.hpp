@@ -8,14 +8,52 @@
 #include <filesystem>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "cli_internal.hpp"
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 
 namespace svpp::cli {
 
 /// Single-source alias of `svpp::sim::kIrCacheSchemaVersion`.
 inline constexpr uint32_t kCliIrCacheSchemaVersion = svpp::sim::kIrCacheSchemaVersion;
+
+/// Result of computing the BLAKE3 base compilation key for direct-CLI `.ircache` reuse.
+struct CliIrBaseKeyResult {
+  svpp::cache::Blake3Digest digest{};
+  bool libmap_ineligible = false;
+  std::string inelig_reason;
+};
+
+/// Result of validating a verified FlatBuffers `DepManifest` against current files & `-y` dirs.
+struct CliDepManifestMatch {
+  bool valid = false;
+  std::string artifact_key_hex;
+  std::string miss_reason;
+};
+
+/// Newly built FlatBuffers `DepManifest` bytes together with its deterministic BLAKE3 artifact key.
+struct BuiltCliDepManifest {
+  std::string artifact_key_hex;
+  std::vector<uint8_t> flatbuffer_bytes;
+};
+
+/// Canonicalizes a filesystem path for deterministic IR cache keys and launcher scripts.
+[[nodiscard]] std::filesystem::path NormalizeIrCachePath(const std::filesystem::path& p);
+
+/// Computes the deterministic BLAKE3 base key (including `-libmap` closure) for `in`.
+[[nodiscard]] svpp::Result<CliIrBaseKeyResult> ComputeCliIrBaseKey(const ParsedInputs& in);
+
+/// Re-hashes exact recorded `dep_files` and checks `-y` `lib_dirs` snapshots in `manifest`.
+[[nodiscard]] CliDepManifestMatch ValidateCliDepManifest(const svpp::cache::DepManifest& manifest,
+                                                         std::string_view expected_base_hex,
+                                                         const ParsedInputs& in);
+
+/// Builds a verified FlatBuffers `DepManifest` and BLAKE3 artifact key from preprocessor deps.
+[[nodiscard]] svpp::Result<BuiltCliDepManifest> BuildCliDepManifestAndArtifactKey(
+    const svpp::cache::Blake3Digest& base_key, const ParsedInputs& in,
+    const std::vector<std::string>& resolved_dep_files);
 
 /// Outcome of a CLI binary `.ircache` lookup / save attempt.
 enum class IrCacheStatus : uint8_t {
@@ -49,10 +87,16 @@ struct CliIrCacheReport {
 [[nodiscard]] bool TryConsumeIrCacheOption(int argc, char** argv, int& i, ParsedInputs& in,
                                            const CompatOptionPolicy& policy, svpp::Status& err_out);
 
-/// Computes a deterministic SHA-256 hex cache key from normalized source files & transitive
-/// `` `include `` contents, defines, include dirs, library/top/timescale/lowering flags,
+/// Computes a deterministic BLAKE3 hex base cache key from normalized source files, library
+/// files, `-libmap` closure, defines, include dirs, library/top/timescale/lowering flags,
 /// `kCliIrCacheSchemaVersion`, and `svpp::sim::kIrCacheLayoutFingerprint`.
+/// Transitive `` `include `` dependencies and `-y` library directory snapshots are tracked via
+/// verified FlatBuffers `DepManifest` entries in the 2-tier lookup path.
 [[nodiscard]] svpp::Result<std::string> ComputeDirectCliIrCacheKey(const ParsedInputs& in);
+
+/// Configures transparent default unit/UVM CAS directory (`comp_opts.unit_cache_dir`) via
+/// `svpp::cache::ResolveDefaultCacheDir()`, falling back cleanly if disabled or unwritable.
+void ConfigureDefaultUnitCacheDir(svpp::frontend::CompileOptions& comp_opts);
 
 /// Atomically writes a binary `.ircache` file via a same-directory temporary sibling + rename.
 [[nodiscard]] svpp::Result<svpp::sim::IrCacheMetadata> SaveSimDesignCacheAtomic(

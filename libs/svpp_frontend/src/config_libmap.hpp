@@ -75,8 +75,11 @@ struct ConfigLibState {
 };
 
 /// Parses a Clause 33 `lib.map` file (supporting `library`, `-incdir`, `include`, globs).
-[[nodiscard]] Result<std::vector<LibMapEntry>> ParseLibMapFile(const std::filesystem::path& path,
-                                                               uint32_t depth = 0);
+/// When @p visited_map_files_out is non-null, appends each canonical visited `.map` file path
+/// (deduplicated in encounter order) including nested `include` files.
+[[nodiscard]] Result<std::vector<LibMapEntry>> ParseLibMapFile(
+    const std::filesystem::path& path, uint32_t depth = 0,
+    std::vector<std::string>* visited_map_files_out = nullptr);
 
 /// Loads `lib.map` libraries, resolves `-v`/`-y`/`+libext+` on-demand cells, tracks
 /// `` `celldefine `` cells, and prepares Clause 33 `config` rules on `cu` before elaboration.

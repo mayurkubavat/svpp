@@ -61,14 +61,14 @@ else()
     FetchContent_Declare(
       svlang
       GIT_REPOSITORY https://github.com/mayurkubavat/svlang.git
-      GIT_TAG 4b4237ee02dee54c5d4f3750a2ba08a3dfe37e57
+      GIT_TAG ab201d19e9fb8c8f110db18ad589b97453775da8
       GIT_SHALLOW FALSE
       SOURCE_SUBDIR sdk
       FIND_PACKAGE_ARGS 0.6 CONFIG)
     FetchContent_MakeAvailable(svlang)
   endif()
 endif()
-foreach(_sv_tgt sv::base sv::syntax sv::sema sv::query sv::ir_rtl sv::ir_power sv::kdb)
+foreach(_sv_tgt sv::base sv::syntax sv::sema sv::query sv::ir_rtl sv::ir_power sv::kdb sv::db)
   if(NOT TARGET ${_sv_tgt})
     message(FATAL_ERROR "svpp: required target ${_sv_tgt} was not provided by svlang/c++")
   endif()
@@ -157,6 +157,136 @@ if(NOT ZLIB_FOUND)
     add_library(ZLIB::ZLIB ALIAS zlibstatic)
   endif()
 endif()
+
+# 2.6. FlatBuffers — header-only zero-copy binary serialization runtime (Apache-2.0).
+#      Generated `*_generated.h` headers are committed in-tree so normal builds never
+#      require `flatc`.
+find_package(flatbuffers 26.12.11 EXACT CONFIG QUIET)
+add_library(svpp_flatbuffers INTERFACE)
+if(flatbuffers_FOUND)
+  set(_svpp_fb_inc "")
+  foreach(_fb_tgt flatbuffers::flatbuffers flatbuffers::flatbuffers_shared flatbuffers)
+    if(TARGET "${_fb_tgt}")
+      _svpp_mark_target_system("${_fb_tgt}")
+      if(NOT _svpp_fb_inc)
+        get_target_property(_svpp_fb_inc "${_fb_tgt}" INTERFACE_INCLUDE_DIRECTORIES)
+      endif()
+    endif()
+  endforeach()
+  if(_svpp_fb_inc)
+    target_include_directories(svpp_flatbuffers SYSTEM INTERFACE "${_svpp_fb_inc}")
+  elseif(TARGET flatbuffers::flatbuffers)
+    target_link_libraries(svpp_flatbuffers INTERFACE flatbuffers::flatbuffers)
+  endif()
+else()
+  set(FLATBUFFERS_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+  set(FLATBUFFERS_BUILD_FLATC OFF CACHE BOOL "" FORCE)
+  set(FLATBUFFERS_BUILD_FLATHASH OFF CACHE BOOL "" FORCE)
+  set(FLATBUFFERS_BUILD_FLATLIB OFF CACHE BOOL "" FORCE)
+  set(FLATBUFFERS_INSTALL OFF CACHE BOOL "" FORCE)
+  FetchContent_Declare(
+    flatbuffers
+    GIT_REPOSITORY https://github.com/google/flatbuffers.git
+    GIT_TAG v26.12.11
+    GIT_SHALLOW TRUE)
+  FetchContent_MakeAvailable(flatbuffers)
+  target_include_directories(
+    svpp_flatbuffers SYSTEM
+    INTERFACE $<BUILD_INTERFACE:${flatbuffers_SOURCE_DIR}/include>)
+  foreach(_fb_tgt flatbuffers flatbuffers::flatbuffers)
+    _svpp_mark_target_system("${_fb_tgt}")
+  endforeach()
+endif()
+target_compile_definitions(svpp_flatbuffers INTERFACE FLATBUFFERS_USE_STD_SPAN=1)
+_svpp_mark_target_system(svpp_flatbuffers)
+
+# 2.7. BLAKE3 — cryptographic content hashing for cache keys (Apache-2.0 / CC0).
+find_package(blake3 CONFIG QUIET)
+add_library(svpp_blake3 INTERFACE)
+if(blake3_FOUND AND TARGET BLAKE3::blake3)
+  _svpp_mark_target_system(BLAKE3::blake3)
+  target_link_libraries(svpp_blake3 INTERFACE BLAKE3::blake3)
+else()
+  find_library(BLAKE3_LIBRARY NAMES blake3)
+  find_path(BLAKE3_INCLUDE_DIR NAMES blake3.h)
+  if(BLAKE3_LIBRARY AND BLAKE3_INCLUDE_DIR)
+    target_include_directories(svpp_blake3 SYSTEM INTERFACE "${BLAKE3_INCLUDE_DIR}")
+    target_link_libraries(svpp_blake3 INTERFACE "${BLAKE3_LIBRARY}")
+  else()
+    set(BLAKE3_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(BLAKE3_USE_TBB OFF CACHE BOOL "" FORCE)
+    set(BLAKE3_FETCH_TBB OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      blake3
+      GIT_REPOSITORY https://github.com/BLAKE3-team/BLAKE3.git
+      GIT_TAG 1.8.7
+      GIT_SHALLOW TRUE
+      SOURCE_SUBDIR c)
+    FetchContent_MakeAvailable(blake3)
+    foreach(_b3_tgt BLAKE3::blake3 blake3)
+      _svpp_mark_target_system("${_b3_tgt}")
+    endforeach()
+    if(TARGET BLAKE3::blake3)
+      target_link_libraries(svpp_blake3 INTERFACE BLAKE3::blake3)
+    elseif(TARGET blake3)
+      target_link_libraries(svpp_blake3 INTERFACE blake3)
+    endif()
+  endif()
+endif()
+_svpp_mark_target_system(svpp_blake3)
+
+# 2.8. Zstd — fast lossless compression for CAS blobs (BSD-3).
+find_package(zstd CONFIG QUIET)
+add_library(svpp_zstd INTERFACE)
+if(zstd_FOUND AND TARGET zstd::libzstd_static)
+  _svpp_mark_target_system(zstd::libzstd_static)
+  target_link_libraries(svpp_zstd INTERFACE zstd::libzstd_static)
+  if(TARGET Threads::Threads)
+    target_link_libraries(svpp_zstd INTERFACE Threads::Threads)
+  endif()
+elseif(zstd_FOUND AND TARGET zstd::libzstd_shared)
+  _svpp_mark_target_system(zstd::libzstd_shared)
+  target_link_libraries(svpp_zstd INTERFACE zstd::libzstd_shared)
+elseif(zstd_FOUND AND TARGET zstd::libzstd)
+  foreach(_z_tgt zstd::libzstd zstd::libzstd_shared zstd::libzstd_static)
+    _svpp_mark_target_system("${_z_tgt}")
+  endforeach()
+  target_link_libraries(svpp_zstd INTERFACE zstd::libzstd)
+else()
+  find_library(ZSTD_LIBRARY NAMES zstd)
+  find_path(ZSTD_INCLUDE_DIR NAMES zstd.h)
+  if(ZSTD_LIBRARY AND ZSTD_INCLUDE_DIR)
+    target_include_directories(svpp_zstd SYSTEM INTERFACE "${ZSTD_INCLUDE_DIR}")
+    target_link_libraries(svpp_zstd INTERFACE "${ZSTD_LIBRARY}")
+  else()
+    set(ZSTD_BUILD_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_TESTS OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_SHARED OFF CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_STATIC ON CACHE BOOL "" FORCE)
+    set(ZSTD_BUILD_CONTRIB OFF CACHE BOOL "" FORCE)
+    FetchContent_Declare(
+      zstd
+      GIT_REPOSITORY https://github.com/facebook/zstd.git
+      GIT_TAG v1.5.7
+      GIT_SHALLOW TRUE
+      SOURCE_SUBDIR build/cmake)
+    FetchContent_MakeAvailable(zstd)
+    set(_svpp_zstd_tgt "")
+    if(TARGET zstd::libzstd_static)
+      set(_svpp_zstd_tgt zstd::libzstd_static)
+    elseif(TARGET libzstd_static)
+      set(_svpp_zstd_tgt libzstd_static)
+    endif()
+    if(_svpp_zstd_tgt)
+      target_include_directories(
+        svpp_zstd SYSTEM
+        INTERFACE $<BUILD_INTERFACE:${zstd_SOURCE_DIR}/lib>)
+      _svpp_mark_target_system("${_svpp_zstd_tgt}")
+      target_link_libraries(svpp_zstd INTERFACE "${_svpp_zstd_tgt}")
+    endif()
+  endif()
+endif()
+_svpp_mark_target_system(svpp_zstd)
 
 # 3. Taskflow — header-only C++20 DAG task-parallel scheduler.
 if(SVPP_ENABLE_PARALLEL)

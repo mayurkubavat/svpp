@@ -17,6 +17,7 @@
 #include "cli_compat.hpp"
 #include "cli_cov_uvm.hpp"
 #include "cli_internal.hpp"
+#include "cli_ir_cache.hpp"
 #include "cli_log.hpp"
 #include "svpp/frontend/separate_compile.hpp"
 
@@ -152,6 +153,7 @@ int HandleAnalyzeSubcommand(int argc, char** argv) {
     in.comp_opts.features.enable_coverage = true;
 #endif
   }
+  ConfigureDefaultUnitCacheDir(in.comp_opts);
   aopts.compile_opts = in.comp_opts;
 
   auto res = svpp::frontend::AnalyzeToLibrary(in.files, aopts);
@@ -363,6 +365,7 @@ int HandleElaborateSubcommand(int argc, char** argv) {
   eopts.top_modules = in.comp_opts.top_modules;
   eopts.config_name = in.comp_opts.config_name;
   eopts.library_search_order = in.comp_opts.lib_search_order;
+  ConfigureDefaultUnitCacheDir(in.comp_opts);
   eopts.compile_opts = in.comp_opts;
 
   svpp::DiagnosticBag elab_diags;

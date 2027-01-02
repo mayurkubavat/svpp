@@ -20,6 +20,7 @@
 #include "lower_internal.hpp"
 #include "svpp/ir/partition.hpp"
 #include "timescale_unit.hpp"
+#include "unit_cas_bridge.hpp"
 #include "upf_builtin_pkg.hpp"
 
 namespace svpp::frontend {
@@ -269,6 +270,37 @@ Result<uint32_t> AddSourceBufferWith1735(
   return sm.AddBuffer(std::move(virtual_path), std::move(raw));
 }
 
+void PopulateResolvedDepFiles(CompileResult& res, const CompileOptions& options) {
+  std::unordered_set<std::string> seen;
+  std::vector<std::string> deps;
+  auto add_path = [&](std::string_view raw) {
+    if (raw.empty() || (raw.size() >= 2u && raw.front() == '<' && raw.back() == '>')) {
+      return;
+    }
+    std::string canon = detail::CanonicalizeCachePath(raw);
+    if (!canon.empty() && seen.insert(canon).second) {
+      deps.push_back(std::move(canon));
+    }
+  };
+  for (const std::string& pre : res.resolved_dep_files) {
+    add_path(pre);
+  }
+  if (res.sources != nullptr) {
+    for (const lang::SourceFile& sf : res.sources->Files()) {
+      add_path(sf.path);
+    }
+  }
+  if (!options.libmap_files.empty()) {
+    if (auto closure = ResolveLibMapClosure(options.libmap_files); closure.has_value()) {
+      for (const std::string& mf : closure->map_files) {
+        add_path(mf);
+      }
+    }
+  }
+  std::ranges::sort(deps);
+  res.resolved_dep_files = std::move(deps);
+}
+
 CompileResult RunCompilePipeline(
     std::shared_ptr<lang::SourceManager> sm, const std::vector<uint32_t>& fids,
     const CompileOptions& options, DiagnosticBag diags, bool preprocess_only = false,
@@ -313,6 +345,7 @@ CompileResult RunCompilePipeline(
   detail::PreparedCompilationUnits prepared;
   if (!detail::PrepareCompilationUnits(res, fids, options, pp_opts, parse_features, preprocess_only,
                                        prepared, &inline_scanner)) {
+    PopulateResolvedDepFiles(res, options);
     return res;
   }
   auto& cu_ref = prepared.cu;
@@ -335,6 +368,7 @@ CompileResult RunCompilePipeline(
       res.sources->EnrichDiagnostic(d, st.error().loc);
       res.diagnostics.Emit(std::move(d));
     }
+    PopulateResolvedDepFiles(res, options);
     return res;
   }
   if (std::ranges::any_of(prepared.directives.net_types,
@@ -502,6 +536,7 @@ CompileResult RunCompilePipeline(
   inline_scanner = {};
 
   res.design = std::move(*lowered_design);
+  PopulateResolvedDepFiles(res, options);
   return res;
 }
 

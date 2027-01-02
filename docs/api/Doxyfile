@@ -9,6 +9,7 @@ INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_dpi/include \
                          libs/svpp_vpi/include \
                          libs/svpp_base/include \
+                         libs/svpp_cache/include \
                          libs/svpp_ir/include \
                          libs/svpp_frontend/include \
                          libs/svpp_sim/include \
@@ -26,6 +27,7 @@ INPUT                  = libs/svpp_sdk/include \
                          libs/svpp_tcl/include
 RECURSIVE              = YES
 FILE_PATTERNS          = *.hpp *.h
+EXCLUDE_PATTERNS       = *_generated.h
 EXTRACT_ALL            = NO
 EXTRACT_PRIVATE        = NO
 EXTRACT_STATIC         = NO

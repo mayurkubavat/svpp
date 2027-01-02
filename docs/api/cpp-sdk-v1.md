@@ -54,6 +54,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_ai` | 2 | `ToolExecutionResult`, `ToolCallEvent`, `ToolDoneEvent`, `ChatUiToolRecord`, `ChatUiMessage`, `ChatThread`, `AgentTurnCallbacks`, `AgentTurnResult` ... |
 | `svpp_ams` | 1 | `ScaCosimAdapter` |
 | `svpp_base` | 10 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `PartitionWriteLog`, `DesignLayoutCertificate` ... |
+| `svpp_cache` | 1 | `Blake3Digest`, `Blake3Stream`, `MappedFile`, `CacheDirResolution`, `MappedDepManifest`, `CasStore` |
 | `svpp_control` | 1 | `DumpFormat`, `SignalRadix`, `DbState`, `DumpDatabaseInfo`, `WaveDumpManager`, `ControlPolicy`, `ForceMode`, `StopAction` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dev_mcp` | 1 | `DevMcpOptions`, `DevMcpServer` |

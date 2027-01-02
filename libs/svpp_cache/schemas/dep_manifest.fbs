@@ -1,0 +1,36 @@
+// FlatBuffers schema for content-addressed dependency manifests.
+//
+// Regenerate `libs/svpp_cache/include/svpp/cache/dep_manifest_generated.h` with:
+//   flatc --cpp --scoped-enums --filename-suffix _generated \
+//         -o libs/svpp_cache/include/svpp/cache \
+//         libs/svpp_cache/schemas/dep_manifest.fbs
+
+namespace svpp.cache;
+
+table DepFileEntry {
+  path: string (required);
+  blake3_hex: string (required);
+  size_bytes: ulong;
+  mtime_ns: long;
+}
+
+table LibDirSnapshot {
+  dir_path: string (required);
+  entry_count: uint;
+  listing_blake3_hex: string (required);
+}
+
+table DepManifest {
+  schema_tag: string (required);
+  base_key_hex: string (required);
+  artifact_key_hex: string (required);
+  artifact_kind: ubyte;
+  dep_files: [DepFileEntry];
+  lib_dirs: [LibDirSnapshot];
+  defined_units: [string];
+  imported_packages: [string];
+  interface_hash_lo: ulong;
+  interface_hash_hi: ulong;
+}
+
+root_type DepManifest;

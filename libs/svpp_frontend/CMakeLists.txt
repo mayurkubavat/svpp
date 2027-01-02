@@ -68,6 +68,8 @@ add_library(
   src/timescale_unit.cpp
   src/timescale_sfcu.cpp
   src/timescale_sfcu_rewrite.cpp
+  src/unit_cas_bridge.cpp
+  src/unit_cas_analyzed.cpp
   src/lower_enum_check.cpp
   src/lower_assignment_expr.cpp
   src/lower_expr.cpp
@@ -121,5 +123,6 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(svpp_frontend PUBLIC sv::sema sv::syntax svpp::ir PRIVATE yyjson::yyjson)
+target_link_libraries(svpp_frontend PUBLIC sv::db sv::sema sv::syntax svpp::cache svpp::ir
+                                    PRIVATE yyjson::yyjson)
 svpp_apply_strict_cxx(svpp_frontend)

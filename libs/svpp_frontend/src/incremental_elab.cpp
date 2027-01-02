@@ -11,8 +11,10 @@
 #include <unordered_set>
 
 #include "separate_compile_internal.hpp"
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/frontend/separate_compile.hpp"
 #include "timescale_unit.hpp"
+#include "unit_cas_bridge.hpp"
 
 namespace svpp::frontend {
 
@@ -606,10 +608,15 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   if (active_cache != nullptr) {
     snap.effective_compile_opts.partition_cache = active_cache->SemaPartitionCache();
   }
+  if (!snap.effective_compile_opts.unit_cache_dir.has_value() && options.cache_dir.has_value()) {
+    snap.effective_compile_opts.unit_cache_dir = *options.cache_dir;
+  }
 
   std::unordered_map<std::string, uint64_t> unit_source_hashes;
   std::unordered_map<std::string, std::vector<std::string>> unit_pkg_deps;
   std::unordered_set<std::string> emitted_source_keys;
+  std::vector<std::optional<detail::PrebuiltUnitSvdb>> analyzed_svdbs;
+  bool any_analyzed_svdb = false;
 
   auto emit_resolved = [&](const ResolvedUnit& ru) {
     const sc_detail::LibraryDiskData& ldata = libs[ru.lib_idx];
@@ -645,6 +652,36 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
     if (emitted_source_keys.insert(skey).second) {
       if (const auto sit = ldata.lib.unit_sources.find(rec.cached_source_relpath);
           sit != ldata.lib.unit_sources.end()) {
+        const size_t entry_idx = snap.resolved_sources.size();
+        const std::string vpath = rec.source_path.empty()
+                                      ? fmt::format("{}_{}.sv", snap.top_module, entry_idx)
+                                      : rec.source_path;
+        std::optional<detail::PrebuiltUnitSvdb> prebuilt;
+        if (!rec.cached_svdb_relpath.empty()) {
+          const std::filesystem::path svdb_abs = ldata.lib.library_dir / rec.cached_svdb_relpath;
+          std::error_code svdb_ec;
+          if (std::filesystem::is_regular_file(svdb_abs, svdb_ec) && !svdb_ec) {
+            prebuilt = detail::PrebuiltUnitSvdb{
+                .svdb_path = svdb_abs,
+                .virtual_path = vpath,
+                .source_content_digest = svpp::cache::Blake3Stream::HashBytes(sit->second),
+                .source_hash = rec.source_hash,
+                .included_files = rec.included_files,
+                .analyze_defines = ldata.defines,
+                .analyze_include_dirs = ldata.include_dirs,
+                .analyze_lrm_edition = rec.analyze_lrm_edition,
+                .analyze_enabled_editions = rec.analyze_enabled_editions,
+                .analyze_disabled_features = rec.analyze_disabled_features,
+                .analyze_vcs_compat_ops = rec.analyze_vcs_compat_ops,
+                .has_resetall_or_defnet = rec.has_resetall_or_defnet,
+                .has_protected_regions = rec.has_protected_regions,
+                .has_included_inline_waivers = rec.has_included_inline_waivers,
+                .has_persistent_directives = rec.has_persistent_directives,
+            };
+            any_analyzed_svdb = true;
+          }
+        }
+        analyzed_svdbs.push_back(std::move(prebuilt));
         snap.resolved_sources.push_back(ElaboratedSnapshot::ResolvedSourceEntry{
             .library = rec.library,
             .virtual_path = rec.source_path,
@@ -672,8 +709,11 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
         se.virtual_path.empty() ? fmt::format("{}_{}.sv", snap.top_module, i) : se.virtual_path;
     virtual_files.emplace_back(std::move(vpath), se.content);
   }
-  CompileResult comp =
-      detail::CompileVirtualFilesWithDiagnostics(virtual_files, snap.effective_compile_opts);
+  CompileResult comp;
+  {
+    detail::ScopedAnalyzedSvdbRegistry svdb_guard(any_analyzed_svdb ? &analyzed_svdbs : nullptr);
+    comp = detail::CompileVirtualFilesWithDiagnostics(virtual_files, snap.effective_compile_opts);
+  }
   if (options.diagnostics_out != nullptr) {
     *options.diagnostics_out = comp.diagnostics;
   }
@@ -685,6 +725,8 @@ Result<ElaboratedSnapshot> ElaborateFromLibraries(const ElaborateSnapshotOptions
   }
   snap.diagnostics = std::move(comp.diagnostics);
   snap.sources = std::move(comp.sources);
+  snap.cache_stats.unit_cas_hits = static_cast<uint32_t>(comp.unit_cas_hits);
+  snap.cache_stats.unit_cas_misses = static_cast<uint32_t>(comp.unit_cas_misses);
   snap.cache_stats.sema_cache_hits = static_cast<uint32_t>(comp.sema_partition_cache_hits);
   snap.cache_stats.sema_cache_misses = static_cast<uint32_t>(comp.sema_partition_cache_misses);
   snap.design = std::move(*comp.design);

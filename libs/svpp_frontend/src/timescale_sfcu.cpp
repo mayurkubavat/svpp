@@ -18,13 +18,120 @@
 #include "sv/syntax/lexer.hpp"
 #include "svpp/base/text_util.hpp"
 #include "timescale_unit.hpp"
+#include "unit_cas_bridge.hpp"
 
 namespace svpp::frontend::detail {
 namespace {
 
-/// IEEE 1800-2023 §22.5.1: inside macro stringification (`` `" ... `" ``), the 4-character
-/// escape `` `\`" `` produces `\"`. Normalize `` `\`" `` -> `` `\" `` in a replay VFS overlay
-/// only when at least one source buffer actually contains `` `\`" ``.
+void NormalizeUnitScopeTokens(lang::PreprocessOutput& pp_out) {
+  auto& toks = pp_out.tokens;
+  for (size_t i = 0; i + 1u < toks.size(); ++i) {
+    if (toks[i].Is(lang::TokenKind::kSystemIdent) && toks[i].text == "$unit" &&
+        toks[i + 1u].text == "::") {
+      toks[i].kind = lang::TokenKind::kIdent;
+    }
+  }
+}
+
+std::optional<int32_t> ParseCachedTimeUnitExp(std::string_view raw) noexcept {
+  raw = svpp::base::TrimAscii(raw);
+  size_t split = 0u;
+  while (split < raw.size() && std::isdigit(static_cast<unsigned char>(raw[split])) != 0) {
+    ++split;
+  }
+  const std::string_view mag = raw.substr(0u, split);
+  const std::string_view unit = svpp::base::TrimAscii(raw.substr(split));
+  int32_t mag_exp = 0;
+  if (mag == "1") {
+    mag_exp = 0;
+  } else if (mag == "10") {
+    mag_exp = 1;
+  } else if (mag == "100") {
+    mag_exp = 2;
+  } else {
+    return std::nullopt;
+  }
+  int32_t unit_exp = 0;
+  if (unit == "s") {
+    unit_exp = 0;
+  } else if (unit == "ms") {
+    unit_exp = -3;
+  } else if (unit == "us") {
+    unit_exp = -6;
+  } else if (unit == "ns") {
+    unit_exp = -9;
+  } else if (unit == "ps") {
+    unit_exp = -12;
+  } else if (unit == "fs") {
+    unit_exp = -15;
+  } else {
+    return std::nullopt;
+  }
+  return unit_exp + mag_exp;
+}
+
+bool ConsumeCachedTimeTokens(std::span<const lang::Token> tokens, size_t& idx, int32_t& exp_out) {
+  if (idx >= tokens.size()) {
+    return false;
+  }
+  if (tokens[idx].Is(lang::TokenKind::kTimeLiteral)) {
+    const auto p = ParseCachedTimeUnitExp(tokens[idx].text);
+    if (!p.has_value()) {
+      return false;
+    }
+    exp_out = *p;
+    ++idx;
+    return true;
+  }
+  if (tokens[idx].Is(lang::TokenKind::kIntLiteral) && idx + 1u < tokens.size() &&
+      tokens[idx + 1u].Is(lang::TokenKind::kIdent)) {
+    const auto p = ParseCachedTimeUnitExp(tokens[idx].text + tokens[idx + 1u].text);
+    if (!p.has_value()) {
+      return false;
+    }
+    exp_out = *p;
+    idx += 2u;
+    return true;
+  }
+  return false;
+}
+
+std::string_view CachedElementCloseKw(std::span<const lang::Token> tokens, size_t index) {
+  using K = lang::TokenKind;
+  const auto prev = (index == 0u) ? K::kEof : tokens[index - 1u].kind;
+  const auto next = (index + 1u == tokens.size()) ? K::kEof : tokens[index + 1u].kind;
+  if (prev == K::kKwExtern || prev == K::kKwVirtual) {
+    return {};
+  }
+  const auto& tok = tokens[index];
+  switch (tok.kind) {
+    case K::kKwModule:
+      return "endmodule";
+    case K::kKwPackage:
+      return "endpackage";
+    case K::kKwProgram:
+      return "endprogram";
+    case K::kKwInterface:
+      return (next == K::kKwClass || prev == K::kLParen || prev == K::kComma) ? "" : "endinterface";
+    case K::kIdent:
+      if (tok.byte_length != tok.text.size() || (next != K::kIdent && next != K::kSystemIdent)) {
+        return {};
+      }
+      if (tok.text == "macromodule") {
+        return "endmodule";
+      }
+      if (tok.text == "checker") {
+        return "endchecker";
+      }
+      break;
+    default:
+      break;
+  }
+  return {};
+}
+
+}  // namespace
+
 Result<lang::PreprocessOutput> PreprocessFilesWithMacroEscapes(
     lang::SourceManager& sources, const std::vector<uint32_t>& fids, const CompileOptions& options,
     const lang::PreprocessOptions& pp_opts) {
@@ -51,7 +158,7 @@ Result<lang::PreprocessOutput> PreprocessFilesWithMacroEscapes(
     if (text.contains(kIeeeEscQuote)) {
       std::string out_s;
       out_s.reserve(text.size());
-      size_t p = 0;
+      size_t p = 0u;
       while (p < text.size()) {
         if (p + 3u < text.size() && text[p] == '`' && text[p + 1u] == '\\' && text[p + 2u] == '`' &&
             text[p + 3u] == '"') {
@@ -72,39 +179,245 @@ Result<lang::PreprocessOutput> PreprocessFilesWithMacroEscapes(
     norm_opts.diagnostics->Clear();
   }
   lang::Preprocessor norm_pp(norm_sm, std::move(norm_opts));
-  return norm_pp.PreprocessFiles(fids);
-}
-
-Result<lang::PreprocessOutput> PreprocessAndSyncInlineWaivers(
-    CompileResult& result, const std::vector<uint32_t>& fids, const CompileOptions& options,
-    const lang::PreprocessOptions& pp_opts, InlineWaiverScannerState* inline_scanner) {
-  DiagnosticBag pp_diags;
-  pp_diags.SetMaxErrors(0u);
-  pp_diags.SetSourceLookup(result.sources->MakeSourceLookup());
-  lang::PreprocessOptions local_pp = pp_opts;
-  local_pp.diagnostics = &pp_diags;
-  auto pp_out = PreprocessFilesWithMacroEscapes(*result.sources, fids, options, local_pp);
-  if (inline_scanner != nullptr) {
-    inline_scanner->Sync(*result.sources, result.diagnostics);
-  } else if (options.enable_inline_waivers) {
-    InlineWaiverScannerState fallback;
-    fallback.Sync(*result.sources, result.diagnostics);
+  auto norm_out = norm_pp.PreprocessFiles(fids);
+  if (norm_out.has_value()) {
+    sources = std::move(norm_sm);
   }
-  result.diagnostics.MergeFrom(pp_diags);
-  return pp_out;
+  return norm_out;
 }
 
-void NormalizeUnitScopeTokens(lang::PreprocessOutput& pp_out) {
-  auto& toks = pp_out.tokens;
-  for (size_t i = 0; i + 1u < toks.size(); ++i) {
-    if (toks[i].Is(lang::TokenKind::kSystemIdent) && toks[i].text == "$unit" &&
-        toks[i + 1u].text == "::") {
-      toks[i].kind = lang::TokenKind::kIdent;
+void CollectUnitTimescalesFromCachedOutput(CompileResult& result, const CompileOptions& options,
+                                           const lang::PreprocessOutput& pp_out,
+                                           UnitDirectiveInfo& out) {
+  auto update_finest = [&](int32_t p_exp) {
+    out.finest_precision_exp =
+        out.finest_precision_exp.has_value() ? std::min(*out.finest_precision_exp, p_exp) : p_exp;
+  };
+  const bool has_time_decl = std::ranges::any_of(pp_out.tokens, [](const auto& tok) {
+    return tok.Is(lang::TokenKind::kIdent) &&
+           (tok.text == "timeunit" || tok.text == "timeprecision");
+  });
+  if (pp_out.timescales.empty() && !has_time_decl) {
+    if (options.override_timescale.has_value()) {
+      out.forced_override_timescale = *options.override_timescale;
+      out.unit_timescale = *options.override_timescale;
+      out.has_any_timescale = true;
+      out.finest_precision_exp = options.override_timescale->precision_exp;
+    } else if (options.timescale_override.has_value()) {
+      out.unit_timescale = *options.timescale_override;
+      out.has_any_timescale = true;
+      update_finest(options.timescale_override->precision_exp);
+    }
+    return;
+  }
+
+  struct ElementFrame {
+    std::string name;
+    std::string_view end_kw;
+    std::optional<int32_t> local_unit;
+    std::optional<int32_t> local_prec;
+    std::optional<ir::TimescaleInfo> entry_directive_ts;
+    SourceLoc loc = SourceLoc::Unknown();
+  };
+
+  const ir::TimescaleInfo fallback_ts =
+      options.timescale_override.value_or(ir::TimescaleInfo{.unit_exp = -9, .precision_exp = -9});
+  std::optional<ir::TimescaleInfo> active_directive_ts;
+  std::optional<int32_t> cu_unit;
+  std::optional<int32_t> cu_prec;
+  std::vector<ElementFrame> stack;
+  size_t ts_cursor = 0u;
+
+  auto emit_ts_error = [&](std::string msg, SourceLoc loc) {
+    auto diag = Diagnostic::MakeError(DiagnosticCode::kPpTimescale, std::move(msg),
+                                      result.sources->MakeSpan(loc, 8u));
+    result.sources->EnrichDiagnostic(diag, loc);
+    result.diagnostics.Emit(std::move(diag));
+  };
+
+  const std::span<const lang::Token> scan_tokens = pp_out.tokens;
+  for (size_t i = 0u; i < scan_tokens.size(); ++i) {
+    while (ts_cursor < pp_out.timescales.size() && pp_out.timescales[ts_cursor].first <= i) {
+      const auto& ts_opt = pp_out.timescales[ts_cursor].second;
+      if (ts_opt.has_value()) {
+        active_directive_ts =
+            ir::TimescaleInfo{.unit_exp = ts_opt->unit_exp, .precision_exp = ts_opt->precision_exp};
+        out.has_any_timescale = true;
+        update_finest(ts_opt->precision_exp);
+      } else if (stack.empty()) {
+        active_directive_ts.reset();
+      }
+      ++ts_cursor;
+    }
+
+    const auto& tok = scan_tokens[i];
+    if (tok.Is(lang::TokenKind::kIdent) &&
+        (tok.text == "timeunit" || tok.text == "timeprecision") &&
+        tok.byte_length == tok.text.size()) {
+      const bool is_unit = (tok.text == "timeunit");
+      size_t j = i + 1u;
+      int32_t first_exp = -9;
+      if (!ConsumeCachedTimeTokens(scan_tokens, j, first_exp)) {
+        emit_ts_error(fmt::format("invalid {} literal (IEEE 1800-2023 §3.14.2.2)", tok.text),
+                      tok.loc);
+        continue;
+      }
+      std::optional<int32_t> second_prec;
+      if (is_unit && j < scan_tokens.size() && scan_tokens[j].Is(lang::TokenKind::kSlash)) {
+        ++j;
+        int32_t p_exp = -9;
+        if (!ConsumeCachedTimeTokens(scan_tokens, j, p_exp)) {
+          emit_ts_error("invalid timeprecision literal after '/' (IEEE 1800-2023 §3.14.2.2)",
+                        tok.loc);
+          continue;
+        }
+        second_prec = p_exp;
+      }
+      if (j < scan_tokens.size() && scan_tokens[j].Is(lang::TokenKind::kSemicolon)) {
+        i = j;
+      }
+      if (stack.empty()) {
+        if (is_unit) {
+          if (cu_unit.has_value() && *cu_unit != first_exp) {
+            emit_ts_error("conflicting compilation-unit timeunit declaration (IEEE §3.14.2.2)",
+                          tok.loc);
+          }
+          cu_unit = first_exp;
+          if (second_prec.has_value()) {
+            if (cu_prec.has_value() && *cu_prec != *second_prec) {
+              emit_ts_error(
+                  "conflicting compilation-unit timeprecision declaration (IEEE §3.14.2.2)",
+                  tok.loc);
+            }
+            cu_prec = second_prec;
+          }
+        } else {
+          if (cu_prec.has_value() && *cu_prec != first_exp) {
+            emit_ts_error("conflicting compilation-unit timeprecision declaration (IEEE §3.14.2.2)",
+                          tok.loc);
+          }
+          cu_prec = first_exp;
+        }
+        if (cu_unit.has_value() && cu_prec.has_value() && *cu_prec > *cu_unit) {
+          emit_ts_error(
+              "timeprecision must not be coarser than timeunit (IEEE 1800-2023 §3.14.2.2)",
+              tok.loc);
+        }
+      } else {
+        auto& frame = stack.back();
+        if (is_unit) {
+          if (frame.local_unit.has_value() && *frame.local_unit != first_exp) {
+            emit_ts_error(fmt::format("conflicting timeunit declaration in '{}' (IEEE §3.14.2.2)",
+                                      frame.name),
+                          tok.loc);
+          }
+          frame.local_unit = first_exp;
+          if (second_prec.has_value()) {
+            if (frame.local_prec.has_value() && *frame.local_prec != *second_prec) {
+              emit_ts_error(
+                  fmt::format("conflicting timeprecision declaration in '{}' (IEEE §3.14.2.2)",
+                              frame.name),
+                  tok.loc);
+            }
+            frame.local_prec = second_prec;
+          }
+        } else {
+          if (frame.local_prec.has_value() && *frame.local_prec != first_exp) {
+            emit_ts_error(
+                fmt::format("conflicting timeprecision declaration in '{}' (IEEE §3.14.2.2)",
+                            frame.name),
+                tok.loc);
+          }
+          frame.local_prec = first_exp;
+        }
+      }
+      continue;
+    }
+
+    if (!stack.empty() && tok.text == stack.back().end_kw && tok.byte_length == tok.text.size() &&
+        tok.Is(lang::LookupKeyword(stack.back().end_kw))) {
+      const ElementFrame finished = std::move(stack.back());
+      stack.pop_back();
+      int32_t u_exp = cu_unit.value_or(fallback_ts.unit_exp);
+      int32_t p_exp = cu_prec.value_or(fallback_ts.precision_exp);
+      if (finished.entry_directive_ts.has_value()) {
+        u_exp = finished.entry_directive_ts->unit_exp;
+        p_exp = finished.entry_directive_ts->precision_exp;
+      }
+      if (!stack.empty()) {
+        const auto& parent = stack.back();
+        if (parent.local_unit.has_value()) {
+          u_exp = *parent.local_unit;
+        }
+        if (parent.local_prec.has_value()) {
+          p_exp = *parent.local_prec;
+        }
+      }
+      if (finished.local_unit.has_value()) {
+        u_exp = *finished.local_unit;
+      }
+      if (finished.local_prec.has_value()) {
+        p_exp = *finished.local_prec;
+      }
+      if (p_exp > u_exp) {
+        emit_ts_error(fmt::format("timeprecision in '{}' must not be coarser than timeunit "
+                                  "(IEEE 1800-2023 §3.14.2.2)",
+                                  finished.name),
+                      finished.loc);
+      } else if (!finished.name.empty()) {
+        out.element_timescales.insert_or_assign(
+            finished.name, ir::TimescaleInfo{.unit_exp = u_exp, .precision_exp = p_exp});
+        out.has_any_timescale = true;
+        update_finest(p_exp);
+      }
+      continue;
+    }
+
+    const std::string_view close_kw = CachedElementCloseKw(scan_tokens, i);
+    if (!close_kw.empty()) {
+      size_t j = i + 1u;
+      if (j < scan_tokens.size() && (scan_tokens[j].Is(lang::TokenKind::kKwStatic) ||
+                                     scan_tokens[j].Is(lang::TokenKind::kKwAutomatic))) {
+        ++j;
+      }
+      std::string ename;
+      if (j < scan_tokens.size()) {
+        ename = scan_tokens[j].text;
+      }
+      stack.push_back(ElementFrame{
+          .name = std::move(ename),
+          .end_kw = close_kw,
+          .local_unit = std::nullopt,
+          .local_prec = std::nullopt,
+          .entry_directive_ts = active_directive_ts,
+          .loc = tok.loc,
+      });
     }
   }
-}
 
-}  // namespace
+  if (options.override_timescale.has_value()) {
+    out.forced_override_timescale = *options.override_timescale;
+    out.unit_timescale = *options.override_timescale;
+    out.finest_precision_exp = options.override_timescale->precision_exp;
+    out.has_any_timescale = true;
+    for (auto& [ename, ets] : out.element_timescales) {
+      (void)ename;
+      ets = *options.override_timescale;
+    }
+  } else if (cu_unit.has_value() || cu_prec.has_value()) {
+    const int32_t u = cu_unit.value_or(fallback_ts.unit_exp);
+    const int32_t p = cu_prec.value_or(std::min(u, fallback_ts.precision_exp));
+    out.unit_timescale = ir::TimescaleInfo{.unit_exp = u, .precision_exp = p};
+    out.has_any_timescale = true;
+    update_finest(p);
+  } else if (active_directive_ts.has_value()) {
+    out.unit_timescale = *active_directive_ts;
+  } else if (options.timescale_override.has_value()) {
+    out.unit_timescale = *options.timescale_override;
+    out.has_any_timescale = true;
+    update_finest(options.timescale_override->precision_exp);
+  }
+}
 
 bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>& fids,
                              const CompileOptions& options, const lang::PreprocessOptions& pp_opts,
@@ -120,36 +433,48 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
   };
 
   if (options.cu_mode == CompilationUnitMode::kMfcu || fids.size() <= 1u) {
-    auto pp_out = PreprocessAndSyncInlineWaivers(result, fids, options, pp_opts, inline_scanner);
-    if (!pp_out.has_value()) {
-      emit_err(pp_out.error());
+    auto cas_res = TryLoadOrPreprocessUnitWithCas(result, fids, options, pp_opts, inline_scanner);
+    if (!cas_res.has_value()) {
+      emit_err(cas_res.error());
       return false;
     }
-    ApplyLineDirectiveOverrides(*result.sources, *pp_out);
-    CheckResetallPlacement(result, fids, options, pp_opts, *pp_out, out.directives.net_types);
-    CollectUnitTimescales(result, fids, options, pp_opts, *pp_out, out.directives);
+    auto& pp_out = cas_res->pp_out;
+    if (!cas_res->line_overrides_applied) {
+      ApplyLineDirectiveOverrides(*result.sources, pp_out);
+    }
+    if (!cas_res->cas_hit || !cas_res->has_included_files) {
+      CheckResetallPlacement(result, fids, options, pp_opts, pp_out, out.directives.net_types);
+    }
+    if (cas_res->cas_hit && cas_res->has_included_files) {
+      CollectUnitTimescalesFromCachedOutput(result, options, pp_out, out.directives);
+    } else {
+      CollectUnitTimescales(result, fids, options, pp_opts, pp_out, out.directives);
+    }
+    if (!result.diagnostics.HasErrors() && cas_res->pending_commit.has_value()) {
+      CommitPendingUnitCas(*cas_res->pending_commit);
+    }
     if (result.diagnostics.HasErrors() || preprocess_only) {
       return false;
     }
-    NormalizeCovergroupTransitionTokens(*pp_out);
+    NormalizeCovergroupTransitionTokens(pp_out);
     if (parse_features.edition >= lang::LrmEdition::kSv2009) {
-      NormalizeSvaConstructTokens(*pp_out);
+      NormalizeSvaConstructTokens(pp_out);
     }
-    NormalizeMatchesCaseGuardTokens(*pp_out);
-    NormalizeUnitScopeTokens(*pp_out);
-    auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
+    NormalizeMatchesCaseGuardTokens(pp_out);
+    NormalizeUnitScopeTokens(pp_out);
+    auto cu = lang::ParseTokens(pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!cu.has_value()) {
         emit_err(cu.error());
       }
       return false;
     }
-    if (auto resolved = ResolveClassConstants(*cu, pp_out->tokens); !resolved.has_value()) {
+    if (auto resolved = ResolveClassConstants(*cu, pp_out.tokens); !resolved.has_value()) {
       emit_err(resolved.error());
       return false;
     }
     out.cu = std::move(*cu);
-    out.tokens = std::move(pp_out->tokens);
+    out.tokens = std::move(pp_out.tokens);
     return true;
   }
 
@@ -175,16 +500,29 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
 
   for (size_t fi = 0; fi < fids.size(); ++fi) {
     const std::vector<uint32_t> single_fid{fids[fi]};
-    auto pp_out =
-        PreprocessAndSyncInlineWaivers(result, single_fid, options, pp_opts, inline_scanner);
-    if (!pp_out.has_value()) {
-      emit_err(pp_out.error());
+    auto cas_res =
+        TryLoadOrPreprocessUnitWithCas(result, single_fid, options, pp_opts, inline_scanner);
+    if (!cas_res.has_value()) {
+      emit_err(cas_res.error());
       return false;
     }
-    ApplyLineDirectiveOverrides(*result.sources, *pp_out);
-    CheckResetallPlacement(result, single_fid, options, pp_opts, *pp_out, out.directives.net_types);
+    auto& pp_out = cas_res->pp_out;
+    if (!cas_res->line_overrides_applied) {
+      ApplyLineDirectiveOverrides(*result.sources, pp_out);
+    }
+    if (!cas_res->cas_hit || !cas_res->has_included_files) {
+      CheckResetallPlacement(result, single_fid, options, pp_opts, pp_out,
+                             out.directives.net_types);
+    }
     UnitDirectiveInfo file_dir;
-    CollectUnitTimescales(result, single_fid, options, pp_opts, *pp_out, file_dir);
+    if (cas_res->cas_hit && cas_res->has_included_files) {
+      CollectUnitTimescalesFromCachedOutput(result, options, pp_out, file_dir);
+    } else {
+      CollectUnitTimescales(result, single_fid, options, pp_opts, pp_out, file_dir);
+    }
+    if (!result.diagnostics.HasErrors() && cas_res->pending_commit.has_value()) {
+      CommitPendingUnitCas(*cas_res->pending_commit);
+    }
     for (const auto& [ename, ets] : file_dir.element_timescales) {
       out.directives.element_timescales.insert_or_assign(ename, ets);
     }
@@ -207,20 +545,20 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
     if (preprocess_only) {
       continue;
     }
-    NormalizeCovergroupTransitionTokens(*pp_out);
+    NormalizeCovergroupTransitionTokens(pp_out);
     if (parse_features.edition >= lang::LrmEdition::kSv2009) {
-      NormalizeSvaConstructTokens(*pp_out);
+      NormalizeSvaConstructTokens(pp_out);
     }
-    NormalizeMatchesCaseGuardTokens(*pp_out);
-    NormalizeUnitScopeTokens(*pp_out);
-    auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
+    NormalizeMatchesCaseGuardTokens(pp_out);
+    NormalizeUnitScopeTokens(pp_out);
+    auto cu = lang::ParseTokens(pp_out, parse_features, result.sources.get(), &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!cu.has_value()) {
         emit_err(cu.error());
       }
       return false;
     }
-    if (auto resolved = ResolveClassConstants(*cu, pp_out->tokens); !resolved.has_value()) {
+    if (auto resolved = ResolveClassConstants(*cu, pp_out.tokens); !resolved.has_value()) {
       emit_err(resolved.error());
       return false;
     }
@@ -240,7 +578,7 @@ bool PrepareCompilationUnits(CompileResult& result, const std::vector<uint32_t>&
       }
     }
     // Accumulate non-EOF tokens for downstream syntax helpers.
-    for (const auto& t : pp_out->tokens) {
+    for (const auto& t : pp_out.tokens) {
       if (!t.Is(lang::TokenKind::kEof)) {
         out.tokens.push_back(t);
       }

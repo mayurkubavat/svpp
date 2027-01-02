@@ -85,11 +85,25 @@ struct AnalyzedUnitRecord {
   std::string library = "work";                   ///< Owning logical library name.
   std::string source_path;                        ///< Original input source file path.
   std::string cached_source_relpath;              ///< Relative path under `<lib>/units/`.
+  std::string cached_svdb_relpath;                ///< Relative `.svdb` v3 binary unit path.
   uint64_t source_hash = 0;                       ///< FNV-1a digest of preprocessed unit text.
-  uint64_t interface_sig_hash = 0;                ///< FNV-1a digest of port/parameter interface.
+  uint64_t interface_sig_hash = 0;                ///< Low 64 bits of 128-bit `.svbmi` interface hash.
+  uint64_t interface_sig_hash_hi = 0;             ///< High 64 bits of 128-bit `.svbmi` interface hash.
   uint64_t param_defaults_hash = 0;               ///< FNV-1a digest of default parameter values.
   std::vector<std::string> referenced_units;      ///< Instantiated module/interface/checker names.
   std::vector<std::string> imported_packages;     ///< Imported or `pkg::` referenced packages.
+  std::vector<std::string> included_files;        ///< Canonical included files visited by preprocessor.
+  uint32_t analyze_lrm_edition =
+      static_cast<uint32_t>(lang::LrmEdition::kSv2023);  ///< Analyze-time IEEE LRM edition.
+  uint32_t analyze_enabled_editions =
+      lang::EditionPolicy::All().enabled_editions;       ///< Analyze-time enabled editions mask.
+  uint64_t analyze_disabled_features =
+      lang::EditionPolicy::All().disabled_features;      ///< Analyze-time disabled features mask.
+  bool analyze_vcs_compat_ops = false;                   ///< Analyze-time legacy compat flag.
+  bool has_resetall_or_defnet = false;                   ///< True if unit uses resetall/nettype.
+  bool has_protected_regions = false;                    ///< True if unit had IEEE 1735 regions.
+  bool has_included_inline_waivers = false;              ///< True if included headers had waivers.
+  bool has_persistent_directives = false;                ///< True if unit alters macro/dir state.
 };
 
 /// @brief Persistent logical library manifest stored at `<lib_dir>/<name>/library.json`.
@@ -171,6 +185,8 @@ struct ElabCacheStats {
   uint32_t cache_misses = 0;                        ///< Partitions missed in `ElabCache`.
   uint32_t unit_cache_hits = 0;                     ///< Units whose source digest matched cache.
   uint32_t unit_cache_misses = 0;                   ///< Units newly analyzed or changed.
+  uint32_t unit_cas_hits = 0;                       ///< Binary `.svdb` v3 unit CAS hits during elab.
+  uint32_t unit_cas_misses = 0;                     ///< Binary `.svdb` v3 unit CAS misses during elab.
   uint32_t sema_cache_hits = 0;                     ///< `sv::sema::PartitionedElabCache` hits.
   uint32_t sema_cache_misses = 0;                   ///< `sv::sema::PartitionedElabCache` misses.
   uint64_t elab_wall_us = 0;                        ///< Wall-clock elaboration duration (us).

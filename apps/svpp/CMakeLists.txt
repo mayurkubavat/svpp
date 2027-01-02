@@ -5,6 +5,7 @@ add_executable(svpp
   cli_compat.cpp
   cli_compat_helpers.cpp
   cli_cosim_cocotb.cpp
+  cli_dep_manifest.cpp
   cli_dev_mcp.cpp
   cli_diag.cpp
   cli_evidence.cpp
@@ -30,6 +31,7 @@ target_link_libraries(svpp PRIVATE
   sv::ir_power
   sv::kdb
   sv::query
+  svpp::cache
   svpp::frontend
   svpp::sim
   svpp::wavedb

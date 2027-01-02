@@ -562,6 +562,7 @@ int main(int argc, char** argv) {
     in.sv_libs.push_back(std::move(*compiled_dpi));
   }
 
+  ConfigureDefaultUnitCacheDir(in.comp_opts);
   CliIrCacheReport ir_cache_report;
   svpp::frontend::CompileResult comp;
   if (const int rc = CompileOrLoadIrCacheForCli(in, json_mode || stats_json, comp, ir_cache_report);

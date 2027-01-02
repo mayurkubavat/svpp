@@ -57,10 +57,12 @@ include(Dependencies)
 
 # Acyclic library DAG (enforced by target_link_libraries + scripts/gate.sh):
 #   sv::base -> sv::syntax -> sv::sema (from svlang/c++)
+#   svpp_base -> svpp_cache
 #   svpp_base -> svpp_ir -> svpp_frontend -> svpp_sim -> svpp_wavedb -> svpp_query -> svpp_mcp
 #   svpp_sim + svpp_wavedb -> svpp_control -> [leaf] svpp_tcl (optional embedded Tcl 8.6/9.x)
 #   svpp_base + svpp_wavedb -> svpp_ai (isolated loopback-only Ollama companion)
 add_subdirectory(libs/svpp_base)
+add_subdirectory(libs/svpp_cache)
 add_subdirectory(libs/svpp_ir)
 add_subdirectory(libs/svpp_frontend)
 add_subdirectory(libs/svpp_sim)

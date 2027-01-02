@@ -1,11 +1,6 @@
-/**
- * @file config_libmap.cpp
- * @brief IEEE 1800-2023 Clause 33 `lib.map` parsing, `-v`/`-y`/`+libext+` search, and initial
- * config preparation.
- */
 /// @file config_libmap.cpp
 /// @brief IEEE 1800-2023 Clause 33 `config`/`lib.map` parsing, library cell
-///        resolution, and `-v`/`-y`/`+libext+` search.
+///        resolution, `-v`/`-y`/`+libext+` search, and `ResolveLibMapClosure`.
 
 #include "config_libmap.hpp"
 
@@ -16,10 +11,12 @@
 #include <deque>
 #include <fstream>
 #include <sstream>
+#include <system_error>
 
 #include "elab_bind_gen.hpp"
 #include "lower_internal.hpp"
 #include "svpp/ir/gls_timing.hpp"
+#include "unit_cas_bridge.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -670,3 +667,29 @@ Status PrepareConfigAndLibraries(CompileResult& result, const std::vector<uint32
 }
 
 }  // namespace svpp::frontend::detail
+
+namespace svpp::frontend {
+
+Result<LibMapCacheClosure> ResolveLibMapClosure(
+    std::span<const std::filesystem::path> libmap_files) {
+  LibMapCacheClosure closure;
+  for (const std::filesystem::path& lm_path : libmap_files) {
+    SVPP_ASSIGN_OR_RETURN(const auto entries,
+                          detail::ParseLibMapFile(lm_path, 0u, &closure.map_files));
+    for (const detail::LibMapEntry& entry : entries) {
+      LibMapCacheEntry ce{.name = entry.name};
+      ce.incdirs.reserve(entry.incdirs.size());
+      for (const std::filesystem::path& d : entry.incdirs) {
+        ce.incdirs.push_back(detail::CanonicalizeCachePath(d.string()));
+      }
+      ce.files.reserve(entry.files.size());
+      for (const std::filesystem::path& f : entry.files) {
+        ce.files.push_back(detail::CanonicalizeCachePath(f.string()));
+      }
+      closure.entries.push_back(std::move(ce));
+    }
+  }
+  return closure;
+}
+
+}  // namespace svpp::frontend

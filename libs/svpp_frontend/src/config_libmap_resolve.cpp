@@ -14,6 +14,7 @@
 #include "config_libmap.hpp"
 #include "elab_bind_gen.hpp"
 #include "svpp/ir/gls_timing.hpp"
+#include "unit_cas_bridge.hpp"
 
 namespace svpp::frontend::detail {
 
@@ -121,8 +122,9 @@ std::vector<std::string> TokenizeLibMap(std::string_view text) {
 
 }  // namespace
 
-Result<std::vector<LibMapEntry>> ParseLibMapFile(const std::filesystem::path& path,
-                                                 uint32_t depth) {
+Result<std::vector<LibMapEntry>> ParseLibMapFile(
+    const std::filesystem::path& path, uint32_t depth,
+    std::vector<std::string>* visited_map_files_out) {
   if (depth > 16u) {
     return std::unexpected(Error::Make(
         ErrorCode::kCompile,
@@ -132,6 +134,13 @@ Result<std::vector<LibMapEntry>> ParseLibMapFile(const std::filesystem::path& pa
   if (!ifs.good()) {
     return std::unexpected(
         Error::Make(ErrorCode::kIo, fmt::format("cannot open lib.map '{}'", path.string())));
+  }
+  if (visited_map_files_out != nullptr) {
+    std::string canon = CanonicalizeCachePath(path.string());
+    if (!canon.empty() &&
+        std::ranges::find(*visited_map_files_out, canon) == visited_map_files_out->end()) {
+      visited_map_files_out->push_back(std::move(canon));
+    }
   }
   std::ostringstream ss;
   ss << ifs.rdbuf();
@@ -161,7 +170,8 @@ Result<std::vector<LibMapEntry>> ParseLibMapFile(const std::filesystem::path& pa
       }
       const auto expanded = ExpandFilePathSpec(base_dir, inc_spec);
       for (const auto& inc_path : expanded) {
-        SVPP_ASSIGN_OR_RETURN(auto sub, ParseLibMapFile(inc_path, depth + 1u));
+        SVPP_ASSIGN_OR_RETURN(auto sub,
+                              ParseLibMapFile(inc_path, depth + 1u, visited_map_files_out));
         for (auto& e : sub) {
           entries.push_back(std::move(e));
         }

@@ -13,10 +13,15 @@
 #include <cstring>
 #include <fstream>
 #include <set>
+#include <type_traits>
 #include <unordered_set>
 
 #include "diag_setup.hpp"
 #include "separate_compile_internal.hpp"
+#include "sv/db/svdb.hpp"
+#include "sv/syntax/interface_summary.hpp"
+#include "timescale_unit.hpp"
+#include "unit_cas_bridge.hpp"
 
 namespace svpp::frontend {
 
@@ -102,34 +107,6 @@ DesignUnitKind ParseUnitKind(std::string_view s) noexcept {
   return DesignUnitKind::kModule;
 }
 
-uint64_t HashTokenStream(std::span<const lang::Token> tokens) noexcept {
-  uint64_t h = kFnvOffsetBasis;
-  for (const lang::Token& tok : tokens) {
-    h = HashU64(h, static_cast<uint64_t>(tok.kind));
-    h = HashStr(h, tok.text);
-  }
-  return h;
-}
-
-uint64_t HashModuleInterfaceSignature(const lang::ModuleDecl& m) noexcept {
-  uint64_t h = kFnvOffsetBasis;
-  h = HashStr(h, m.name);
-  h = HashU64(h, m.is_interface ? 1u : 0u);
-  h = HashU64(h, m.is_program ? 1u : 0u);
-  h = HashU64(h, m.is_checker ? 1u : 0u);
-  h = HashU64(h, m.ports.size());
-  for (const lang::PortDecl& p : m.ports) {
-    h = HashU64(h, static_cast<uint64_t>(p.dir));
-    h = HashStr(h, p.name);
-    h = HashU64(h, static_cast<uint64_t>(p.type.kind));
-    h = HashStr(h, p.type.type_name);
-    h = HashU64(h, p.type.is_signed ? 1u : 0u);
-    h = HashU64(h, p.type.packed_dims.size());
-    h = HashU64(h, p.unpacked_dims.size());
-  }
-  return h;
-}
-
 uint64_t HashModuleParamDefaults(const lang::ModuleDecl& m) noexcept {
   uint64_t h = kFnvOffsetBasis;
   h = HashU64(h, m.params.size());
@@ -203,8 +180,12 @@ Status SaveLibraryManifest(const LibraryDiskData& data) {
     yyjson_mut_obj_add_strcpy(doc, uo, "library", u.library.c_str());
     yyjson_mut_obj_add_strcpy(doc, uo, "source_path", u.source_path.c_str());
     yyjson_mut_obj_add_strcpy(doc, uo, "cached_source_relpath", u.cached_source_relpath.c_str());
+    if (!u.cached_svdb_relpath.empty()) {
+      yyjson_mut_obj_add_strcpy(doc, uo, "cached_svdb_relpath", u.cached_svdb_relpath.c_str());
+    }
     yyjson_mut_obj_add_uint(doc, uo, "source_hash", u.source_hash);
     yyjson_mut_obj_add_uint(doc, uo, "interface_sig_hash", u.interface_sig_hash);
+    yyjson_mut_obj_add_uint(doc, uo, "interface_sig_hash_hi", u.interface_sig_hash_hi);
     yyjson_mut_obj_add_uint(doc, uo, "param_defaults_hash", u.param_defaults_hash);
 
     yyjson_mut_val* ref_arr = yyjson_mut_arr(doc);
@@ -218,6 +199,20 @@ Status SaveLibraryManifest(const LibraryDiskData& data) {
       yyjson_mut_arr_add_strcpy(doc, pkg_arr, p.c_str());
     }
     yyjson_mut_obj_add_val(doc, uo, "imported_packages", pkg_arr);
+
+    yyjson_mut_val* inc_files_arr = yyjson_mut_arr(doc);
+    for (const std::string& incf : u.included_files) {
+      yyjson_mut_arr_add_strcpy(doc, inc_files_arr, incf.c_str());
+    }
+    yyjson_mut_obj_add_val(doc, uo, "included_files", inc_files_arr);
+    yyjson_mut_obj_add_uint(doc, uo, "analyze_lrm_edition", u.analyze_lrm_edition);
+    yyjson_mut_obj_add_uint(doc, uo, "analyze_enabled_editions", u.analyze_enabled_editions);
+    yyjson_mut_obj_add_uint(doc, uo, "analyze_disabled_features", u.analyze_disabled_features);
+    yyjson_mut_obj_add_bool(doc, uo, "analyze_vcs_compat_ops", u.analyze_vcs_compat_ops);
+    yyjson_mut_obj_add_bool(doc, uo, "has_resetall_or_defnet", u.has_resetall_or_defnet);
+    yyjson_mut_obj_add_bool(doc, uo, "has_protected_regions", u.has_protected_regions);
+    yyjson_mut_obj_add_bool(doc, uo, "has_included_inline_waivers", u.has_included_inline_waivers);
+    yyjson_mut_obj_add_bool(doc, uo, "has_persistent_directives", u.has_persistent_directives);
     yyjson_mut_arr_append(units_arr, uo);
   }
   yyjson_mut_obj_add_val(doc, root, "units", units_arr);
@@ -279,16 +274,38 @@ Result<LibraryDiskData> LoadLibraryDiskDataAtDir(const std::filesystem::path& li
         continue;
       }
       AnalyzedUnitRecord rec;
+      auto read_str_arr = [](yyjson_val* arr, std::vector<std::string>& dst) {
+        if (arr == nullptr || !yyjson_is_arr(arr)) {
+          return;
+        }
+        size_t aidx = 0;
+        size_t amax = 0;
+        yyjson_val* av = nullptr;
+        yyjson_arr_foreach(arr, aidx, amax, av) {
+          if (yyjson_is_str(av)) {
+            dst.emplace_back(yyjson_get_str(av));
+          }
+        }
+      };
+      auto read_u64 = [](yyjson_val* obj, const char* key, auto& dst) {
+        if (yyjson_val* v = yyjson_obj_get(obj, key); v != nullptr && yyjson_is_uint(v)) {
+          dst = static_cast<std::remove_reference_t<decltype(dst)>>(yyjson_get_uint(v));
+        }
+      };
+      auto read_bool = [](yyjson_val* obj, const char* key, bool& dst) {
+        if (yyjson_val* v = yyjson_obj_get(obj, key); v != nullptr && yyjson_is_bool(v)) {
+          dst = yyjson_get_bool(v);
+        }
+      };
       if (yyjson_val* kv = yyjson_obj_get(uo, "kind"); kv != nullptr && yyjson_is_str(kv)) {
         rec.kind = ParseUnitKind(yyjson_get_str(kv));
       }
       if (yyjson_val* nv = yyjson_obj_get(uo, "name"); nv != nullptr && yyjson_is_str(nv)) {
         rec.name = yyjson_get_str(nv);
       }
+      rec.library = std::string(library_name);
       if (yyjson_val* lv = yyjson_obj_get(uo, "library"); lv != nullptr && yyjson_is_str(lv)) {
         rec.library = yyjson_get_str(lv);
-      } else {
-        rec.library = std::string(library_name);
       }
       if (yyjson_val* sp = yyjson_obj_get(uo, "source_path"); sp != nullptr && yyjson_is_str(sp)) {
         rec.source_path = yyjson_get_str(sp);
@@ -297,39 +314,25 @@ Result<LibraryDiskData> LoadLibraryDiskDataAtDir(const std::filesystem::path& li
           cp != nullptr && yyjson_is_str(cp)) {
         rec.cached_source_relpath = yyjson_get_str(cp);
       }
-      if (yyjson_val* sh = yyjson_obj_get(uo, "source_hash"); sh != nullptr && yyjson_is_uint(sh)) {
-        rec.source_hash = yyjson_get_uint(sh);
+      if (yyjson_val* sp_svdb = yyjson_obj_get(uo, "cached_svdb_relpath");
+          sp_svdb != nullptr && yyjson_is_str(sp_svdb)) {
+        rec.cached_svdb_relpath = yyjson_get_str(sp_svdb);
       }
-      if (yyjson_val* ih = yyjson_obj_get(uo, "interface_sig_hash");
-          ih != nullptr && yyjson_is_uint(ih)) {
-        rec.interface_sig_hash = yyjson_get_uint(ih);
-      }
-      if (yyjson_val* ph = yyjson_obj_get(uo, "param_defaults_hash");
-          ph != nullptr && yyjson_is_uint(ph)) {
-        rec.param_defaults_hash = yyjson_get_uint(ph);
-      }
-      if (yyjson_val* ra = yyjson_obj_get(uo, "referenced_units");
-          ra != nullptr && yyjson_is_arr(ra)) {
-        size_t ridx = 0;
-        size_t rmax = 0;
-        yyjson_val* rv = nullptr;
-        yyjson_arr_foreach(ra, ridx, rmax, rv) {
-          if (yyjson_is_str(rv)) {
-            rec.referenced_units.emplace_back(yyjson_get_str(rv));
-          }
-        }
-      }
-      if (yyjson_val* pa = yyjson_obj_get(uo, "imported_packages");
-          pa != nullptr && yyjson_is_arr(pa)) {
-        size_t pidx = 0;
-        size_t pmax = 0;
-        yyjson_val* pv = nullptr;
-        yyjson_arr_foreach(pa, pidx, pmax, pv) {
-          if (yyjson_is_str(pv)) {
-            rec.imported_packages.emplace_back(yyjson_get_str(pv));
-          }
-        }
-      }
+      read_u64(uo, "source_hash", rec.source_hash);
+      read_u64(uo, "interface_sig_hash", rec.interface_sig_hash);
+      read_u64(uo, "interface_sig_hash_hi", rec.interface_sig_hash_hi);
+      read_u64(uo, "param_defaults_hash", rec.param_defaults_hash);
+      read_u64(uo, "analyze_lrm_edition", rec.analyze_lrm_edition);
+      read_u64(uo, "analyze_enabled_editions", rec.analyze_enabled_editions);
+      read_u64(uo, "analyze_disabled_features", rec.analyze_disabled_features);
+      read_bool(uo, "analyze_vcs_compat_ops", rec.analyze_vcs_compat_ops);
+      read_bool(uo, "has_resetall_or_defnet", rec.has_resetall_or_defnet);
+      read_bool(uo, "has_protected_regions", rec.has_protected_regions);
+      read_bool(uo, "has_included_inline_waivers", rec.has_included_inline_waivers);
+      read_bool(uo, "has_persistent_directives", rec.has_persistent_directives);
+      read_str_arr(yyjson_obj_get(uo, "referenced_units"), rec.referenced_units);
+      read_str_arr(yyjson_obj_get(uo, "imported_packages"), rec.imported_packages);
+      read_str_arr(yyjson_obj_get(uo, "included_files"), rec.included_files);
       if (!rec.cached_source_relpath.empty() &&
           !out.lib.unit_sources.contains(rec.cached_source_relpath)) {
         auto src_res = ReadTextFile(lib_dir / rec.cached_source_relpath);
@@ -520,15 +523,27 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
   parse_features.edition_policy = pp_opts.edition_policy;
 
   for (const auto& [vpath, content] : buffers) {
-    const uint32_t fid = result.sources->AddBuffer(vpath, content);
+    (void)result.sources->AddBuffer(vpath, content);
+    lang::SourceManager unit_sm;
+    for (const auto& dir : options.compile_opts.include_dirs) {
+      unit_sm.AddIncludeDir(std::filesystem::path(detail::CanonicalizeCachePath(dir.string())));
+    }
+    const uint32_t unit_fid = unit_sm.AddBuffer(vpath, content);
     inline_scanner.Sync(*result.sources, result.diagnostics);
+
     DiagnosticBag pp_diags;
     pp_diags.SetMaxErrors(0u);
-    pp_diags.SetSourceLookup(result.sources->MakeSourceLookup());
+    pp_diags.SetSourceLookup(unit_sm.MakeSourceLookup());
     lang::PreprocessOptions file_pp_opts = pp_opts;
     file_pp_opts.diagnostics = &pp_diags;
-    lang::Preprocessor pp(*result.sources, file_pp_opts);
-    auto pp_out = pp.PreprocessFiles({fid});
+    auto pp_out =
+        detail::PreprocessFilesWithMacroEscapes(unit_sm, {unit_fid}, options.compile_opts,
+                                                file_pp_opts);
+    for (const lang::SourceFile& sf : unit_sm.Files()) {
+      if (sf.id != unit_fid) {
+        (void)result.sources->AddBuffer(sf.path, sf.content);
+      }
+    }
     inline_scanner.Sync(*result.sources, result.diagnostics);
     result.diagnostics.MergeFrom(pp_diags);
     if (!pp_out.has_value() || result.diagnostics.HasErrors()) {
@@ -537,7 +552,9 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
       }
       return std::unexpected(result.diagnostics.FirstError());
     }
-    auto cu = lang::ParseTokens(*pp_out, parse_features, result.sources.get(), &result.diagnostics);
+    detail::ApplyLineDirectiveOverrides(unit_sm, *pp_out);
+
+    auto cu = lang::ParseTokens(*pp_out, parse_features, &unit_sm, &result.diagnostics);
     if (!cu.has_value() || result.diagnostics.HasErrors()) {
       if (!result.diagnostics.HasErrors() && !cu.has_value()) {
         result.diagnostics.Emit(Diagnostic::FromError(cu.error()));
@@ -545,13 +562,59 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
       return std::unexpected(result.diagnostics.FirstError());
     }
 
-    const uint64_t tok_hash = sc_detail::HashTokenStream(pp_out->tokens);
-    const std::string rel_unit_path = fmt::format("units/{}.sv", sc_detail::HexU64(tok_hash));
+    std::vector<std::string> included_files;
+    bool has_resetall_or_defnet = false;
+    bool has_inc_inline_waivers = false;
+    bool has_persistent_dirs = false;
+    for (const lang::SourceFile& sf : unit_sm.Files()) {
+      if (sf.content.contains("`resetall") || sf.content.contains("`default_nettype")) {
+        has_resetall_or_defnet = true;
+      }
+      if (detail::ContainsPersistentDirectives(sf.content)) {
+        has_persistent_dirs = true;
+      }
+      if (sf.id != unit_fid && !sf.path.empty()) {
+        included_files.push_back(detail::CanonicalizeCachePath(sf.path));
+        InlineWaiverTable probe;
+        ScanInlineWaivers(sf.path, sf.content, probe);
+        if (!probe.Empty()) {
+          has_inc_inline_waivers = true;
+        }
+      }
+    }
+    std::ranges::sort(included_files);
+    const auto dup = std::ranges::unique(included_files);
+    included_files.erase(dup.begin(), dup.end());
+    if (!included_files.empty()) {
+      has_persistent_dirs = true;
+    }
+    const bool has_protected_regions = !pp_out->protected_regions.empty();
+
+    const auto bmi = sv::syntax::ExtractReducedInterfaceSummary(
+        *cu, included_files, result.diagnostics.HasErrors());
+
+    const uint64_t tok_hash = detail::HashAnalyzePreprocessUnit(*pp_out);
+    const std::string hex_hash = sc_detail::HexU64(tok_hash);
+    const std::string rel_unit_path = fmt::format("units/{}.sv", hex_hash);
+    const std::string svdb_key_hex = detail::ComputeAnalyzeSvdbKeyHex(
+        *pp_out, file_pp_opts, vpath, included_files, pp_diags.Diagnostics());
+    const std::string rel_svdb_path = fmt::format("units/{}.svdb", svdb_key_hex);
     const bool already_cached = disk.lib.unit_sources.contains(rel_unit_path) &&
                                 disk.lib.unit_sources.at(rel_unit_path) == content;
     if (!already_cached) {
       SVPP_RETURN_IF_ERROR(sc_detail::WriteTextFile(lib_dir / rel_unit_path, content));
       disk.lib.unit_sources.insert_or_assign(rel_unit_path, content);
+    }
+    const std::filesystem::path abs_svdb_path = lib_dir / rel_svdb_path;
+    std::error_code svdb_ec;
+    const bool svdb_valid = std::filesystem::is_regular_file(abs_svdb_path, svdb_ec) && !svdb_ec &&
+                            sv::db::MappedSvdbView::Open(abs_svdb_path).has_value();
+    if (!svdb_valid) {
+      SVPP_ASSIGN_OR_RETURN(
+          const std::vector<uint8_t> svdb_bytes,
+          sv::db::SerializePreprocessedUnitSvdb(*pp_out, unit_sm, bmi, pp_diags.Diagnostics(),
+                                                tok_hash, "svpp-analyze"));
+      SVPP_RETURN_IF_ERROR(detail::WriteAtomicBinaryFile(abs_svdb_path, svdb_bytes));
     }
 
     std::unordered_set<std::string> unit_level_pkgs;
@@ -559,11 +622,23 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
     sc_detail::CollectDepsInItems(cu->unit_items, unit_level_refs, unit_level_pkgs);
 
     auto upsert_unit = [&](AnalyzedUnitRecord rec) {
+      rec.included_files = included_files;
+      rec.analyze_lrm_edition = static_cast<uint32_t>(file_pp_opts.edition_policy.default_edition);
+      rec.analyze_enabled_editions = file_pp_opts.edition_policy.enabled_editions;
+      rec.analyze_disabled_features = file_pp_opts.edition_policy.disabled_features;
+      rec.analyze_vcs_compat_ops = file_pp_opts.vcs_compat_ops;
+      rec.has_resetall_or_defnet = has_resetall_or_defnet;
+      rec.has_protected_regions = has_protected_regions;
+      rec.has_included_inline_waivers = has_inc_inline_waivers;
+      rec.has_persistent_directives = has_persistent_dirs;
       const bool unchanged = std::ranges::any_of(disk.lib.units, [&](const AnalyzedUnitRecord& u) {
         return u.name == rec.name && u.kind == rec.kind && u.source_hash == rec.source_hash &&
+               u.cached_svdb_relpath == rec.cached_svdb_relpath &&
                u.interface_sig_hash == rec.interface_sig_hash &&
+               u.interface_sig_hash_hi == rec.interface_sig_hash_hi &&
                u.referenced_units == rec.referenced_units &&
-               u.imported_packages == rec.imported_packages;
+               u.imported_packages == rec.imported_packages &&
+               u.included_files == rec.included_files;
       });
       if (unchanged) {
         ++result.unchanged_units;
@@ -588,12 +663,15 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
           .library = lib_name,
           .source_path = vpath,
           .cached_source_relpath = rel_unit_path,
+          .cached_svdb_relpath = rel_svdb_path,
           .source_hash = tok_hash,
-          .interface_sig_hash = tok_hash,
+          .interface_sig_hash = bmi.interface_hash.lo,
+          .interface_sig_hash_hi = bmi.interface_hash.hi,
           .param_defaults_hash = 0,
       };
       rec.referenced_units.assign(refs.begin(), refs.end());
       rec.imported_packages.assign(pkgs.begin(), pkgs.end());
+      rec.included_files = included_files;
       std::ranges::sort(rec.referenced_units);
       std::ranges::sort(rec.imported_packages);
       upsert_unit(std::move(rec));
@@ -620,12 +698,15 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
           .library = lib_name,
           .source_path = vpath,
           .cached_source_relpath = rel_unit_path,
+          .cached_svdb_relpath = rel_svdb_path,
           .source_hash = tok_hash,
-          .interface_sig_hash = sc_detail::HashModuleInterfaceSignature(m),
+          .interface_sig_hash = bmi.interface_hash.lo,
+          .interface_sig_hash_hi = bmi.interface_hash.hi,
           .param_defaults_hash = sc_detail::HashModuleParamDefaults(m),
       };
       rec.referenced_units.assign(refs.begin(), refs.end());
       rec.imported_packages.assign(pkgs.begin(), pkgs.end());
+      rec.included_files = included_files;
       std::ranges::sort(rec.referenced_units);
       std::ranges::sort(rec.imported_packages);
       upsert_unit(std::move(rec));
@@ -645,11 +726,14 @@ Result<AnalyzeResult> AnalyzeBuffersToLibrary(
           .library = lib_name,
           .source_path = vpath,
           .cached_source_relpath = rel_unit_path,
+          .cached_svdb_relpath = rel_svdb_path,
           .source_hash = tok_hash,
-          .interface_sig_hash = tok_hash,
+          .interface_sig_hash = bmi.interface_hash.lo,
+          .interface_sig_hash_hi = bmi.interface_hash.hi,
           .param_defaults_hash = 0,
       };
       rec.referenced_units.assign(refs.begin(), refs.end());
+      rec.included_files = included_files;
       std::ranges::sort(rec.referenced_units);
       upsert_unit(std::move(rec));
     }

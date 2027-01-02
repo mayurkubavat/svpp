@@ -9,6 +9,11 @@ endif()
 svpp_apply_test_cxx(svpp_base_test)
 gtest_discover_tests(svpp_base_test)
 
+add_executable(svpp_cache_test cache/svpp_cache_test.cpp)
+target_link_libraries(svpp_cache_test PRIVATE svpp::cache GTest::gtest_main)
+svpp_apply_test_cxx(svpp_cache_test)
+gtest_discover_tests(svpp_cache_test)
+
 add_executable(svpp_lang_test lang/svpp_lang_test.cpp)
 target_link_libraries(svpp_lang_test PRIVATE sv::sema sv::syntax svpp::frontend GTest::gtest_main)
 target_compile_definitions(svpp_lang_test PRIVATE SVPP_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

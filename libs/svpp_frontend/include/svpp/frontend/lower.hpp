@@ -32,6 +32,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -101,6 +102,8 @@ struct CompileOptions {
   IpKeyResolver ip_key_resolver;  ///< Optional IEEE 1735-2014 key-store callback.
   /// Optional persistent `sv::sema` partitioned elaboration cache reused across builds.
   lang::PartitionedElabCache* partition_cache = nullptr;
+  /// Optional persistent CAS directory for binary preprocessed units & `uvm_pkg`.
+  std::optional<std::filesystem::path> unit_cache_dir;
 };
 
 /// @brief Multi-diagnostic compilation output retaining `SourceManager` for snippet/caret
@@ -111,6 +114,9 @@ struct CompileResult {
   std::shared_ptr<lang::SourceManager> sources;  ///< Source buffers for diagnostic rendering.
   size_t sema_partition_cache_hits = 0;          ///< `PartitionedElabCache` hits during elab.
   size_t sema_partition_cache_misses = 0;        ///< `PartitionedElabCache` misses during elab.
+  std::vector<std::string> resolved_dep_files;   ///< Canonical paths visited by preprocessor.
+  size_t unit_cas_hits = 0;                      ///< Binary unit CAS hits during preprocess.
+  size_t unit_cas_misses = 0;                    ///< Binary unit CAS misses during preprocess.
 
   /// @brief Returns true when a lowered design was produced without any error diagnostics.
   /// @return True iff `design.has_value() && !diagnostics.HasErrors()`.
@@ -176,5 +182,24 @@ struct PreprocessResult {
 /// @return Lowered `SimDesign`, or the first fatal `svpp::Error`.
 [[nodiscard]] Result<ir::SimDesign> CompileString(std::string virtual_path, std::string content,
                                                   const CompileOptions& options = {});
+
+/// @brief Single resolved library entry extracted from `-libmap` files.
+struct LibMapCacheEntry {
+  std::string name;                  ///< Logical library name.
+  std::vector<std::string> incdirs;  ///< Library-scoped include directories.
+  std::vector<std::string> files;    ///< Resolved member file paths.
+};
+
+/// @brief Complete `-libmap` closure for deterministic cache key calculation.
+struct LibMapCacheClosure {
+  std::vector<std::string> map_files;     ///< All visited `.map` files (including nested `include`).
+  std::vector<LibMapCacheEntry> entries;  ///< Resolved library entries in declaration order.
+};
+
+/// @brief Parses `-libmap` files (following nested `include` directives) into a deterministic closure.
+/// @param libmap_files Top-level `-libmap` file paths.
+/// @return Resolved closure of map files and library entries, or error on parse/I/O failure.
+[[nodiscard]] Result<LibMapCacheClosure> ResolveLibMapClosure(
+    std::span<const std::filesystem::path> libmap_files);
 
 }  // namespace svpp::frontend

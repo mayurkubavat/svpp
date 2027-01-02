@@ -1,20 +1,25 @@
 /// @file cli_ir_cache.cpp
-/// @brief Direct-CLI binary `.ircache` key computation, atomic persistence, load/save
-///        orchestration, JSON telemetry annotation, and CLI flag parsing (`apps/svpp`).
+/// @brief Direct-CLI binary `.ircache` 2-tier lookup/save orchestration, `SVPP_IR_CACHE_DIR` &
+///        transparent unit CAS configuration, atomic persistence, JSON telemetry annotation,
+///        relocatable simulation launchers, and CLI flag parsing (`apps/svpp`).
 
 #include "cli_ir_cache.hpp"
 
 #include <fmt/format.h>
 #include <yyjson.h>
 
-#include <algorithm>
-#include <cctype>
 #include <cstdlib>
-#include <fstream>
+#include <filesystem>
+#include <optional>
+#include <span>
 #include <sstream>
-#include <unordered_set>
+#include <string>
+#include <string_view>
 #include <utility>
-#include <vector>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "cli_compat.hpp"
 #include "cli_log.hpp"
@@ -27,204 +32,6 @@ void MaybeEmitIrMemoryStats(const svpp::ir::SimDesign& design);
 
 namespace {
 
-std::filesystem::path NormalizeCachePath(const std::filesystem::path& p) {
-  std::error_code ec;
-  const auto canon = std::filesystem::weakly_canonical(p, ec);
-  if (!ec && !canon.empty()) {
-    return canon;
-  }
-  ec.clear();
-  const auto abs = std::filesystem::absolute(p, ec);
-  return ec ? p.lexically_normal() : abs.lexically_normal();
-}
-
-void AppendU8(std::string& buf, uint8_t v) {
-  buf.push_back(static_cast<char>(v));
-}
-
-void AppendU32(std::string& buf, uint32_t v) {
-  for (int sh = 0; sh < 32; sh += 8) {
-    buf.push_back(static_cast<char>((v >> sh) & 0xFFu));
-  }
-}
-
-void AppendU64(std::string& buf, uint64_t v) {
-  for (int sh = 0; sh < 64; sh += 8) {
-    buf.push_back(static_cast<char>((v >> sh) & 0xFFu));
-  }
-}
-
-void AppendI32(std::string& buf, int32_t v) {
-  AppendU32(buf, static_cast<uint32_t>(v));
-}
-
-void AppendStr(std::string& buf, std::string_view s) {
-  AppendU64(buf, static_cast<uint64_t>(s.size()));
-  buf.append(s.data(), s.size());
-}
-
-void AppendOptStr(std::string& buf, const std::optional<std::string>& opt) {
-  AppendU8(buf, opt.has_value() ? 1u : 0u);
-  if (opt.has_value()) {
-    AppendStr(buf, *opt);
-  }
-}
-
-void AppendOptTimescale(std::string& buf, const std::optional<svpp::ir::TimescaleInfo>& ts) {
-  AppendU8(buf, ts.has_value() ? 1u : 0u);
-  if (ts.has_value()) {
-    AppendI32(buf, ts->unit_exp);
-    AppendI32(buf, ts->precision_exp);
-  }
-}
-
-void AppendSortedMap(std::string& buf, const std::unordered_map<std::string, std::string>& m) {
-  std::vector<std::pair<std::string_view, std::string_view>> entries;
-  entries.reserve(m.size());
-  for (const auto& [k, v] : m) {
-    entries.emplace_back(k, v);
-  }
-  std::ranges::sort(entries);
-  AppendU64(buf, static_cast<uint64_t>(entries.size()));
-  for (const auto& [k, v] : entries) {
-    AppendStr(buf, k);
-    AppendStr(buf, v);
-  }
-}
-
-svpp::Result<std::string> ReadFileBytes(const std::filesystem::path& path) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open()) {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kIo, fmt::format("failed to open '{}' for IR cache key", path.string())));
-  }
-  std::ostringstream ss;
-  ss << ifs.rdbuf();
-  if (ifs.bad()) {
-    return std::unexpected(svpp::Error::Make(
-        svpp::ErrorCode::kIo, fmt::format("failed to read '{}' for IR cache key", path.string())));
-  }
-  return ss.str();
-}
-
-/// Extracts quoted/angle-bracketed `` `include `` targets while skipping `//` and `/* */` comments.
-void ExtractIncludeTargets(std::string_view text, std::vector<std::string>& out) {
-  size_t i = 0;
-  const size_t n = text.size();
-  while (i < n) {
-    if (text[i] == '/' && i + 1u < n && text[i + 1u] == '/') {
-      i += 2u;
-      while (i < n && text[i] != '\n') {
-        ++i;
-      }
-      continue;
-    }
-    if (text[i] == '/' && i + 1u < n && text[i + 1u] == '*') {
-      i += 2u;
-      while (i + 1u < n && !(text[i] == '*' && text[i + 1u] == '/')) {
-        ++i;
-      }
-      i = (i + 1u < n) ? (i + 2u) : n;
-      continue;
-    }
-    if (text[i] == '"') {
-      ++i;
-      while (i < n && text[i] != '"') {
-        if (text[i] == '\\' && i + 1u < n) {
-          i += 2u;
-        } else {
-          ++i;
-        }
-      }
-      if (i < n) {
-        ++i;
-      }
-      continue;
-    }
-    constexpr std::string_view kInc = "`include";
-    if (text[i] == '`' && i + kInc.size() <= n && text.substr(i, kInc.size()) == kInc) {
-      size_t j = i + kInc.size();
-      if (j < n && (std::isalnum(static_cast<unsigned char>(text[j])) != 0 || text[j] == '_')) {
-        i = j;
-        continue;
-      }
-      while (j < n && (text[j] == ' ' || text[j] == '\t' || text[j] == '\r')) {
-        ++j;
-      }
-      if (j < n && (text[j] == '"' || text[j] == '<')) {
-        const char close = (text[j] == '"') ? '"' : '>';
-        const size_t start = ++j;
-        while (j < n && text[j] != close && text[j] != '\n') {
-          ++j;
-        }
-        if (j < n && text[j] == close && j > start) {
-          out.emplace_back(text.substr(start, j - start));
-          i = j + 1u;
-          continue;
-        }
-      }
-      i = j;
-      continue;
-    }
-    ++i;
-  }
-}
-
-std::optional<std::filesystem::path> ResolveIncludeFile(
-    const std::filesystem::path& including_file, std::string_view target,
-    const std::vector<std::filesystem::path>& include_dirs) {
-  std::error_code ec;
-  const std::filesystem::path rel(target);
-  if (rel.is_absolute()) {
-    if (std::filesystem::is_regular_file(rel, ec) && !ec) {
-      return NormalizeCachePath(rel);
-    }
-    return std::nullopt;
-  }
-  const std::filesystem::path same_dir = including_file.parent_path() / rel;
-  if (std::filesystem::is_regular_file(same_dir, ec) && !ec) {
-    return NormalizeCachePath(same_dir);
-  }
-  for (const auto& dir : include_dirs) {
-    ec.clear();
-    const std::filesystem::path cand = dir / rel;
-    if (std::filesystem::is_regular_file(cand, ec) && !ec) {
-      return NormalizeCachePath(cand);
-    }
-  }
-  return std::nullopt;
-}
-
-void HashTransitiveIncludes(const std::filesystem::path& source_file, std::string_view content,
-                            const std::vector<std::filesystem::path>& include_dirs,
-                            std::unordered_set<std::string>& visited, std::string& key_buf,
-                            uint32_t depth) {
-  constexpr uint32_t kMaxIncludeDepth = 64u;
-  if (depth >= kMaxIncludeDepth) {
-    return;
-  }
-  std::vector<std::string> targets;
-  ExtractIncludeTargets(content, targets);
-  for (const std::string& target : targets) {
-    const auto resolved = ResolveIncludeFile(source_file, target, include_dirs);
-    if (!resolved.has_value()) {
-      continue;
-    }
-    const std::string norm = resolved->string();
-    if (!visited.insert(norm).second) {
-      continue;
-    }
-    auto bytes = ReadFileBytes(*resolved);
-    if (!bytes.has_value()) {
-      continue;
-    }
-    AppendStr(key_buf, "inc");
-    AppendStr(key_buf, norm);
-    AppendStr(key_buf, svpp::sim::ComputeSha256Hex(*bytes));
-    HashTransitiveIncludes(*resolved, *bytes, include_dirs, visited, key_buf, depth + 1u);
-  }
-}
-
 bool IsEnvFlagEnabled(const char* name) {
   const char* raw = std::getenv(name);
   if (raw == nullptr || *raw == '\0') {
@@ -236,6 +43,26 @@ bool IsEnvFlagEnabled(const char* name) {
 
 bool IsIrCacheVerboseEnabled() {
   return IsEnvFlagEnabled("SVPP_IR_CACHE_VERBOSE") || IsEnvFlagEnabled("SVPP_COMPILE_PROGRESS");
+}
+
+std::optional<std::filesystem::path> ResolveEnvIrCacheDir(const ParsedInputs& in) {
+  if (IsEnvFlagEnabled("SVPP_NO_CACHE")) {
+    return std::nullopt;
+  }
+  const char* raw = std::getenv("SVPP_IR_CACHE_DIR");
+  if (raw == nullptr || *raw == '\0') {
+    return std::nullopt;
+  }
+  const std::string_view trimmed = svpp::base::TrimAscii(raw);
+  if (trimmed.empty()) {
+    return std::nullopt;
+  }
+  const std::string lower = svpp::base::ToLowerAscii(trimmed);
+  if (lower == "0" || lower == "off" || lower == "none" || lower == "disable" ||
+      lower == "disabled" || lower == "false" || lower == "no") {
+    return std::nullopt;
+  }
+  return ResolveCliPath(in.cli_cwd, trimmed);
 }
 
 }  // namespace
@@ -288,151 +115,31 @@ bool TryConsumeIrCacheOption(int argc, char** argv, int& i, ParsedInputs& in,
   return false;
 }
 
-svpp::Result<std::string> ComputeDirectCliIrCacheKey(const ParsedInputs& in) {
-  std::string key_buf;
-  key_buf.reserve(4096u);
-  AppendStr(key_buf, "svpp.cli.ir_cache.key/v1");
-  AppendU32(key_buf, kCliIrCacheSchemaVersion);
-  AppendU64(key_buf, svpp::sim::kIrCacheLayoutFingerprint);
-
-  std::vector<std::filesystem::path> norm_incdirs;
-  norm_incdirs.reserve(in.comp_opts.include_dirs.size());
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.include_dirs.size()));
-  for (const auto& inc : in.comp_opts.include_dirs) {
-    const auto norm = NormalizeCachePath(inc);
-    AppendStr(key_buf, norm.string());
-    norm_incdirs.push_back(norm);
+void ConfigureDefaultUnitCacheDir(svpp::frontend::CompileOptions& comp_opts) {
+  if (comp_opts.unit_cache_dir.has_value()) {
+    return;
   }
-
-  std::unordered_set<std::string> visited_includes;
-  AppendU64(key_buf, static_cast<uint64_t>(in.files.size()));
-  for (const auto& f : in.files) {
-    const auto norm = NormalizeCachePath(f);
-    SVPP_ASSIGN_OR_RETURN(const std::string bytes, ReadFileBytes(norm));
-    AppendStr(key_buf, norm.string());
-    AppendStr(key_buf, svpp::sim::ComputeSha256Hex(bytes));
-    HashTransitiveIncludes(norm, bytes, norm_incdirs, visited_includes, key_buf, 0u);
+  const auto res = svpp::cache::ResolveDefaultCacheDir();
+  if (res.disabled || res.dir.empty()) {
+    return;
   }
-
-  AppendStr(key_buf, "libfiles");
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.lib_files.size()));
-  for (const auto& p : in.comp_opts.lib_files) {
-    const auto norm = NormalizeCachePath(p);
-    SVPP_ASSIGN_OR_RETURN(const std::string bytes, ReadFileBytes(norm));
-    AppendStr(key_buf, norm.string());
-    AppendStr(key_buf, svpp::sim::ComputeSha256Hex(bytes));
-    HashTransitiveIncludes(norm, bytes, norm_incdirs, visited_includes, key_buf, 0u);
-  }
-
-  std::vector<std::string> eff_lib_exts;
-  if (in.comp_opts.lib_exts.empty()) {
-    eff_lib_exts = {".sv", ".v", ".vg", ""};
+  std::error_code ec;
+  if (std::filesystem::exists(res.dir, ec) && !ec) {
+    if (!std::filesystem::is_directory(res.dir, ec) || ec) {
+      return;
+    }
   } else {
-    eff_lib_exts.reserve(in.comp_opts.lib_exts.size());
-    for (const auto& e : in.comp_opts.lib_exts) {
-      eff_lib_exts.push_back((!e.empty() && e.front() != '.') ? ("." + e) : e);
+    ec.clear();
+    if (!std::filesystem::create_directories(res.dir, ec) && ec) {
+      return;
     }
   }
-  auto matches_lib_ext = [&](std::string_view fname) -> bool {
-    for (const std::string& ext : eff_lib_exts) {
-      if (ext.empty()) {
-        if (fname.find('.') == std::string_view::npos) {
-          return true;
-        }
-      } else if (fname.ends_with(ext)) {
-        return true;
-      }
-    }
-    return false;
-  };
-
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.lib_dirs.size()));
-  for (const auto& d : in.comp_opts.lib_dirs) {
-    const auto norm_dir = NormalizeCachePath(d);
-    AppendStr(key_buf, norm_dir.string());
-    std::vector<std::filesystem::path> dir_files;
-    std::error_code dir_ec;
-    if (std::filesystem::is_directory(norm_dir, dir_ec) && !dir_ec) {
-      for (std::filesystem::directory_iterator it(norm_dir, dir_ec), end; !dir_ec && it != end;
-           it.increment(dir_ec)) {
-        std::error_code f_ec;
-        if (!it->is_regular_file(f_ec) || f_ec) {
-          continue;
-        }
-        const std::string fname = it->path().filename().string();
-        if (matches_lib_ext(fname)) {
-          dir_files.push_back(NormalizeCachePath(it->path()));
-        }
-      }
-    }
-    std::ranges::sort(dir_files);
-    AppendU64(key_buf, static_cast<uint64_t>(dir_files.size()));
-    for (const auto& lf : dir_files) {
-      SVPP_ASSIGN_OR_RETURN(const std::string bytes, ReadFileBytes(lf));
-      AppendStr(key_buf, lf.string());
-      AppendStr(key_buf, svpp::sim::ComputeSha256Hex(bytes));
-      HashTransitiveIncludes(lf, bytes, norm_incdirs, visited_includes, key_buf, 0u);
-    }
+#ifndef _WIN32
+  if (::access(res.dir.c_str(), W_OK | X_OK) != 0) {
+    return;
   }
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.lib_exts.size()));
-  for (const auto& ext : in.comp_opts.lib_exts) {
-    AppendStr(key_buf, ext);
-  }
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.lib_search_order.size()));
-  for (const auto& lib : in.comp_opts.lib_search_order) {
-    AppendStr(key_buf, lib);
-  }
-  AppendStr(key_buf, in.comp_opts.default_work_lib);
-
-  AppendSortedMap(key_buf, in.comp_opts.defines);
-  AppendSortedMap(key_buf, in.comp_opts.param_overrides);
-  AppendOptStr(key_buf, in.comp_opts.top_module);
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.top_modules.size()));
-  for (const auto& tm : in.comp_opts.top_modules) {
-    AppendStr(key_buf, tm);
-  }
-  AppendOptStr(key_buf, in.comp_opts.config_name);
-  AppendOptTimescale(key_buf, in.comp_opts.timescale_override);
-  AppendOptTimescale(key_buf, in.comp_opts.override_timescale);
-
-  AppendU8(key_buf, static_cast<uint8_t>(in.comp_opts.cu_mode));
-  AppendU8(key_buf, static_cast<uint8_t>(in.comp_opts.lrm_edition));
-  AppendU32(key_buf, static_cast<uint32_t>(in.comp_opts.edition_policy.enabled_editions));
-  AppendU8(key_buf, static_cast<uint8_t>(in.comp_opts.edition_policy.default_edition));
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.edition_policy.disabled_features));
-  AppendU8(key_buf, in.comp_opts.features.enable_crv ? 1u : 0u);
-  AppendU8(key_buf, in.comp_opts.features.enable_coverage ? 1u : 0u);
-  AppendU8(key_buf, static_cast<uint8_t>(in.comp_opts.features.edition));
-  AppendU32(key_buf, static_cast<uint32_t>(in.comp_opts.features.edition_policy.enabled_editions));
-  AppendU8(key_buf, static_cast<uint8_t>(in.comp_opts.features.edition_policy.default_edition));
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.features.edition_policy.disabled_features));
-
-  AppendU32(key_buf, in.comp_opts.max_macro_depth);
-  AppendU64(key_buf, in.comp_opts.max_macro_expansions);
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.max_expanded_bytes));
-  AppendU8(key_buf, in.comp_opts.vcs_compat_ops ? 1u : 0u);
-  AppendU8(key_buf, in.comp_opts.allow_no_modules ? 1u : 0u);
-  AppendU8(key_buf, in.comp_opts.preserve_port_signals ? 1u : 0u);
-  AppendU8(key_buf, in.comp_opts.diag_filter.warnings_as_errors ? 1u : 0u);
-  AppendU8(key_buf, in.comp_opts.diag_filter.strict_ieee ? 1u : 0u);
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.diag_filter.rules.size()));
-  for (const auto& r : in.comp_opts.diag_filter.rules) {
-    AppendU8(key_buf, static_cast<uint8_t>(r.action));
-    AppendStr(key_buf, r.target);
-  }
-  AppendU8(key_buf, in.comp_opts.enable_inline_waivers ? 1u : 0u);
-  AppendU64(key_buf, static_cast<uint64_t>(in.comp_opts.waiver_files.size()));
-  for (const auto& wf : in.comp_opts.waiver_files) {
-    const auto norm = NormalizeCachePath(wf);
-    AppendStr(key_buf, norm.string());
-    if (auto bytes = ReadFileBytes(norm); bytes.has_value()) {
-      AppendU8(key_buf, 1u);
-      AppendStr(key_buf, svpp::sim::ComputeSha256Hex(*bytes));
-    } else {
-      AppendU8(key_buf, 0u);
-    }
-  }
-  return svpp::sim::ComputeSha256Hex(key_buf);
+#endif
+  comp_opts.unit_cache_dir = res.dir;
 }
 
 svpp::Result<svpp::sim::IrCacheMetadata> SaveSimDesignCacheAtomic(
@@ -484,11 +191,17 @@ int CompileOrLoadIrCacheForCli(const ParsedInputs& in, bool structured_output,
     PrintCliError(err, in.diag_opts, structured_output);
     return static_cast<int>(err.CliExitCode());
   }
-  const bool cache_enabled = in.ir_cache_path.has_value() || in.ir_cache_dir.has_value();
+  const bool explicit_file_mode = in.ir_cache_path.has_value();
+  const std::optional<std::filesystem::path> eff_cache_dir =
+      in.ir_cache_dir.has_value()
+          ? std::optional<std::filesystem::path>(
+                ResolveCliPath(in.cli_cwd, in.ir_cache_dir->string()))
+          : (explicit_file_mode ? std::nullopt : ResolveEnvIrCacheDir(in));
+  const bool cache_enabled = explicit_file_mode || eff_cache_dir.has_value();
   if (in.require_ir_cache && !cache_enabled) {
-    const auto err =
-        svpp::Error::Make(svpp::ErrorCode::kInvalidOption,
-                          "--require-ir-cache requires --ir-cache <path> or --ir-cache-dir <dir>");
+    const auto err = svpp::Error::Make(
+        svpp::ErrorCode::kInvalidOption,
+        "--require-ir-cache requires --ir-cache <path>, --ir-cache-dir <dir>, or SVPP_IR_CACHE_DIR");
     PrintCliError(err, in.diag_opts, structured_output);
     return static_cast<int>(err.CliExitCode());
   }
@@ -512,12 +225,18 @@ int CompileOrLoadIrCacheForCli(const ParsedInputs& in, bool structured_output,
     return finish_compile();
   }
 
-  if (!in.comp_opts.libmap_files.empty()) {
-    constexpr std::string_view kLibmapReason =
-        "direct-CLI IR cache bypasses -libmap library map inputs";
+  auto base_res = ComputeCliIrBaseKey(in);
+  if (!base_res.has_value()) {
     if (in.require_ir_cache) {
-      const auto err = svpp::Error::Make(svpp::ErrorCode::kIo,
-                                         fmt::format("--require-ir-cache: {}", kLibmapReason));
+      PrintCliError(base_res.error(), in.diag_opts, structured_output);
+      return static_cast<int>(base_res.error().CliExitCode());
+    }
+    return finish_compile();
+  }
+  if (base_res->libmap_ineligible) {
+    if (in.require_ir_cache) {
+      const auto err = svpp::Error::Make(
+          svpp::ErrorCode::kIo, fmt::format("--require-ir-cache: {}", base_res->inelig_reason));
       PrintCliError(err, in.diag_opts, structured_output);
       return static_cast<int>(err.CliExitCode());
     }
@@ -526,48 +245,67 @@ int CompileOrLoadIrCacheForCli(const ParsedInputs& in, bool structured_output,
     }
     report_out.status = IrCacheStatus::kMissIneligible;
     report_out.used_binary_cache = false;
-    report_out.reason = std::string(kLibmapReason);
+    report_out.reason = std::move(base_res->inelig_reason);
     EmitIrCacheVerboseNote(report_out, in, structured_output);
     return 0;
   }
 
-  auto key_res = ComputeDirectCliIrCacheKey(in);
-  if (!key_res.has_value()) {
-    if (in.require_ir_cache) {
-      PrintCliError(key_res.error(), in.diag_opts, structured_output);
-      return static_cast<int>(key_res.error().CliExitCode());
-    }
-    return finish_compile();
-  }
+  const svpp::cache::Blake3Digest base_key = base_res->digest;
+  const std::string base_key_hex = base_key.ToHex();
+  const std::filesystem::path explicit_cache_path =
+      explicit_file_mode ? ResolveCliPath(in.cli_cwd, in.ir_cache_path->string())
+                         : std::filesystem::path{};
+  const std::filesystem::path dep_cas_root =
+      explicit_file_mode
+          ? ((explicit_cache_path.has_parent_path() ? explicit_cache_path.parent_path()
+                                                    : std::filesystem::path(".")) /
+             ".svpp_deps")
+          : *eff_cache_dir;
+  const svpp::cache::CasStore cas(dep_cas_root);
 
-  const std::filesystem::path cache_path =
-      in.ir_cache_path.has_value()
-          ? ResolveCliPath(in.cli_cwd, in.ir_cache_path->string())
-          : (ResolveCliPath(in.cli_cwd, in.ir_cache_dir->string()) / (*key_res + ".ircache"));
-  report_out.cache_path = cache_path;
-  report_out.cache_key = *key_res;
-
+  std::filesystem::path candidate_cache_path =
+      explicit_file_mode ? explicit_cache_path : (*eff_cache_dir / (base_key_hex + ".ircache"));
   std::string miss_reason;
-  std::error_code ec;
-  if (std::filesystem::is_regular_file(cache_path, ec) && !ec) {
-    auto loaded = svpp::sim::LoadSimDesignCache(cache_path, *key_res);
-    if (loaded.has_value()) {
-      comp_out.design = std::move(*loaded);
-      MaybeEmitIrMemoryStats(*comp_out.design);
-      report_out.status = IrCacheStatus::kHit;
-      report_out.used_binary_cache = true;
-      EmitIrCacheVerboseNote(report_out, in, structured_output);
-      return 0;
+
+  // Tier 1: Look up verified FlatBuffers DepManifest by base key and validate exact deps + libdirs.
+  auto manifest_res = cas.LoadDepManifest(base_key);
+  if (manifest_res.has_value() && manifest_res->has_value() && (*manifest_res)->root != nullptr) {
+    auto match = ValidateCliDepManifest(*(*manifest_res)->root, base_key_hex, in);
+    if (match.valid) {
+      // Tier 2: Load `.ircache` artifact addressed by verified artifact key.
+      candidate_cache_path =
+          explicit_file_mode ? explicit_cache_path
+                             : (*eff_cache_dir / (match.artifact_key_hex + ".ircache"));
+      report_out.cache_path = candidate_cache_path;
+      report_out.cache_key = match.artifact_key_hex;
+      std::error_code ec;
+      if (std::filesystem::is_regular_file(candidate_cache_path, ec) && !ec) {
+        auto loaded = svpp::sim::LoadSimDesignCache(candidate_cache_path, match.artifact_key_hex);
+        if (loaded.has_value()) {
+          comp_out.design = std::move(*loaded);
+          MaybeEmitIrMemoryStats(*comp_out.design);
+          report_out.status = IrCacheStatus::kHit;
+          report_out.used_binary_cache = true;
+          EmitIrCacheVerboseNote(report_out, in, structured_output);
+          return 0;
+        }
+        miss_reason = loaded.error().message;
+      } else {
+        miss_reason = fmt::format("IR cache '{}' not found", candidate_cache_path.string());
+      }
+    } else {
+      miss_reason = std::move(match.miss_reason);
     }
-    miss_reason = loaded.error().message;
+  } else if (!manifest_res.has_value()) {
+    miss_reason = manifest_res.error().message;
   } else {
-    miss_reason = fmt::format("IR cache '{}' not found", cache_path.string());
+    miss_reason = fmt::format("IR cache '{}' not found", candidate_cache_path.string());
   }
 
   if (in.require_ir_cache) {
-    const auto err = svpp::Error::Make(svpp::ErrorCode::kIo,
-                                       fmt::format("--require-ir-cache: IR cache miss for '{}': {}",
-                                                   cache_path.string(), miss_reason));
+    const auto err = svpp::Error::Make(
+        svpp::ErrorCode::kIo, fmt::format("--require-ir-cache: IR cache miss for '{}': {}",
+                                          candidate_cache_path.string(), miss_reason));
     PrintCliError(err, in.diag_opts, structured_output);
     return static_cast<int>(err.CliExitCode());
   }
@@ -585,16 +323,44 @@ int CompileOrLoadIrCacheForCli(const ParsedInputs& in, bool structured_output,
     return 0;
   }
 
-  auto saved = SaveSimDesignCacheAtomic(*comp_out.design, cache_path, *key_res);
-  if (saved.has_value()) {
-    report_out.status = IrCacheStatus::kMissSaved;
+  auto built = BuildCliDepManifestAndArtifactKey(base_key, in, comp_out.resolved_dep_files);
+  if (!built.has_value()) {
+    report_out.status = IrCacheStatus::kMissSaveFailed;
     report_out.used_binary_cache = false;
-    report_out.reason = std::move(miss_reason);
-  } else {
+    report_out.cache_path = candidate_cache_path;
+    report_out.reason = built.error().message;
+    EmitIrCacheVerboseNote(report_out, in, structured_output);
+    return 0;
+  }
+
+  const std::filesystem::path save_cache_path =
+      explicit_file_mode ? explicit_cache_path
+                         : (*eff_cache_dir / (built->artifact_key_hex + ".ircache"));
+  report_out.cache_path = save_cache_path;
+  report_out.cache_key = built->artifact_key_hex;
+
+  auto saved = SaveSimDesignCacheAtomic(*comp_out.design, save_cache_path, built->artifact_key_hex);
+  if (!saved.has_value()) {
     report_out.status = IrCacheStatus::kMissSaveFailed;
     report_out.used_binary_cache = false;
     report_out.reason = saved.error().message;
+    EmitIrCacheVerboseNote(report_out, in, structured_output);
+    return 0;
   }
+
+  if (auto put_st =
+          cas.PutDepManifest(base_key, std::span<const uint8_t>(built->flatbuffer_bytes));
+      !put_st.has_value()) {
+    report_out.status = IrCacheStatus::kMissSaveFailed;
+    report_out.used_binary_cache = false;
+    report_out.reason = put_st.error().message;
+    EmitIrCacheVerboseNote(report_out, in, structured_output);
+    return 0;
+  }
+
+  report_out.status = IrCacheStatus::kMissSaved;
+  report_out.used_binary_cache = false;
+  report_out.reason = std::move(miss_reason);
   EmitIrCacheVerboseNote(report_out, in, structured_output);
   return 0;
 }
@@ -656,8 +422,8 @@ std::string FormatRelocatableSimLauncherScript(const std::filesystem::path& laun
     out.push_back('\'');
     return out;
   };
-  const std::filesystem::path norm_snap = NormalizeCachePath(abs_snap_path);
-  const std::filesystem::path norm_dir = NormalizeCachePath(launcher_path).parent_path();
+  const std::filesystem::path norm_snap = NormalizeIrCachePath(abs_snap_path);
+  const std::filesystem::path norm_dir = NormalizeIrCachePath(launcher_path).parent_path();
   std::error_code rel_ec;
   std::filesystem::path rel_snap = std::filesystem::relative(norm_snap, norm_dir, rel_ec);
   if (rel_ec || rel_snap.empty()) {
