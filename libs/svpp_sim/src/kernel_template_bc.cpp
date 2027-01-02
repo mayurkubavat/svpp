@@ -1,10 +1,10 @@
 // =============================================================================
-// svpp_sim/src/kernel_template_bc.cpp — Template Bytecode Expr Compiler & Binder
+// svpp_sim/src/kernel_template_bc.cpp — Template Bytecode Expression Compiler
 // =============================================================================
 
 /// @file kernel_template_bc.cpp
-/// @brief Implements `BcCompiler` expression lowering and `TemplateBytecodeRuntime::Build`
-///        (compiling each eligible `ProcessTemplate` once and binding per-instance signal tables).
+/// @brief Implements core `BcCompiler` expression lowering (including 4-state
+///        short-circuit `&&`, `||`, and `? :`) and written-local bitmask tracking.
 
 #include "kernel_template_bc.hpp"
 
@@ -24,8 +24,14 @@ namespace svpp::sim::detail {
 
 BcCompiler::BcCompiler(const ir::SimDesign& design, const StateBuffer& state,
                        const std::vector<ir::LocalSlotMeta>& locals,
-                       std::span<const SignalId> sig_map, BcProgram& prog)
-    : design_(design), state_(state), locals_(locals), sig_map_(sig_map), prog_(prog) {
+                       std::span<const SignalId> sig_map, std::span<const ArrayId> arr_map,
+                       BcProgram& prog)
+    : design_(design),
+      state_(state),
+      locals_(locals),
+      sig_map_(sig_map),
+      arr_map_(arr_map),
+      prog_(prog) {
   if (locals_.size() > TemplateBytecodeRuntime::kMaxRegs / 2u) {
     failed_ = true;
     return;
@@ -59,6 +65,8 @@ bool BcCompiler::CompileContNet(const ir::IrExpr& rhs, uint32_t target_width) {
       .src1 = sized,
   });
   prog_.num_regs = max_regs_used_;
+  prog_.written_local_mask = 0u;
+  prog_.repack_all_locals = false;
   return !failed_;
 }
 
@@ -66,6 +74,18 @@ bool BcCompiler::CompileBody(const ir::IrStmt& body) {
   if (failed_) return false;
   CompileStmt(body);
   prog_.num_regs = max_regs_used_;
+  prog_.written_local_mask = 0u;
+  prog_.repack_all_locals = (prog_.num_locals > 64u);
+  if (!prog_.repack_all_locals) {
+    for (const BcInst& inst : prog_.code) {
+      if (inst.op == BcOp::kStoreLocal || inst.op == BcOp::kStoreLocalSlice ||
+          inst.op == BcOp::kStoreLocalDynSl) {
+        if (inst.dst < 64u) {
+          prog_.written_local_mask |= (uint64_t{1} << inst.dst);
+        }
+      }
+    }
+  }
   return !failed_;
 }
 
@@ -135,10 +155,21 @@ uint16_t BcCompiler::RegisterSigRef(SignalId raw_sig) {
   return idx;
 }
 
-BcType BcCompiler::InferType(const ir::IrExpr& expr) noexcept {
-  if (expr.cached_width > 0u && expr.cached_width <= 64u) {
-    return {.width = static_cast<uint8_t>(expr.cached_width), .is_signed = expr.cached_signed};
+uint32_t BcCompiler::InferRawWidth(const ir::IrExpr& expr) noexcept {
+  if (const auto* sr = std::get_if<ir::SignalReadExpr>(&expr.node); sr != nullptr) {
+    const SignalId rs = ir::ResolveTemplateSignal(sr->signal, sig_map_);
+    if (rs.IsValid() && rs.Index() < state_.SignalCount()) {
+      return state_.LayoutUnchecked(rs).width;
+    }
+    return 1u;
   }
+  if (const auto* sl = std::get_if<ir::SliceIrExpr>(&expr.node); sl != nullptr) {
+    return sl->width;
+  }
+  return InferType(expr).width;
+}
+
+BcType BcCompiler::InferType(const ir::IrExpr& expr) noexcept {
   return std::visit(
       [&](const auto& node) -> BcType {
         using T = std::decay_t<decltype(node)>;
@@ -159,6 +190,12 @@ BcType BcCompiler::InferType(const ir::IrExpr& expr) noexcept {
           }
           return {.width = static_cast<uint8_t>(std::clamp<uint32_t>(node.width, 1u, 64u)),
                   .is_signed = node.is_signed};
+        } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+          const ArrayId ra = ir::ResolveTemplateArray(node.array, arr_map_);
+          if (!ra.IsValid() || ra.Index() >= design_.arrays.size()) return {.width = 1u};
+          const ir::SimArray& arr = design_.arrays[ra.Index()];
+          return {.width = static_cast<uint8_t>(std::clamp<uint32_t>(arr.elem_width, 1u, 64u)),
+                  .is_signed = arr.elem_signed};
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
           return {.width = static_cast<uint8_t>(std::clamp<uint32_t>(node.width, 1u, 64u)),
                   .is_signed = node.result_signed};
@@ -172,6 +209,22 @@ BcType BcCompiler::InferType(const ir::IrExpr& expr) noexcept {
           for (const ir::IrExprPtr& p : node.parts) unit_w += InferType(*p).width;
           return {.width = static_cast<uint8_t>(std::clamp<uint32_t>(unit_w * node.count, 1u, 64u)),
                   .is_signed = false};
+        } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+          return {.width = 1u, .is_signed = false};
+        } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          if (node.kind == ir::SysFuncKind::kSigned && !node.args.empty() &&
+              node.args[0] != nullptr) {
+            return {.width = InferType(*node.args[0]).width, .is_signed = true};
+          }
+          if (node.kind == ir::SysFuncKind::kUnsigned && !node.args.empty() &&
+              node.args[0] != nullptr) {
+            return {.width = InferType(*node.args[0]).width, .is_signed = false};
+          }
+          if (node.kind == ir::SysFuncKind::kOneHot || node.kind == ir::SysFuncKind::kOneHot0 ||
+              node.kind == ir::SysFuncKind::kIsUnknown) {
+            return {.width = 1u, .is_signed = false};
+          }
+          return {.width = 32u, .is_signed = true};
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           return (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
                   node.op == ir::IrUnaryOp::kBitNot)
@@ -293,6 +346,12 @@ BcExprRes BcCompiler::CompileExpr(const ir::IrExpr& expr, std::optional<uint32_t
           return {.reg = static_cast<uint16_t>(node.slot),
                   .type = {.width = lm.width,
                            .is_signed = (lm.flags & BcSigBinding::kFlagSigned) != 0u}};
+        } else if constexpr (std::is_same_v<T, ir::ArrayReadExpr>) {
+          return CompileArrayReadExpr(node);
+        } else if constexpr (std::is_same_v<T, ir::InsideIrExpr>) {
+          return CompileInsideExpr(node);
+        } else if constexpr (std::is_same_v<T, ir::SysFuncIrExpr>) {
+          return CompileSysFuncExpr(node);
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.operand == nullptr) {
             failed_ = true;
@@ -340,8 +399,37 @@ BcExprRes BcCompiler::CompileExpr(const ir::IrExpr& expr, std::optional<uint32_t
           }
           const uint16_t dst = AllocTemp();
           const uint16_t mark = next_temp_;
-          if (node.op == ir::IrBinaryOp::kLogAnd || node.op == ir::IrBinaryOp::kLogOr ||
-              node.op == ir::IrBinaryOp::kImplies || node.op == ir::IrBinaryOp::kIff) {
+          if (node.op == ir::IrBinaryOp::kLogAnd) {
+            const BcExprRes l = CompileExpr(*node.lhs);
+            Emit(BcInst{.op = BcOp::kConst, .width = 1u, .dst = dst, .imm = AddConst(0u, 0u, 1u)});
+            const uint32_t j_sc = Emit(BcInst{.op = BcOp::kJumpIfKnownFalse, .src1 = l.reg});
+            const BcExprRes r = CompileExpr(*node.rhs);
+            Emit(BcInst{.op = BcOp::kBinary,
+                        .subop = static_cast<uint8_t>(ir::IrBinaryOp::kLogAnd),
+                        .width = 1u,
+                        .dst = dst,
+                        .src1 = l.reg,
+                        .src2 = r.reg});
+            PatchImm(j_sc, static_cast<uint16_t>(prog_.code.size()));
+            next_temp_ = mark;
+            return {.reg = dst, .type = {.width = 1u, .is_signed = false}};
+          }
+          if (node.op == ir::IrBinaryOp::kLogOr) {
+            const BcExprRes l = CompileExpr(*node.lhs);
+            Emit(BcInst{.op = BcOp::kConst, .width = 1u, .dst = dst, .imm = AddConst(1u, 0u, 1u)});
+            const uint32_t j_sc = Emit(BcInst{.op = BcOp::kJumpIfTrue, .src1 = l.reg});
+            const BcExprRes r = CompileExpr(*node.rhs);
+            Emit(BcInst{.op = BcOp::kBinary,
+                        .subop = static_cast<uint8_t>(ir::IrBinaryOp::kLogOr),
+                        .width = 1u,
+                        .dst = dst,
+                        .src1 = l.reg,
+                        .src2 = r.reg});
+            PatchImm(j_sc, static_cast<uint16_t>(prog_.code.size()));
+            next_temp_ = mark;
+            return {.reg = dst, .type = {.width = 1u, .is_signed = false}};
+          }
+          if (node.op == ir::IrBinaryOp::kImplies || node.op == ir::IrBinaryOp::kIff) {
             const BcExprRes l = CompileExpr(*node.lhs);
             const BcExprRes r = CompileExpr(*node.rhs);
             Emit(BcInst{.op = BcOp::kBinary,
@@ -401,47 +489,61 @@ BcExprRes BcCompiler::CompileExpr(const ir::IrExpr& expr, std::optional<uint32_t
                   .type = is_cmp ? BcType{.width = 1u, .is_signed = false}
                                  : BcType{.width = static_cast<uint8_t>(w), .is_signed = sg}};
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
+          if (node.cond == nullptr || node.then_expr == nullptr || node.else_expr == nullptr) {
+            failed_ = true;
+            return {};
+          }
           const uint16_t dst = AllocTemp();
           const uint16_t mark = next_temp_;
           const BcType ti = InferType(*node.then_expr);
           const BcType ei = InferType(*node.else_expr);
           const uint32_t w = std::max<uint32_t>({ctx_w.value_or(0u), ti.width, ei.width});
           const bool sg = ctx_sg.value_or(ti.is_signed && ei.is_signed);
+          if (w == 0u || w > 64u) {
+            failed_ = true;
+            return {};
+          }
           const BcExprRes c = CompileExpr(*node.cond);
+          const uint16_t cond_mark = next_temp_;
+          const uint32_t j_false = Emit(BcInst{.op = BcOp::kJumpIfKnownFalse, .src1 = c.reg});
           const BcExprRes tv = CompileExpr(*node.then_expr, w, sg);
+          if (failed_ || tv.type.width > w) {
+            failed_ = true;
+            return {};
+          }
+          EmitResizeInto(dst, tv.reg, tv.type, w, sg);
+          next_temp_ = cond_mark;
+          const uint32_t j_done_t = Emit(BcInst{.op = BcOp::kJumpIfTrue, .src1 = c.reg});
+          PatchImm(j_false, static_cast<uint16_t>(prog_.code.size()));
           const BcExprRes ev = CompileExpr(*node.else_expr, w, sg);
-          const uint32_t eff_w = std::max<uint32_t>({w, tv.type.width, ev.type.width});
-          const uint16_t rt = EmitResizeTemp(tv, eff_w, sg);
-          const uint16_t re = EmitResizeTemp(ev, eff_w, sg);
+          if (failed_ || ev.type.width > w) {
+            failed_ = true;
+            return {};
+          }
+          const uint16_t re = EmitResizeTemp(ev, w, sg);
           Emit(BcInst{.op = BcOp::kTernarySelect,
-                      .width = static_cast<uint8_t>(eff_w),
+                      .width = static_cast<uint8_t>(w),
                       .flags = sg ? BcInst::kFlagDstSigned : uint8_t{0u},
                       .dst = dst,
-                      .src1 = rt,
+                      .src1 = dst,
                       .src2 = re,
                       .imm = c.reg});
+          PatchImm(j_done_t, static_cast<uint16_t>(prog_.code.size()));
           next_temp_ = mark;
-          return {.reg = dst, .type = {.width = static_cast<uint8_t>(eff_w), .is_signed = sg}};
+          return {.reg = dst, .type = {.width = static_cast<uint8_t>(w), .is_signed = sg}};
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
+          if (node.base == nullptr || node.width == 0u || node.width > 64u) {
+            failed_ = true;
+            return {};
+          }
+          if (InferRawWidth(*node.base) > 64u) {
+            return CompileWideSliceExpr(node);
+          }
           const uint16_t dst = AllocTemp();
           const uint16_t mark = next_temp_;
           const BcExprRes base = CompileExpr(*node.base);
-          std::optional<int64_t> const_raw_idx;
-          if (node.lsb_expr == nullptr) {
-            const_raw_idx = 0;
-          } else if (const auto* ce = std::get_if<ir::ConstExpr>(&node.lsb_expr->node);
-                     ce != nullptr && !ce->is_unsized_fill && !ce->is_real && ce->value.IsKnown()) {
-            const Fast4Val cv = UnpackLogic4ToFast4(ce->value);
-            const_raw_idx = cv.is_signed ? Fast4SignExtend64(cv.val, cv.width)
-                                         : static_cast<int64_t>(cv.val);
-          }
-          if (const_raw_idx.has_value()) {
-            const int64_t adj = AddI64Wrap(*const_raw_idx, static_cast<int64_t>(node.index_offset));
-            const int64_t phys_lsb =
-                node.raw_zero_based
-                    ? adj
-                    : (node.base_descending ? SubI64Wrap(adj, static_cast<int64_t>(node.base_lsb))
-                                            : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj));
+          if (const auto const_raw_idx = TryEvalConstSliceIndex(node); const_raw_idx.has_value()) {
+            const int64_t phys_lsb = ComputePhysSliceLsb(node, *const_raw_idx);
             const auto cl =
                 ClipSliceWrite(phys_lsb, node.width, 0, static_cast<int64_t>(base.type.width));
             if (!cl.has_value()) {
@@ -576,145 +678,6 @@ BcExprRes BcCompiler::CompileExpr(const ir::IrExpr& expr, std::optional<uint32_t
         }
       },
       expr.node);
-}
-
-namespace {
-
-[[nodiscard]] const ir::IrStmt* ExtractExecutableBody(const ir::SimDesign& design,
-                                                      const ir::SimProcess& proc) noexcept {
-  const ir::IrStmt* body = design.ProcessBody(proc);
-  if (body == nullptr) return nullptr;
-  if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&body->node); ew != nullptr) {
-    return ew->body.get();
-  }
-  return body;
-}
-
-[[nodiscard]] bool BindProgramToProcess(const ir::SimDesign& design, const StateBuffer& state,
-                                        const ir::SimProcess& proc, const BcProgram& prog,
-                                        std::vector<BcSigBinding>& out_bindings) {
-  const auto sig_map = design.ProcessSigTable(proc);
-  const size_t base_sz = out_bindings.size();
-  const size_t need = base_sz + prog.template_sig_refs.size();
-  if (need > out_bindings.capacity()) {
-    out_bindings.reserve(std::max(need, out_bindings.capacity() * 2u));
-  }
-  for (size_t k = 0u; k < prog.template_sig_refs.size(); ++k) {
-    const SignalId rs = ir::ResolveTemplateSignal(prog.template_sig_refs[k], sig_map);
-    if (!rs.IsValid() || rs.Index() >= state.SignalCount()) {
-      out_bindings.resize(base_sz);
-      return false;
-    }
-    const SignalLayout& lay = state.LayoutUnchecked(rs);
-    const BcSigMeta& expected = prog.sig_metas[k];
-    if (lay.width != expected.width || PackBcSigFlags(lay) != expected.flags ||
-        lay.word_offset > std::numeric_limits<uint32_t>::max()) {
-      out_bindings.resize(base_sz);
-      return false;
-    }
-    out_bindings.push_back(BcSigBinding{
-        .sig = rs,
-        .word_offset = static_cast<uint32_t>(lay.word_offset),
-        .width_mask = Fast4Mask64(lay.width),
-        .width = static_cast<uint8_t>(lay.width),
-        .flags = PackBcSigFlags(lay),
-    });
-  }
-  return true;
-}
-
-}  // namespace
-
-void TemplateBytecodeRuntime::Build(const ir::SimDesign& design, const StateBuffer& state,
-                                    const DesignLayoutCertificate& cert,
-                                    const ir::PartitionPlan& plan) {
-  programs_.clear();
-  template_to_program_.assign(design.process_templates.size(), kInvalidProgram);
-  proc_to_program_.assign(design.processes.size(), kInvalidProgram);
-  proc_binding_offset_.assign(design.processes.size(), 0u);
-  proc_binding_count_.assign(design.processes.size(), 0u);
-  all_bindings_.clear();
-  compiled_template_programs_ = 0u;
-  compiled_process_count_ = 0u;
-
-  if (!cert.valid || !CertCoversSignalPlanes(cert, state)) return;
-
-  size_t elig_count = 0u;
-  for (size_t i = 0u; i < design.processes.size(); ++i) {
-    if ((i < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[i]) ||
-        (i < plan.four_state_narrow_cone_eligible.size() &&
-         plan.four_state_narrow_cone_eligible[i])) {
-      ++elig_count;
-    }
-  }
-  all_bindings_.reserve(elig_count * 4u);
-
-  std::vector<uint8_t> template_attempted(design.process_templates.size(), 0u);
-  for (size_t i = 0u; i < design.processes.size(); ++i) {
-    const bool elig2 =
-        (i < plan.two_state_cone_eligible.size() && plan.two_state_cone_eligible[i]);
-    const bool elig4 = (i < plan.four_state_narrow_cone_eligible.size() &&
-                        plan.four_state_narrow_cone_eligible[i]);
-    if (!elig2 && !elig4) continue;
-
-    const ir::SimProcess& proc = design.processes[i];
-    if (proc.is_reactive || proc.is_var_init) continue;
-    const bool is_cont_net =
-        (proc.kind == ir::SimProcessKind::kContinuousAssign && proc.cont_net_target.has_value());
-
-    uint32_t prog_id = kInvalidProgram;
-    if (proc.template_id.IsValid() && proc.template_id.Index() < template_to_program_.size()) {
-      const size_t tid = proc.template_id.Index();
-      if (template_attempted[tid] == 0u) {
-        template_attempted[tid] = 1u;
-        BcProgram prog;
-        prog.from_template = true;
-        BcCompiler comp(design, state, design.ProcessLocals(proc), design.ProcessSigTable(proc),
-                        prog);
-        const bool ok =
-            is_cont_net ? (design.ProcessContRhs(proc) != nullptr &&
-                           comp.CompileContNet(*design.ProcessContRhs(proc),
-                                               proc.cont_net_target->width))
-                        : (ExtractExecutableBody(design, proc) != nullptr &&
-                           comp.CompileBody(*ExtractExecutableBody(design, proc)));
-        if (ok && comp.Ok() && !prog.code.empty()) {
-          prog_id = static_cast<uint32_t>(programs_.size());
-          programs_.push_back(std::move(prog));
-          template_to_program_[tid] = prog_id;
-          ++compiled_template_programs_;
-        }
-      } else {
-        prog_id = template_to_program_[tid];
-      }
-    } else {
-      BcProgram prog;
-      BcCompiler comp(design, state, design.ProcessLocals(proc), design.ProcessSigTable(proc),
-                      prog);
-      const bool ok =
-          is_cont_net ? (design.ProcessContRhs(proc) != nullptr &&
-                         comp.CompileContNet(*design.ProcessContRhs(proc),
-                                             proc.cont_net_target->width))
-                      : (ExtractExecutableBody(design, proc) != nullptr &&
-                         comp.CompileBody(*ExtractExecutableBody(design, proc)));
-      if (ok && comp.Ok() && !prog.code.empty()) {
-        prog_id = static_cast<uint32_t>(programs_.size());
-        programs_.push_back(std::move(prog));
-      }
-    }
-
-    if (prog_id == kInvalidProgram) continue;
-    const BcProgram& prog = programs_[prog_id];
-    if (prog.is_cont_net != is_cont_net || design.ProcessLocals(proc).size() < prog.num_locals ||
-        (is_cont_net && proc.cont_net_target->width != prog.code.back().width)) {
-      continue;
-    }
-    const auto bind_off = static_cast<uint32_t>(all_bindings_.size());
-    if (!BindProgramToProcess(design, state, proc, prog, all_bindings_)) continue;
-    proc_to_program_[i] = prog_id;
-    proc_binding_offset_[i] = bind_off;
-    proc_binding_count_[i] = static_cast<uint32_t>(prog.template_sig_refs.size());
-    ++compiled_process_count_;
-  }
 }
 
 }  // namespace svpp::sim::detail

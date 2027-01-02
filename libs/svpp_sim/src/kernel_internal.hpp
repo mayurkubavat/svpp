@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "kernel_call_marshal.hpp"
 #include "kernel_clocking_state.hpp"
 #include "kernel_file_io_state.hpp"
 #include "kernel_ops_internal.hpp"
@@ -1355,6 +1356,20 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     }
   }
 
+  [[nodiscard]] CodeCoverageCollector* CodeCov() const noexcept {
+    return owner_kernel_ != nullptr ? owner_kernel_->code_cov_ : nullptr;
+  }
+  [[nodiscard]] PhaseHook* Hook() const noexcept {
+    return owner_kernel_ != nullptr ? owner_kernel_->hook_ : nullptr;
+  }
+
+  /// Pending stack-marshaled method/constructor arguments handed off from
+  /// `BuildEvaluatedMethodCall` to `EvalPureOrMutatingFunc` without heap `IrExpr` nodes.
+  std::vector<detail::PendingMarshaledCall> pending_marshaled_calls_;
+  /// Memoized conservative non-suspending eligibility for procedural `ForIrStmt` nodes.
+  std::unordered_map<const ir::IrStmt*, bool> fast_for_loop_cache_;
+  [[nodiscard]] bool IsSyncNonSuspendingForLoop(const ir::IrStmt* stmt);
+
   [[nodiscard]] bool ShouldHaltExecution() const noexcept {
     if (runtime_error.has_value()) {
       return true;
@@ -2157,8 +2172,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                       const std::vector<Logic4>& caller_locals, uint64_t now,
                                       uint32_t rec_depth);
   struct MarshaledSubprogramCall {
-    ir::FuncCallIrExpr call;
-    std::vector<ir::HvlKind> arg_hvl_kinds;
+    uint32_t subprogram_id = 0u;
+    detail::SmallPreEvalArgs pre_eval_args;
   };
   MarshaledSubprogramCall BuildMarshaledSubprogramCall(const ir::SimDesign& design,
                                                        const StateBuffer& state, uint32_t sub_id,
@@ -2375,11 +2390,18 @@ struct Kernel::Impl : detail::SvaRuntimeState,
       const std::vector<Logic4>& caller_locals, uint64_t now, uint32_t rec_depth,
       const std::vector<std::optional<ir::IrLvalue>>* override_arg_lvals = nullptr,
       std::optional<ObjectId> callee_this = std::nullopt,
-      std::span<const ir::HvlKind> override_arg_hvl_kinds = {}, bool args_pre_marshaled = false);
+      std::span<const ir::HvlKind> override_arg_hvl_kinds = {}, bool args_pre_marshaled = false,
+      std::span<detail::PreEvaluatedArg> pre_eval_args = {});
   void ExecSyncStmt(const ir::SimDesign& design, const StateBuffer& state, const ir::IrStmt& stmt,
                     const ir::SimSubprogram& sub, std::vector<Logic4>& locals, uint64_t now,
                     uint32_t rec_depth, bool& returned, bool& broke, bool& continued);
+  void CommitLocalValue(const ir::LocalLval& lv, Logic4 v, std::vector<Logic4>& locals,
+                        const ir::SimDesign& design, uint64_t now, std::optional<int64_t> ov_off,
+                        uint32_t ov_w);
   void WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs, std::vector<Logic4>& locals,
+                      const ir::SimDesign& design, const StateBuffer& state, uint64_t now,
+                      uint32_t rec_depth);
+  void WriteLocalLval(const ir::LocalLval& lv, Logic4&& rhs, std::vector<Logic4>& locals,
                       const ir::SimDesign& design, const StateBuffer& state, uint64_t now,
                       uint32_t rec_depth);
 

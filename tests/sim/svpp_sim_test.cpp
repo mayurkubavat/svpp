@@ -592,5 +592,312 @@ endmodule
       << out;
 }
 
+TEST(SimKernelTest, IncDecTightLoopsAndNestedCalls) {
+  const auto design = frontend::CompileString("incdec_hot.sv", R"(
+module incdec_hot;
+  function automatic int nested_step(input int n);
+    int a, b, c, d, acc;
+    a = n;
+    b = a++;
+    c = ++a;
+    d = a--;
+    acc = --a;
+    return b * 1000 + c * 100 + d * 10 + acc;
+  endfunction
+
+  function automatic int sum_incdec(input int limit);
+    int i, s;
+    s = 0;
+    for (i = 0; i < limit; i++) begin
+      s = s + i;
+    end
+    for (i = limit; i > 0; --i) begin
+      s = s + i;
+    end
+    return s;
+  endfunction
+
+  logic [31:0] seed = 32'd3;
+  wire  [31:0] cont_val = nested_step(seed);
+
+  initial begin
+    int k, p1, p2, p3, p4, loop_sum;
+    #1;
+    k = 10;
+    p1 = k++;
+    p2 = ++k;
+    p3 = k--;
+    p4 = --k;
+    loop_sum = 0;
+    for (int i = 0; i < 100; i++) begin
+      loop_sum = loop_sum + i;
+    end
+    $display("P=%0d,%0d,%0d,%0d,%0d SUM=%0d FN=%0d CONT=%0d",
+             p1, p2, p3, p4, k, loop_sum, sum_incdec(10), cont_val);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text, "P=10,12,12,10,10 SUM=4950 FN=100 CONT=3553\n");
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
+TEST(SimKernelTest, ResizeForAssignWidthSignedAndFourStateExtension) {
+  // Direct unit checks on `Logic4::ResizeForAssign` (const& and && overloads).
+  const Logic4 s4_neg = Logic4::FromI64(4u, -5, true);
+  const Logic4 s2u = s4_neg.ResizeForAssign(16u, false);
+  EXPECT_EQ(s2u.Width(), 16u);
+  EXPECT_FALSE(s2u.IsSigned());
+  EXPECT_EQ(s2u.ToU64(), 0xFFFBu);
+
+  const Logic4 u4_hi = Logic4::FromU64(4u, 0xBu, false);
+  const Logic4 u2s = u4_hi.ResizeForAssign(16u, true);
+  EXPECT_EQ(u2s.Width(), 16u);
+  EXPECT_TRUE(u2s.IsSigned());
+  EXPECT_EQ(u2s.ToU64(), 0x000Bu);
+
+  Logic4 flip_src = Logic4::FromU64(8u, 0x81u, true);
+  const Logic4 flipped = std::move(flip_src).ResizeForAssign(8u, false);
+  EXPECT_EQ(flipped.Width(), 8u);
+  EXPECT_FALSE(flipped.IsSigned());
+  EXPECT_EQ(flipped.ToU64(), 0x81u);
+
+  const Logic4 s4_x = Logic4::FromWordPair(4u, true, 0b0010u, 0b1000u);
+  const Logic4 sx_ext = s4_x.ResizeForAssign(12u, false);
+  EXPECT_EQ(sx_ext.Width(), 12u);
+  EXPECT_FALSE(sx_ext.IsSigned());
+  for (uint32_t b = 3u; b < 12u; ++b) {
+    EXPECT_EQ(sx_ext.Bit(b), Bit4::kX);
+  }
+  EXPECT_EQ(sx_ext.Bit(1u), Bit4::kOne);
+
+  const Logic4 s4_z = Logic4::FromWordPair(4u, true, 0b1101u, 0b1000u);
+  const Logic4 sz_ext = s4_z.ResizeForAssign(12u, false);
+  for (uint32_t b = 3u; b < 12u; ++b) {
+    EXPECT_EQ(sz_ext.Bit(b), Bit4::kZ);
+  }
+  EXPECT_EQ(sz_ext.Bit(0u), Bit4::kOne);
+
+  const Logic4 u4_x = Logic4::FromWordPair(4u, false, 0b0010u, 0b1000u);
+  const Logic4 ux_ext = u4_x.ResizeForAssign(12u, true);
+  EXPECT_TRUE(ux_ext.IsSigned());
+  EXPECT_EQ(ux_ext.Bit(3u), Bit4::kX);
+  for (uint32_t b = 4u; b < 12u; ++b) {
+    EXPECT_EQ(ux_ext.Bit(b), Bit4::kZero);
+  }
+
+  // End-to-end IEEE §10.7 / §11.8 simulation verification (scalar + parallel).
+  const auto design = frontend::CompileString("resize_assign_edge.sv", R"(
+module resize_assign_edge;
+  logic signed [3:0]  s4_neg  = -4'sd5;
+  logic        [3:0]  u4_hi   = 4'b1011;
+  logic signed [3:0]  s4_x    = 4'bx010;
+  logic signed [3:0]  s4_z    = 4'bz101;
+  logic        [3:0]  u4_x    = 4'bx010;
+  logic signed [15:0] s16_src = -16'sd85;
+
+  logic        [15:0] dst_s2u;
+  logic signed [15:0] dst_u2s;
+  logic signed [7:0]  dst_trunc;
+  logic        [7:0]  dst_sx;
+  logic        [7:0]  dst_sz;
+  logic signed [7:0]  dst_ux;
+
+  function automatic logic [15:0] widen_s2u(input logic signed [3:0] v);
+    logic [15:0] loc;
+    loc = v;
+    return loc;
+  endfunction
+
+  always_comb begin
+    dst_s2u   = s4_neg;
+    dst_u2s   = u4_hi;
+    dst_trunc = s16_src;
+    dst_sx    = s4_x;
+    dst_sz    = s4_z;
+    dst_ux    = u4_x;
+  end
+
+  initial begin
+    #1;
+    $display("S2U=%04h U2S=%04h TR=%02h FN=%04h SX=%08b SZ=%08b UX=%08b",
+             dst_s2u, dst_u2s, dst_trunc, widen_s2u(s4_neg), dst_sx, dst_sz, dst_ux);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text,
+            "S2U=fffb U2S=000b TR=ab FN=fffb SX=xxxxx010 SZ=zzzzz101 UX=0000x010\n");
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
+TEST(SimKernelTest, MarshaledMethodCallsMixedDirsTypesAndDefaults) {
+  const auto design = frontend::CompileString("marshal_method_test.sv", R"(
+module marshal_method_test;
+  typedef struct packed {
+    logic [7:0] tag;
+    logic [7:0] val;
+  } pkt_t;
+
+  class worker;
+    int bias;
+    function new(int b = 5);
+      bias = b;
+    endfunction
+
+    function int compute(input int a, output int out_sum, inout int io_v,
+                         ref int r_cnt, input string label, input real scale,
+                         input pkt_t p, input int q_in[$], input int def_k = bias);
+      int q_sum;
+      q_sum = 0;
+      for (int i = 0; i < q_in.size(); i++) q_sum = q_sum + q_in[i];
+      q_in.push_back(999);
+      out_sum = a + io_v + def_k + int'(p.tag) + int'(p.val);
+      io_v = io_v * 2;
+      r_cnt = r_cnt + 1;
+      if (label == "ok") return out_sum + q_sum + int'(scale * 2.0);
+      return -1;
+    endfunction
+
+    function void bump_void(input int a, const ref int c_bias, inout int io_v,
+                            ref int q_ref[$], input string tag);
+      io_v = io_v + a + c_bias;
+      if (tag == "go") q_ref.push_back(a);
+    endfunction
+
+    function int sum10(int a0, int a1, int a2, int a3, int a4,
+                       int a5, int a6, int a7, int a8, int a9);
+      return a0 + a1 + a2 + a3 + a4 + a5 + a6 + a7 + a8 + a9;
+    endfunction
+  endclass
+
+  function automatic int invoke_void_method(worker w_in, const ref int c_b,
+                                            inout int io_v, ref int q_ref[$]);
+    w_in.bump_void(5, c_b, io_v, q_ref, "go");
+    return io_v;
+  endfunction
+
+  initial begin
+    worker w;
+    int out_s, io_v, ref_c, c_b, res, io_ret, s10;
+    int q[$];
+    pkt_t p;
+    w = new(7);
+    q.push_back(10);
+    q.push_back(20);
+    p.tag = 8'd3;
+    p.val = 8'd4;
+    io_v = 6;
+    ref_c = 100;
+    c_b = 2;
+    out_s = 0;
+    res = w.compute(2, out_s, io_v, ref_c, "ok", 2.5, p, q);
+    io_ret = invoke_void_method(w, c_b, io_v, q);
+    s10 = w.sum10(1, 2, 3, 4, 5, 6, 7, 8, 9, 10);
+    $display("RES=%0d OUT=%0d IO=%0d IORET=%0d REF=%0d QSZ=%0d QLAST=%0d S10=%0d",
+             res, out_s, io_v, io_ret, ref_c, q.size(), q[q.size() - 1], s10);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel k(*design);
+  const auto res = k.Run();
+  ASSERT_TRUE(res.has_value()) << res.error().Format();
+  EXPECT_EQ(res->stdout_text, "RES=57 OUT=22 IO=19 IORET=19 REF=101 QSZ=3 QLAST=5 S10=55\n");
+}
+
+TEST(SimKernelTest, FastSyncForLoopsAndSuspendingForFallback) {
+  const auto design = frontend::CompileString("fast_for_loop_test.sv", R"(
+module fast_for_loop_test;
+  logic [255:0] wide_acc = 256'd0;
+  logic [31:0]  nba_last = 32'd0;
+  int           task_out = 0;
+
+  task automatic find_first_product(input int limit, output int out_v);
+    out_v = -1;
+    for (int i = 1; i <= limit; i++) begin
+      for (int j = 1; j <= limit; j++) begin
+        if ((i * j) == 24 && i > 3) begin
+          out_v = i * 100 + j;
+          return;
+        end
+      end
+    end
+  endtask
+
+  initial begin
+    int s_bc, nested_s, delayed_s;
+    s_bc = 0;
+    for (int i = 0; i < 20; i++) begin
+      if ((i % 2) == 0) continue;
+      if (i > 11) break;
+      s_bc = s_bc + i;
+    end
+
+    nested_s = 0;
+    for (int r = 0; r < 5; r++) begin
+      for (int c = 0; c < 4; c++) begin
+        if (c == 2) continue;
+        if (r == 4 && c == 1) break;
+        nested_s = nested_s + (r * 10 + c);
+      end
+    end
+
+    for (int w = 1; w <= 10; w++) begin
+      wide_acc = (wide_acc << 16) | {240'd0, w[15:0]};
+      nba_last <= w * 10;
+    end
+
+    find_first_product(10, task_out);
+
+    delayed_s = 0;
+    for (int d = 1; d <= 4; d++) begin
+      #1;
+      delayed_s = delayed_s + d;
+    end
+
+    $display("BC=%0d NEST=%0d TASK=%0d WHI=%08h WLO=%016h NBA=%0d DEL=%0d T=%0t",
+             s_bc, nested_s, task_out, wide_acc[159:128], wide_acc[63:0], nba_last, delayed_s,
+             $time);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text,
+            "BC=36 NEST=236 TASK=406 WHI=00010002 WLO=000700080009000a NBA=100 DEL=10 T=4\n");
+  EXPECT_EQ(sres->end_time, 4u);
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+  EXPECT_EQ(pres->end_time, sres->end_time);
+}
+
 }  // namespace
 }  // namespace svpp::sim

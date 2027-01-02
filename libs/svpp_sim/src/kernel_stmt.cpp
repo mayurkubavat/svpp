@@ -13,6 +13,7 @@
 #include <bit>
 #include <ranges>
 
+#include "kernel_fast_loop.hpp"
 #include "kernel_internal.hpp"
 
 namespace svpp::sim {
@@ -129,6 +130,45 @@ Status Kernel::Impl::RunProceduralProcess(const ir::SimDesign& design, StateBuff
             pending_stop = std::move(*hit);
             break;
           }
+        }
+
+        if (std::holds_alternative<ir::ForIrStmt>(cur_stmt->node) && !active_slice_interactive &&
+            !debugger.HasActiveBreakpoints() && IsSyncNonSuspendingForLoop(cur_stmt)) {
+          const ir::IrStmt* pending_return_stmt = nullptr;
+          Status st = detail::RunFastProceduralForLoop(*this, design, state, pid, cur_stmt, now,
+                                                       work_dir, activation_loop_iters,
+                                                       pending_return_stmt);
+          if (st.has_value() && runtime_error.has_value()) {
+            st = std::unexpected(*runtime_error);
+          }
+          if (!st.has_value()) {
+            AttachSvCallStackIfNeeded(design, st.error());
+            if (runtime_error.has_value()) {
+              AttachSvCallStackIfNeeded(design, *runtime_error);
+            }
+            clear_call_ctx();
+            return st;
+          }
+          if (pending_return_stmt != nullptr) {
+            bool suspended = false;
+            st = StepProceduralStmt(design, state, pid, pending_return_stmt, now, work_dir,
+                                    suspended);
+            if (st.has_value() && runtime_error.has_value()) {
+              st = std::unexpected(*runtime_error);
+            }
+            if (!st.has_value()) {
+              AttachSvCallStackIfNeeded(design, st.error());
+              if (runtime_error.has_value()) {
+                AttachSvCallStackIfNeeded(design, *runtime_error);
+              }
+              clear_call_ctx();
+              return st;
+            }
+            if (suspended) {
+              break;
+            }
+          }
+          continue;
         }
 
         bool suspended = false;
@@ -631,6 +671,18 @@ void Kernel::Impl::EnqueueClockingSignalWrite(const ir::SimDesign& design, State
   re_nba_signal_queue.push_back(std::move(nw));
 }
 
+bool Kernel::Impl::IsSyncNonSuspendingForLoop(const ir::IrStmt* stmt) {
+  if (stmt == nullptr) {
+    return false;
+  }
+  if (const auto it = fast_for_loop_cache_.find(stmt); it != fast_for_loop_cache_.end()) {
+    return it->second;
+  }
+  const bool ok = detail::IsSyncNonSuspendingStmt(stmt);
+  fast_for_loop_cache_.emplace(stmt, ok);
+  return ok;
+}
+
 ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
     const ir::SimDesign& design, const StateBuffer& state, uint32_t target_sub_id,
     ObjectId target_this, const std::vector<ir::IrExprPtr>& args, uint64_t default_arg_mask,
@@ -638,87 +690,65 @@ ir::FuncCallIrExpr Kernel::Impl::BuildEvaluatedMethodCall(
     const std::vector<std::optional<ir::IrLvalue>>* arg_lvals) {
   ir::FuncCallIrExpr call;
   call.subprogram_id = target_sub_id;
-  if (target_sub_id >= design.subprograms.size()) {
+  if (target_sub_id >= design.subprograms.size() || args.empty()) {
     return call;
   }
-  const ir::SimSubprogram& sub = design.subprograms[target_sub_id];
-  const bool has_non_input = std::ranges::any_of(
-      sub.args, [](const ir::SubprogramArgMeta& m) { return m.dir != ir::ArgDir::kInput; });
-  call.args.reserve(args.size());
-  for (size_t i = 0u; i < args.size(); ++i) {
-    const ir::IrExprPtr& a = args[i];
-    if (a == nullptr) {
-      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::Zero(32u, true)}, .loc = SourceLoc::Unknown()}));
-      continue;
-    }
-    const ir::SubprogramArgMeta* am = (i < sub.args.size()) ? &sub.args[i] : nullptr;
-    const ir::LocalSlotMeta* lm = (am != nullptr && am->local_slot < sub.locals.size())
-                                      ? &sub.locals[am->local_slot]
-                                      : nullptr;
-    if (am != nullptr && !NeedsArgumentValue(am->dir, *a)) {
-      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::Zero(am->width, am->is_signed)},
-          .loc = a->loc,
-      }));
-      continue;
-    }
-    const bool is_def = (i < 64u) && ((default_arg_mask & (uint64_t{1} << i)) != 0u);
-    const ObjectId saved_this = current_this_;
-    if (is_def && target_this.IsValid()) {
-      current_this_ = target_this;
-    }
-    const bool is_non_ref_seq =
-        (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
-         (lm->hvl_kind == ir::HvlKind::kQueue || lm->hvl_kind == ir::HvlKind::kDynArray));
-    if (is_non_ref_seq) {
-      if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&a->node); ar != nullptr) {
-        const ArrayId ra = ResolveActiveArray(ar->array);
-        if (ra.IsValid() && ra.Index() < design.arrays.size() &&
-            ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
-          Logic4 h =
-              MarshalFixedArrayToContainer(design, state, *ar, *lm, locals, now, rec_depth + 1u);
-          current_this_ = saved_this;
-          call.args.push_back(std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::ConstExpr{.value = std::move(h)}, .loc = a->loc}));
-          if (ShouldHaltExecution()) {
-            break;
-          }
-          continue;
-        }
-      }
-    }
-    const std::optional<uint32_t> ctx_w =
-        (am != nullptr)
-            ? std::optional<uint32_t>(
-                  (lm != nullptr && lm->hvl_kind != ir::HvlKind::kNone) ? 64u : am->width)
-            : std::nullopt;
-    const EvalVal av = EvalExpr(design, state, *a, locals, now, rec_depth + 1u, ctx_w);
-    const ir::HvlKind arg_hk = ResolveReceiverHvlKind(design, av, *a);
-    current_this_ = saved_this;
-    if (ShouldHaltExecution()) {
-      break;
-    }
-    if (av.is_string) {
-      call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::StringConstExpr{.value = av.str}, .loc = a->loc}));
-    } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
-               (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
-                lm->hvl_kind == ir::HvlKind::kDynArray)) {
-      const bool allow_elide = !CanLaterArgsOrOutTargetsMutate(args, arg_lvals, i, has_non_input);
-      Logic4 converted = CloneInputArgIfNeeded(target_sub_id, i, *lm, arg_hk, av.logic,
-                                               av.is_fresh_temp_container, allow_elide);
-      call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
-      if (ShouldHaltExecution()) {
-        break;
-      }
-    } else {
-      call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = av.logic, .is_real = av.is_real}, .loc = a->loc}));
-    }
+  detail::SmallPreEvalArgs pre_args;
+  detail::MarshalSubprogramArgsToPreEval(*this, design, state, target_sub_id, target_this, args,
+                                         default_arg_mask, locals, now, rec_depth, arg_lvals,
+                                         pre_args);
+  if (ShouldHaltExecution() || pre_args.Empty()) {
+    return call;
   }
+  if (design.subprograms[target_sub_id].is_dpi_import) {
+    detail::MaterializeDpiIrArgs(args, pre_args, call);
+    return call;
+  }
+  pending_marshaled_calls_.push_back(detail::PendingMarshaledCall{
+      .subprogram_id = target_sub_id,
+      .args = std::move(pre_args),
+  });
   return call;
+}
+
+void Kernel::Impl::CommitLocalValue(const ir::LocalLval& lv, Logic4 v, std::vector<Logic4>& locals,
+                                    const ir::SimDesign& design, uint64_t now,
+                                    std::optional<int64_t> ov_off, uint32_t ov_w) {
+  if (!lv.four_state) {
+    if (!v.IsKnown()) {
+      WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, v, now);
+    }
+    v = v.ToTwoState();
+  }
+  if (xprop_overlay_ != nullptr) {
+    locals[lv.slot] = std::move(v);
+    RecordXPropOverlayLocalWrite(lv.slot, lv.width, ov_off, ov_w);
+    return;
+  }
+  Logic4& dst = MutLocalSlot(lv.slot, locals);
+  if (&dst != &locals[lv.slot]) {
+    dst = v;
+    locals[lv.slot] = std::move(v);
+    if (!expr_waiters_by_obj_field_.empty()) {
+      NotifyLocalCellChanged((*current_shared_cells_)[lv.slot]);
+    }
+  } else {
+    dst = std::move(v);
+  }
+}
+
+void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, Logic4&& rhs,
+                                  std::vector<Logic4>& locals, const ir::SimDesign& design,
+                                  const StateBuffer& state, uint64_t now, uint32_t rec_depth) {
+  if (lv.slot >= locals.size()) {
+    return;
+  }
+  if (!lv.slice.has_value()) {
+    CommitLocalValue(lv, std::move(rhs).ResizeForAssign(lv.width, lv.is_signed), locals, design,
+                     now, std::nullopt, 0u);
+    return;
+  }
+  WriteLocalLval(lv, static_cast<const Logic4&>(rhs), locals, design, state, now, rec_depth);
 }
 
 void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
@@ -727,29 +757,9 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
   if (lv.slot >= locals.size()) {
     return;
   }
-  auto commit_local = [&](Logic4 v, std::optional<int64_t> ov_off, uint32_t ov_w) {
-    if (!lv.four_state) {
-      if (!v.IsKnown()) {
-        WarnTwoStateXLoss(design, "local variable", std::nullopt, std::nullopt, v, now);
-      }
-      v = v.ToTwoState();
-    }
-    if (xprop_overlay_ != nullptr) {
-      locals[lv.slot] = std::move(v);
-      RecordXPropOverlayLocalWrite(lv.slot, lv.width, ov_off, ov_w);
-      return;
-    }
-    Logic4& dst = MutLocalSlot(lv.slot, locals);
-    dst = v;
-    if (&dst != &locals[lv.slot]) {
-      locals[lv.slot] = std::move(v);
-      if (!expr_waiters_by_obj_field_.empty()) {
-        NotifyLocalCellChanged((*current_shared_cells_)[lv.slot]);
-      }
-    }
-  };
   if (!lv.slice.has_value()) {
-    commit_local(ResizeForAssign(rhs, lv.width, lv.is_signed), std::nullopt, 0u);
+    CommitLocalValue(lv, rhs.ResizeForAssign(lv.width, lv.is_signed), locals, design, now,
+                     std::nullopt, 0u);
   } else {
     const Logic4 cur = ReadLocalSlot(lv.slot, locals);
     const ResolvedBitSlice r =
@@ -771,8 +781,8 @@ void Kernel::Impl::WriteLocalLval(const ir::LocalLval& lv, const Logic4& rhs,
     if (!cl.has_value()) {
       return;
     }
-    commit_local(ApplySliceWrite(cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi),
-                 static_cast<int64_t>(cl->dst_bit_offset), cl->write_width);
+    CommitLocalValue(lv, ApplySliceWrite(cur, rhs, r.lsb, r.width, r.clip_lo, r.clip_hi), locals,
+                     design, now, static_cast<int64_t>(cl->dst_bit_offset), cl->write_width);
   }
 }
 

@@ -7,6 +7,7 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <bit>
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
@@ -1857,6 +1858,707 @@ endmodule
         << "WantsSignalChanges() == true must fall back out of no_observer_fast_env";
     EXPECT_GT(sig_hook.value_changes, 0u);
   }
+}
+
+// =============================================================================
+// 13. Wide (>64b -> <=64b) Signal Slices: Static, Dynamic, OOB, X, Ascending & Force
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, WideSignalSlicesStaticDynamicOobXAndForceParity) {
+  const std::string sv = R"(
+module top;
+  logic [255:0]      w4    = 256'hFEDC_BA98_7654_3210_1122_3344_5566_7788_AAAA_BBBB_CCCC_DDDD_0123_4567_89AB_CDEF;
+  logic [31:158]     w_asc = 128'h1234_5678_9ABC_DEF0_CAFE_BABE_DEAD_BEEF;
+  bit   [191:0]      w2    = 192'h0011_2233_4455_6677_8899_AABB_CCDD_EEFF_1357_9BDF_2468_ACE0;
+  logic [3:0][31:0]  w2d   = {32'hA0A1_A2A3, 32'hB0B1_B2B3, 32'hC0C1_C2C3, 32'hD0D1_D2D3};
+  logic signed [15:0] dyn_idx = 16'sd30;
+  logic [7:0]         asc_idx = 8'd35;
+  logic [1:0]         lane_sel = 2'd2;
+
+  logic [31:0]  c_straddle;
+  logic [63:0]  c_hi64;
+  logic [15:0]  d_plus;
+  logic [15:0]  d_minus;
+  logic [7:0]   d_asc;
+  logic [15:0]  d_w2;
+  logic [7:0]   d_2d_byte;
+  logic         d_bit;
+
+  always_comb begin
+    c_straddle = w4[47:16];
+    c_hi64     = w4[255:192];
+    d_plus     = w4[dyn_idx +: 16];
+    d_minus    = w4[dyn_idx -: 16];
+    d_asc      = w_asc[asc_idx +: 8];
+    d_w2       = w2[dyn_idx +: 16];
+    d_2d_byte  = w2d[lane_sel][15:8];
+    d_bit      = w4[dyn_idx];
+  end
+
+  initial begin
+    #2;
+    $display("W0 cs=%08h hi=%016h dp=%04h dm=%04h da=%02h w2=%04h b2d=%02h bt=%0b",
+             c_straddle, c_hi64, d_plus, d_minus, d_asc, d_w2, d_2d_byte, d_bit);
+    // Partial high OOB on 256-bit 4-state and 192-bit 2-state.
+    dyn_idx  = 16'sd250;
+    asc_idx  = 8'd155;
+    lane_sel = 2'd3;
+    #2;
+    $display("W1 dp=%b dm=%04h da=%b w2=%04h b2d=%02h bt=%0b",
+             d_plus, d_minus, d_asc, d_w2, d_2d_byte, d_bit);
+    // Negative signed index (partial low OOB for +:, full OOB for -: and bit select).
+    dyn_idx = -16'sd4;
+    #2;
+    $display("W2 dp=%b dm=%b w2=%04h bt=%b", d_plus, d_minus, d_w2, d_bit);
+    // Unknown dynamic index: 4-state -> X, 2-state -> 0.
+    dyn_idx = 16'h00x4;
+    asc_idx = 8'b010z_0000;
+    #2;
+    $display("W3 dp=%b dm=%b da=%b w2=%04h bt=%b", d_plus, d_minus, d_asc, d_w2, d_bit);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_wide_slices.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  bool comb_compiled = false;
+  for (const auto& p : design->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysComb) {
+      EXPECT_TRUE(bc_rt.HasProcessProgram(p.id))
+          << "always_comb with >64b -> <=64b slices must compile into bytecode";
+      comb_compiled = true;
+    }
+  }
+  EXPECT_TRUE(comb_compiled);
+
+  VerifyFourWayEquivalence(*design, "wide_slices");
+
+  // Also verify external ForceSlice on a wide signal read by bytecode.
+  const auto w4_sid = design->FindSignal("top.w4");
+  const auto cs_sid = design->FindSignal("top.c_straddle");
+  ASSERT_TRUE(w4_sid && cs_sid);
+  RunOptions fopts;
+  fopts.backend = BackendKind::kCpuScalar;
+  fopts.interactive_stop = true;
+  Kernel fk(*design, fopts);
+  ASSERT_TRUE(fk.RunUntil(1).has_value());
+  ASSERT_TRUE(
+      fk.ExternalForceSlice(*w4_sid, 24u, 16u, Logic4::FromU64(16u, 0xBEEFu, false)).has_value());
+  ASSERT_TRUE(fk.RunUntil(3).has_value());
+  const uint64_t cs_val = fk.State().ReadEffective(*cs_sid).value().ToU64().value();
+  EXPECT_EQ((cs_val >> 8u) & 0xFFFFu, 0xBEEFu);
+}
+
+// =============================================================================
+// 14. Pure Bit-Vector SysFuncIrExpr Parity ($onehot/$onehot0/$countones/$isunknown/
+//     $clog2/$signed/$unsigned)
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, PureSysFuncBitVectorFourStateParity) {
+  const std::string sv = R"(
+module top;
+  logic [15:0]       vec = 16'h0008;
+  logic [63:0]       v64 = 64'h8000_0000_0000_0000;
+  logic [7:0]        u8  = 8'hFF;
+  logic signed [7:0] s8  = -8'sd1;
+
+  logic        oh;
+  logic        oh0;
+  logic        is_unk;
+  logic [31:0] cnt;
+  logic [31:0] cl2;
+  logic [31:0] cl2_64;
+  logic        sg_lt;
+  logic        ug_gt;
+  logic [15:0] ext_sg;
+  logic [15:0] ext_ug;
+
+  always_comb begin
+    oh     = $onehot(vec);
+    oh0    = $onehot0(vec);
+    cnt    = $countones(vec);
+    is_unk = $isunknown(vec);
+    cl2    = $clog2(vec);
+    cl2_64 = $clog2(v64);
+    sg_lt  = ($signed(u8) < $signed(8'h01));
+    ug_gt  = ($unsigned(s8) > $unsigned(8'sd1));
+    ext_sg = $signed(u8);
+    ext_ug = $unsigned(s8);
+  end
+
+  initial begin
+    #2;
+    $display("S0 oh=%0b oh0=%0b unk=%0b cnt=%0d cl2=%0d cl64=%0d slt=%0b ugt=%0b es=%04h eu=%04h",
+             oh, oh0, is_unk, cnt, cl2, cl2_64, sg_lt, ug_gt, ext_sg, ext_ug);
+    vec = 16'h0000;
+    v64 = 64'h0000_0000_0000_0001;
+    #2;
+    $display("S1 oh=%0b oh0=%0b unk=%0b cnt=%0d cl2=%0d cl64=%0d",
+             oh, oh0, is_unk, cnt, cl2, cl2_64);
+    vec = 16'b0000_0000_0001_0x0z;
+    v64 = 64'hxxxx_xxxx_xxxx_xxxx;
+    #2;
+    $display("S2 oh=%0b oh0=%0b unk=%0b cnt=%0d cl2=%0d cl64=%0d",
+             oh, oh0, is_unk, cnt, cl2, cl2_64);
+    vec = 16'b0000_0000_0000_xz00;
+    v64 = 64'hFFFF_FFFF_FFFF_FFFF;
+    #2;
+    $display("S3 oh=%0b oh0=%0b unk=%0b cnt=%0d cl2=%0d cl64=%0d",
+             oh, oh0, is_unk, cnt, cl2, cl2_64);
+    vec = 16'h0005;
+    u8  = 8'h7F;
+    s8  = 8'sd2;
+    #2;
+    $display("S4 oh=%0b oh0=%0b unk=%0b cnt=%0d cl2=%0d slt=%0b ugt=%0b es=%04h eu=%04h",
+             oh, oh0, is_unk, cnt, cl2, sg_lt, ug_gt, ext_sg, ext_ug);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_pure_sysfuncs.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  bool comb_compiled = false;
+  for (const auto& p : design->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysComb) {
+      EXPECT_TRUE(bc_rt.HasProcessProgram(p.id))
+          << "always_comb with pure bit-vector sysfuncs must compile into bytecode";
+      comb_compiled = true;
+    }
+  }
+  EXPECT_TRUE(comb_compiled);
+
+  VerifyFourWayEquivalence(*design, "pure_sysfuncs");
+
+  // Also verify warn_two_state = true falls through cleanly without miscomputation.
+  RunOptions w2s_opts;
+  w2s_opts.backend = BackendKind::kCpuScalar;
+  w2s_opts.xprop.warn_two_state = true;
+  Kernel wk(*design, w2s_opts);
+  auto wres = wk.Run();
+  ASSERT_TRUE(wres.has_value()) << wres.error().Format();
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, true);
+  EXPECT_EQ(wres->stdout_text, interp.result.stdout_text);
+}
+
+// =============================================================================
+// 15. IEEE 1800-2023 §11.4.13 InsideIrExpr (Wildcards, Ranges, X, Signed/Unsigned)
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, InsideExprWildcardsRangesAndFourStateParity) {
+  const std::string sv = R"(
+module top;
+  logic [7:0]        val   = 8'b1010_0101;
+  logic signed [7:0] sval  = -8'sd3;
+  logic [7:0]        lo_b  = 8'd10;
+  logic [7:0]        hi_b  = 8'd20;
+
+  logic m_wild;
+  logic m_x_override;
+  logic m_range;
+  logic m_inv_range;
+  logic m_signed_mix;
+  logic m_tol_fallback;
+
+  always_comb begin
+    m_wild       = val inside {8'b1010_????, 8'hFF};
+    m_x_override = val inside {8'b1010_0101, 8'b10?0_0101};
+    m_range      = val inside {8'd3, [lo_b : hi_b], 8'd42};
+    m_inv_range  = val inside {[8'd30 : 8'd10]};
+    m_signed_mix = sval inside {[-8'sd5 : 8'd5]};
+  end
+
+  // Tolerance ranges must be rejected by bytecode compiler and handled identically by fallback.
+  always_comb begin
+    m_tol_fallback = val inside {[8'd100 +/- 8'd5]};
+  end
+
+  initial begin
+    #2;
+    $display("I0 w=%b xo=%b r=%b inv=%b sm=%b tol=%b",
+             m_wild, m_x_override, m_range, m_inv_range, m_signed_mix, m_tol_fallback);
+    // LHS X: mismatches non-care -> 0; hits care -> X unless later wildcard matches 1!
+    val  = 8'b10x0_0101;
+    sval = -8'sd1;
+    lo_b = 8'd5;
+    hi_b = 8'hxx;
+    #2;
+    $display("I1 w=%b xo=%b r=%b inv=%b sm=%b tol=%b",
+             m_wild, m_x_override, m_range, m_inv_range, m_signed_mix, m_tol_fallback);
+    // X upper bound with 0-dominance: val=2 < lo=5 -> 1'b0 (NOT X!).
+    val  = 8'd2;
+    lo_b = 8'd5;
+    hi_b = 8'hxx;
+    sval = 8'sd6;
+    #2;
+    $display("I2 w=%b xo=%b r=%b inv=%b sm=%b tol=%b",
+             m_wild, m_x_override, m_range, m_inv_range, m_signed_mix, m_tol_fallback);
+    // X lower bound with 0-dominance: val=10 > hi=5 -> 1'b0 (NOT X!); val=4 <= hi=5 -> 1'bx!
+    val  = 8'd10;
+    lo_b = 8'hxx;
+    hi_b = 8'd5;
+    #2;
+    $display("I3 r=%b", m_range);
+    val  = 8'd4;
+    #2;
+    $display("I4 r=%b", m_range);
+    val  = 8'd102;
+    #2;
+    $display("I5 tol=%b", m_tol_fallback);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_inside_expr.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  int compiled_comb = 0;
+  int rejected_comb = 0;
+  for (const auto& p : design->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysComb) {
+      if (bc_rt.HasProcessProgram(p.id)) {
+        ++compiled_comb;
+      } else {
+        ++rejected_comb;
+      }
+    }
+  }
+  EXPECT_EQ(compiled_comb, 1) << "Scalar/range inside always_comb must compile into bytecode";
+  EXPECT_EQ(rejected_comb, 1) << "Tolerance-range inside always_comb must be rejected by bytecode";
+
+  VerifyFourWayEquivalence(*design, "inside_expr");
+}
+
+// =============================================================================
+// 16. Fixed ArrayReadExpr (1D/2D, Ascending/Descending/Non-Zero, OOB/X,
+//     Lazy Unallocated `--initreg=0`/`1`, and External Force)
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, FixedArrayReadMultiDimInitRegForceOobXParity) {
+  const std::string sv = R"(
+module top;
+  logic [15:0] arr_asc [0:7];
+  logic [15:0] arr_desc [7:0];
+  logic [15:0] arr_nz [4:11];
+  logic [15:0] arr_2d [0:3][3:0];
+  bit   [15:0] arr_2s [0:7];
+  logic [63:0] arr_64 [0:3];
+  logic [15:0] lazy_mem [0:2047];
+
+  logic signed [7:0] idx = 8'sd2;
+  logic [3:0]        nz_idx = 4'd6;
+  logic [2:0]        row = 3'd1;
+  logic [2:0]        col = 3'd2;
+  logic [11:0]       lazy_idx = 12'd512;
+
+  logic [15:0] o_const;
+  logic [15:0] o_asc;
+  logic [15:0] o_desc;
+  logic [15:0] o_nz;
+  logic [15:0] o_2d;
+  logic [15:0] o_2s;
+  logic [63:0] o_64;
+  logic [15:0] o_lazy;
+
+  always_comb begin
+    o_const = arr_asc[3];
+    o_asc   = arr_asc[idx];
+    o_desc  = arr_desc[idx];
+    o_nz    = arr_nz[nz_idx];
+    o_2d    = arr_2d[row][col];
+    o_2s    = arr_2s[idx];
+    o_64    = arr_64[idx[1:0]];
+    o_lazy  = lazy_mem[lazy_idx];
+  end
+
+  initial begin
+    for (int k = 0; k < 8; k++) begin
+      arr_asc[k]    = 16'h1000 + 16'(k);
+      arr_desc[k]   = 16'h2000 + 16'(k);
+      arr_nz[k + 4] = 16'h3000 + 16'(k);
+      arr_2s[k]     = 16'h4000 + 16'(k);
+    end
+    for (int r = 0; r < 4; r++) begin
+      arr_64[r] = 64'hABCD_0000_0000_0000 + 64'(r * 64'h0001_0000_0000_0001);
+      for (int c = 0; c < 4; c++) begin
+        arr_2d[r][c] = 16'h5000 + 16'(r * 16 + c);
+      end
+    end
+    #2;
+    $display("A0 c=%04h a=%04h d=%04h nz=%04h td=%04h s2=%04h w64=%016h lz=%04h",
+             o_const, o_asc, o_desc, o_nz, o_2d, o_2s, o_64, o_lazy);
+    // Out-of-bounds positive & negative indices.
+    idx    = -8'sd1;
+    nz_idx = 4'd2;
+    row    = 3'd5;
+    #2;
+    $display("A1 a=%b d=%b nz=%b td=%b s2=%04h", o_asc, o_desc, o_nz, o_2d, o_2s);
+    // Unknown index: 4-state -> X, 2-state -> 0.
+    idx = 8'b0000_0x01;
+    row = 3'b0x1;
+    #2;
+    $display("A2 a=%b td=%b s2=%04h", o_asc, o_2d, o_2s);
+    idx = 8'sd3;
+    row = 3'd2;
+    col = 3'd1;
+    #2;
+    $display("A3 a=%04h d=%04h td=%04h w64=%016h", o_asc, o_desc, o_2d, o_64);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_fixed_array_read.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  bool comb_compiled = false;
+  for (const auto& p : design->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysComb) {
+      EXPECT_TRUE(bc_rt.HasProcessProgram(p.id))
+          << "always_comb with fixed ArrayReadExpr must compile into bytecode";
+      comb_compiled = true;
+    }
+  }
+  EXPECT_TRUE(comb_compiled);
+
+  VerifyFourWayEquivalence(*design, "fixed_array_read");
+
+  // Verify lazy unallocated `lazy_mem` honors `--initreg=0` and `--initreg=1` bit-exact.
+  const auto o_lazy_sid = design->FindSignal("top.o_lazy");
+  ASSERT_TRUE(o_lazy_sid.has_value());
+  for (const auto& [mode, expected_val] :
+       std::vector<std::pair<svpp::sim::InitRegMode, uint64_t>>{
+           {svpp::sim::InitRegMode::kZero, 0x0000u},
+           {svpp::sim::InitRegMode::kOne, 0xFFFFu}}) {
+    RunOptions opts_i;
+    opts_i.backend = BackendKind::kCpuScalar;
+    opts_i.initreg.mode = mode;
+    Kernel ki(*design, opts_i);
+    ForceInterpreterHook hook;
+    ki.SetPhaseHook(&hook);
+    auto ri = ki.Run();
+    ASSERT_TRUE(ri.has_value()) << ri.error().Format();
+
+    RunOptions opts_b;
+    opts_b.backend = BackendKind::kCpuScalar;
+    opts_b.initreg.mode = mode;
+    Kernel kb(*design, opts_b);
+    auto rb = kb.Run();
+    ASSERT_TRUE(rb.has_value()) << rb.error().Format();
+
+    EXPECT_GT(kb.FastPathEvalCount(), 0u);
+    EXPECT_EQ(rb->stdout_text, ri->stdout_text);
+    EXPECT_EQ(kb.State().ReadEffective(*o_lazy_sid).value().ToU64().value(), expected_val);
+  }
+
+  // Verify external force on an unpacked array element read by bytecode.
+  const auto arr_asc_id = design->FindArray("top.arr_asc");
+  const auto o_const_sid = design->FindSignal("top.o_const");
+  ASSERT_TRUE(arr_asc_id && o_const_sid);
+  RunOptions fopts;
+  fopts.backend = BackendKind::kCpuScalar;
+  fopts.interactive_stop = true;
+  Kernel fk(*design, fopts);
+  ASSERT_TRUE(fk.RunUntil(1).has_value());
+  ASSERT_TRUE(
+      fk.ExternalForceArrayElem(*arr_asc_id, 3u, Logic4::FromU64(16u, 0xCAFEu, false)).has_value());
+  ASSERT_TRUE(fk.RunUntil(3).has_value());
+  EXPECT_EQ(fk.State().ReadEffective(*o_const_sid).value().ToU64().value(), 0xCAFEu);
+  ASSERT_TRUE(fk.ExternalReleaseArrayElem(*arr_asc_id, 3u).has_value());
+  ASSERT_TRUE(fk.RunUntil(5).has_value());
+  EXPECT_EQ(fk.State().ReadEffective(*o_const_sid).value().ToU64().value(), 0x1003u);
+}
+
+// =============================================================================
+// 17. Standalone BcProgram Fallback When BindProgramToProcess Rejects Instance
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, StandaloneProgramFallbackOnTemplateInstanceMismatch) {
+  const std::string sv = R"(
+module add_tile (
+  input  logic [7:0] a,
+  input  logic [7:0] b,
+  output logic [7:0] y
+);
+  always_comb y = (a + b) ^ 8'h5A;
+endmodule
+
+module top;
+  logic [7:0] a0 = 8'h12, b0 = 8'h34, y0;
+  logic [7:0] a1 = 8'h56, b1 = 8'h78, y1;
+  add_tile u0 (.a(a0), .b(b0), .y(y0));
+  add_tile u1 (.a(a1), .b(b1), .y(y1));
+  initial begin
+    #5;
+    $display("FB0 y0=%02h y1=%02h", y0, y1);
+    a0 = 8'h23; b0 = 8'h45;
+    a1 = 8'h67; b1 = 8'h89;
+    #5;
+    $display("FB1 y0=%02h y1=%02h", y0, y1);
+    a0 = 8'b10x1_0100;
+    a1 = 8'hA5; b1 = 8'h11;
+    #5;
+    $display("FB2 y0=%b y1=%02h", y0, y1);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_standalone_fallback.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  // Locate the two templated always_comb processes sharing the same TemplateId.
+  std::vector<size_t> tmpl_procs;
+  for (size_t i = 0u; i < design->processes.size(); ++i) {
+    const auto& p = design->processes[i];
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysComb && p.template_id.IsValid()) {
+      tmpl_procs.push_back(i);
+    }
+  }
+  ASSERT_EQ(tmpl_procs.size(), 2u) << "Expected two instances sharing one ProcessTemplate";
+  ASSERT_EQ(design->processes[tmpl_procs[0]].template_id,
+            design->processes[tmpl_procs[1]].template_id);
+
+  // Mutate the second instance's bound signals to 2-state (`four_state = false`) so
+  // BindProgramToProcess rejects instance 1 against instance 0's 4-state template BcProgram.
+  const auto u1_sig_table = design->ProcessSigTable(design->processes[tmpl_procs[1]]);
+  ASSERT_FALSE(u1_sig_table.empty());
+  for (SignalId sid : u1_sig_table) {
+    if (sid.IsValid() && sid.Index() < design->signals.size()) {
+      design->signals[sid.Index()].four_state = false;
+    }
+  }
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  const svpp::ProcessId p0 = design->processes[tmpl_procs[0]].id;
+  const svpp::ProcessId p1 = design->processes[tmpl_procs[1]].id;
+  EXPECT_TRUE(bc_rt.HasProcessProgram(p0));
+  EXPECT_TRUE(bc_rt.HasProcessProgram(p1))
+      << "Instance rejected by BindProgramToProcess must fall back to standalone BcProgram";
+  ASSERT_NE(bc_rt.ProgramForProcess(p0), nullptr);
+  ASSERT_NE(bc_rt.ProgramForProcess(p1), nullptr);
+  EXPECT_TRUE(bc_rt.ProgramForProcess(p0)->from_template);
+  EXPECT_FALSE(bc_rt.ProgramForProcess(p1)->from_template);
+  EXPECT_GE(bc_rt.CompiledTemplateProgramCount(), 1u);
+  EXPECT_GE(bc_rt.CompiledStandaloneFallbackCount(), 1u);
+
+  const RunSnapshot interp = RunDesign(*design, BackendKind::kCpuScalar, 1u, true);
+  const RunSnapshot scalar_bc = RunDesign(*design, BackendKind::kCpuScalar, 1u, false);
+  const RunSnapshot parallel_bc = RunDesign(*design, BackendKind::kCpuParallel, 4u, false);
+  EXPECT_GT(scalar_bc.fastpath_evals, 0u);
+  EXPECT_GT(parallel_bc.fastpath_evals, 0u);
+  ExpectSnapshotsMatch(*design, interp, scalar_bc, "standalone_fallback interp vs scalar");
+  ExpectSnapshotsMatch(*design, interp, parallel_bc, "standalone_fallback interp vs parallel");
+}
+
+// =============================================================================
+// 18. Written-Local Bitmask Preserves Read-Only Locals & Commits Written Locals
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, WrittenLocalBitmaskTracksOnlyModifiedLocals) {
+  const std::string sv = R"(
+module top;
+  logic       clk = 0;
+  logic       en  = 1'b1;
+  logic [7:0] din = 8'h15;
+  logic [7:0] q_out = 8'h00;
+
+  always #5 clk = ~clk;
+
+  always_ff @(posedge clk) begin
+    bit   [7:0] ro_zero;
+    logic [7:0] acc;
+    bit   [7:0] ro_other;
+    if (en) begin
+      acc = (din ^ ro_zero) + 8'h3C;
+    end
+    q_out <= acc ^ ro_other;
+  end
+
+  initial begin
+    @(posedge clk);
+    #1;
+    $display("WL0 q=%02h", q_out);
+    din = 8'h42;
+    en  = 1'b0;
+    @(posedge clk);
+    #1;
+    $display("WL1 q=%02h", q_out);
+    en = 1'b1;
+    @(posedge clk);
+    #1;
+    $display("WL2 q=%02h", q_out);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_written_local_mask.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  bool checked_ff = false;
+  for (const auto& p : design->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysFf) {
+      ASSERT_TRUE(bc_rt.HasProcessProgram(p.id));
+      const auto* prog = bc_rt.ProgramForProcess(p.id);
+      ASSERT_NE(prog, nullptr);
+      EXPECT_GE(prog->num_locals, 3u);
+      EXPECT_FALSE(prog->repack_all_locals);
+      // Only `acc` is written; the two read-only locals must have 0 bits in written_local_mask.
+      EXPECT_EQ(std::popcount(prog->written_local_mask), 1)
+          << "Expected exactly 1 written local bit set in written_local_mask";
+      checked_ff = true;
+    }
+  }
+  EXPECT_TRUE(checked_ff);
+
+  VerifyFourWayEquivalence(*design, "written_local_mask");
+}
+
+// =============================================================================
+// 19. 4-State Short-Circuit `&&`, `||`, and `? :` (Including X Conditions &
+//     Linear-Size Nested Priority Mux)
+// =============================================================================
+
+TEST(SvppTemplateBytecodeTest, ShortCircuitFourStateLogAndLogOrAndTernaryParity) {
+  const std::string sv = R"(
+module top;
+  logic [3:0] a = 4'b0000;
+  logic [3:0] b = 4'b0000;
+  logic [3:0] cond_v = 4'b0000;
+  logic [7:0] t_val = 8'b1010_01xz;
+  logic [7:0] f_val = 8'b1001_00xz;
+  logic [3:0] sel = 4'd0;
+
+  logic       and_res;
+  logic       or_res;
+  logic [7:0] tern_res;
+  logic [7:0] mux_res;
+
+  always_comb begin
+    and_res  = a && b;
+    or_res   = a || b;
+    tern_res = cond_v ? t_val : f_val;
+    mux_res  = (sel == 4'd0)  ? 8'h10 :
+               (sel == 4'd1)  ? 8'h21 :
+               (sel == 4'd2)  ? 8'h32 :
+               (sel == 4'd3)  ? 8'h43 :
+               (sel == 4'd4)  ? 8'h54 :
+               (sel == 4'd5)  ? 8'h65 :
+               (sel == 4'd6)  ? 8'h76 :
+               (sel == 4'd7)  ? 8'h87 :
+               (sel == 4'd8)  ? 8'h98 :
+               (sel == 4'd9)  ? 8'hA9 :
+               (sel == 4'd10) ? 8'hBA :
+               (sel == 4'd11) ? 8'hCB : 8'hDC;
+  end
+
+  initial begin
+    // Exhaustive 4-state combinations for a && b and a || b (0, 1, x, z, multi-bit true/X).
+    logic [3:0] vals [0:5];
+    vals[0] = 4'b0000;  // F
+    vals[1] = 4'b0001;  // T
+    vals[2] = 4'b010x;  // T (has known 1 bit despite X)
+    vals[3] = 4'b000x;  // X (no known 1 bit, has X)
+    vals[4] = 4'b00z0;  // X (no known 1 bit, has Z)
+    vals[5] = 4'bxxxx;  // X
+
+    for (int i = 0; i < 6; i++) begin
+      for (int j = 0; j < 6; j++) begin
+        a = vals[i];
+        b = vals[j];
+        cond_v = vals[i];
+        sel = 4'(i + j);
+        #1;
+        $display("SC[%0d,%0d] and=%b or=%b tern=%b mux=%02h", i, j, and_res, or_res, tern_res, mux_res);
+      end
+    end
+    // X on nested priority mux selector must bit-merge cleanly.
+    sel = 4'b00x1;
+    #1;
+    $display("SC_MUX_X mux=%b", mux_res);
+    $finish;
+  end
+endmodule
+)";
+
+  auto design = CompileString("bc_short_circuit_4s.sv", sv);
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const PartitionPlan plan = svpp::ir::BuildPartitionPlan(*design, 4u);
+  RunOptions probe_opts;
+  probe_opts.backend = BackendKind::kCpuScalar;
+  Kernel probe_kernel(*design, probe_opts);
+  TemplateBytecodeRuntime bc_rt;
+  bc_rt.Build(*design, probe_kernel.State(), probe_kernel.LayoutCertificate(), plan);
+
+  bool checked_sc = false;
+  for (const auto& p : design->processes) {
+    if (p.kind == svpp::ir::SimProcessKind::kAlwaysComb) {
+      ASSERT_TRUE(bc_rt.HasProcessProgram(p.id));
+      const auto* prog = bc_rt.ProgramForProcess(p.id);
+      ASSERT_NE(prog, nullptr);
+      bool saw_j_kf = false;
+      bool saw_j_t = false;
+      for (const auto& inst : prog->code) {
+        if (inst.op == svpp::sim::detail::BcOp::kJumpIfKnownFalse) saw_j_kf = true;
+        if (inst.op == svpp::sim::detail::BcOp::kJumpIfTrue) saw_j_t = true;
+      }
+      EXPECT_TRUE(saw_j_kf) << "Short-circuit && and ?: must emit kJumpIfKnownFalse";
+      EXPECT_TRUE(saw_j_t) << "Short-circuit || and ?: must emit kJumpIfTrue";
+      EXPECT_LT(prog->code.size(), 256u)
+          << "12-level nested ternary chain must emit O(N) bytecode, not exponential";
+      checked_sc = true;
+    }
+  }
+  EXPECT_TRUE(checked_sc);
+
+  VerifyFourWayEquivalence(*design, "short_circuit_4s");
 }
 
 }  // namespace

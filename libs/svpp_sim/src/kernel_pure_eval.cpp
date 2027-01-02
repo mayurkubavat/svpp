@@ -23,7 +23,7 @@
 namespace svpp::sim::detail {
 
 Logic4 ResizeForPureAssign(const Logic4& rhs, uint32_t target_w, bool target_signed) {
-  return rhs.Resize(target_w, rhs.IsSigned()).Resize(target_w, target_signed);
+  return rhs.ResizeForAssign(target_w, target_signed);
 }
 
 PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) noexcept {
@@ -460,7 +460,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           Logic4 op = EvalPureExpr(ctx, *node.operand, hint);
           const uint32_t tw = node.target_width > 0 ? node.target_width : op.Width();
           const bool ts = node.target_signed.value_or(op.IsSigned());
-          op = ResizeForPureAssign(op, tw, ts);
+          op = std::move(op).ResizeForAssign(tw, ts);
           if (node.to_two_state) {
             op = op.ToTwoState();
           }
@@ -602,7 +602,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             if (ctx.log.worker_error.has_value()) {
               return Logic4::AllX(sub.return_width, sub.return_signed);
             }
-            av = ResizeForPureAssign(av, sub.args[i].width, sub.args[i].is_signed);
+            av = std::move(av).ResizeForAssign(sub.args[i].width, sub.args[i].is_signed);
             if (!sub.locals[slot].four_state) {
               av = av.ToTwoState();
             }
@@ -671,7 +671,11 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           if (sub.returns_void || sub.return_slot >= flocs.size()) {
             return Logic4::Zero(1);
           }
-          Logic4 rv = flocs[sub.return_slot].Resize(sub.return_width, sub.return_signed);
+          Logic4& ret_slot = flocs[sub.return_slot];
+          Logic4 rv =
+              (ret_slot.Width() == sub.return_width && ret_slot.IsSigned() == sub.return_signed)
+                  ? std::move(ret_slot)
+                  : ret_slot.Resize(sub.return_width, sub.return_signed);
           if (!sub.return_four_state) {
             rv = rv.ToTwoState();
           }

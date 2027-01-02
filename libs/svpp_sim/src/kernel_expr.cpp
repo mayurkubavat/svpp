@@ -10,16 +10,8 @@
 #include <fmt/format.h>
 
 #include <algorithm>
-#include <array>
 #include <bit>
-#include <cctype>
 #include <cmath>
-#include <cstdlib>
-#include <cstring>
-#include <fstream>
-#include <ranges>
-#include <sstream>
-#include <unordered_set>
 
 #include "kernel_internal.hpp"
 
@@ -200,7 +192,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               lhs.width > rhs.logic.Width()) {
             rhs.logic = rhs.logic.Resize(lhs.width, false).Shl(lhs.width - rhs.logic.Width());
           }
-          auto stored = ResizeForAssign(rhs.logic, lhs.width, lhs.is_signed);
+          auto stored = std::move(rhs.logic).ResizeForAssign(lhs.width, lhs.is_signed);
           if (!lhs.four_state) {
             stored = stored.ToTwoState();
           }
@@ -237,24 +229,29 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
         } else if constexpr (std::is_same_v<T, ir::UnaryIrExpr>) {
           if (node.op == ir::IrUnaryOp::kPostInc || node.op == ir::IrUnaryOp::kPreInc ||
               node.op == ir::IrUnaryOp::kPostDec || node.op == ir::IrUnaryOp::kPreDec) {
-            const EvalVal old_v = EvalExpr(design, state, *node.operand, locals, now, rec_depth);
+            EvalVal old_v = EvalExpr(design, state, *node.operand, locals, now, rec_depth);
             const bool is_inc =
                 (node.op == ir::IrUnaryOp::kPostInc || node.op == ir::IrUnaryOp::kPreInc);
             const bool is_post =
                 (node.op == ir::IrUnaryOp::kPostInc || node.op == ir::IrUnaryOp::kPostDec);
-            const uint32_t w = old_v.logic.Width();
-            const bool sg = old_v.logic.IsSigned();
-            const Logic4 one = Logic4::FromU64(w, 1u, sg);
-            const Logic4 new_l =
+            const Logic4 one = Logic4::FromU64(old_v.logic.Width(), 1u, old_v.logic.IsSigned());
+            Logic4 new_l =
                 EvalBinary(is_inc ? ir::IrBinaryOp::kAdd : ir::IrBinaryOp::kSub, old_v.logic, one);
             if (node.incdec_lval != nullptr && mut_state_for_calls_ != nullptr) {
-              std::vector<Logic4> fallback_locs = locals;
-              std::vector<Logic4>& target_locs =
-                  (caller_locals_for_calls_ != nullptr) ? *caller_locals_for_calls_ : fallback_locs;
+              std::vector<Logic4> fallback_locs;
+              std::vector<Logic4>* target_locs = caller_locals_for_calls_;
+              if (target_locs == nullptr) {
+                fallback_locs = locals;
+                target_locs = &fallback_locs;
+              }
               CommitBlockingLvalue(design, *mut_state_for_calls_, *node.incdec_lval, new_l,
-                                   target_locs, now, current_proc_);
+                                   *target_locs, now, current_proc_);
+            } else if (node.incdec_lval != nullptr && caller_locals_for_calls_ != nullptr) {
+              if (const auto* ll = std::get_if<ir::LocalLval>(&node.incdec_lval->target))
+                WriteLocalLval(*ll, new_l, *caller_locals_for_calls_, design, state, now,
+                               rec_depth);
             }
-            return scalar(is_post ? old_v.logic : new_l);
+            return scalar(is_post ? std::move(old_v.logic) : std::move(new_l));
           }
           const bool ctx_det =
               (node.op == ir::IrUnaryOp::kPlus || node.op == ir::IrUnaryOp::kMinus ||
@@ -607,7 +604,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
               (!node.self_determined_operand && node.target_width > 0)
                   ? std::optional<uint32_t>(node.target_width)
                   : std::nullopt;
-          const EvalVal op = EvalExpr(design, state, *node.operand, locals, now, rec_depth, hint);
+          EvalVal op = EvalExpr(design, state, *node.operand, locals, now, rec_depth, hint);
           if (node.to_real) {
             const double rv = EvalValAsDouble(op);
             return real_ev(rv, Logic4::FromU64(64, std::bit_cast<uint64_t>(rv), false));
@@ -661,7 +658,7 @@ Kernel::Impl::EvalVal Kernel::Impl::EvalExpr(const ir::SimDesign& design, const 
           }
           if (node.target_width > 0) {
             const bool sg = node.target_signed.value_or(op.logic.IsSigned());
-            Logic4 out = ResizeForAssign(op.logic, node.target_width, sg);
+            Logic4 out = std::move(op.logic).ResizeForAssign(node.target_width, sg);
             if (node.to_two_state) {
               if (!out.IsKnown()) {
                 WarnTwoStateXLoss(design, "2-state cast", std::nullopt, std::nullopt, out, now);

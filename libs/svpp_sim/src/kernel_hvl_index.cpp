@@ -351,7 +351,7 @@ HvlValue Kernel::Impl::PrepareContainerElemWrite(ir::HvlKind elem_kind, uint32_t
       elem_kind == ir::HvlKind::kAssocArray) {
     return HvlValue::FromLogic(CloneContainerIfNeeded(elem_kind, rhs_hk, rhs, elem_max_bound));
   }
-  const Logic4 base = resize_scalar ? ResizeForAssign(rhs, elem_w, elem_sg) : rhs;
+  const Logic4 base = resize_scalar ? rhs.ResizeForAssign(elem_w, elem_sg) : rhs;
   if (!kinds.empty() && !offs.empty()) {
     return HvlValue::FromLogic(CloneEmbeddedStructContainers(base, offs, kinds));
   }
@@ -663,15 +663,25 @@ void Kernel::Impl::ExecSyncHvlMethodStmt(const ir::SimDesign& design, const Stat
   }
 
   if (target_sub_id.has_value() && *target_sub_id < design.subprograms.size()) {
-    ir::FuncCallIrExpr call =
-        BuildEvaluatedMethodCall(design, state, *target_sub_id, target_this, node.args,
-                                 node.default_arg_mask, locals, now, rec_depth, &node.arg_lvals);
-    if (ShouldHaltExecution()) {
-      return;
+    detail::SmallPreEvalArgs pre_args;
+    if (!node.args.empty()) {
+      detail::MarshalSubprogramArgsToPreEval(*this, design, state, *target_sub_id, target_this,
+                                             node.args, node.default_arg_mask, locals, now,
+                                             rec_depth, &node.arg_lvals, pre_args);
+      if (ShouldHaltExecution()) {
+        return;
+      }
+    }
+    ir::FuncCallIrExpr call;
+    call.subprogram_id = *target_sub_id;
+    std::span<detail::PreEvaluatedArg> pre_span = pre_args.Span();
+    if (design.subprograms[*target_sub_id].is_dpi_import && !pre_args.Empty()) {
+      detail::MaterializeDpiIrArgs(node.args, pre_args, call);
+      pre_span = {};
     }
     const ScopedCallerLocals loc_guard(caller_locals_for_calls_, &locals);
     (void)EvalPureOrMutatingFunc(design, state, call, locals, now, rec_depth + 1, &node.arg_lvals,
-                                 target_this, {}, /*args_pre_marshaled=*/true);
+                                 target_this, {}, /*args_pre_marshaled=*/true, pre_span);
   }
 }
 
@@ -680,88 +690,13 @@ Kernel::Impl::MarshaledSubprogramCall Kernel::Impl::BuildMarshaledSubprogramCall
     const std::vector<ir::IrExprPtr>& raw_args, const std::vector<Logic4>& caller_locals,
     uint64_t now, uint32_t rec_depth) {
   MarshaledSubprogramCall out;
-  out.call.subprogram_id = sub_id;
-  if (sub_id >= design.subprograms.size()) {
+  out.subprogram_id = sub_id;
+  if (sub_id >= design.subprograms.size() || raw_args.empty()) {
     return out;
   }
-  const ir::SimSubprogram& sub = design.subprograms[sub_id];
-  const bool has_non_input = std::ranges::any_of(
-      sub.args, [](const ir::SubprogramArgMeta& m) { return m.dir != ir::ArgDir::kInput; });
-  out.call.args.reserve(raw_args.size());
-  out.arg_hvl_kinds.reserve(raw_args.size());
-  for (size_t i = 0u; i < raw_args.size(); ++i) {
-    const ir::IrExprPtr& a = raw_args[i];
-    if (a == nullptr) {
-      out.call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = Logic4::Zero(32u, true)},
-                     .loc = SourceLoc::Unknown()}));
-      out.arg_hvl_kinds.push_back(ir::HvlKind::kNone);
-      continue;
-    }
-    const ir::SubprogramArgMeta* am = (i < sub.args.size()) ? &sub.args[i] : nullptr;
-    const ir::LocalSlotMeta* lm = (am != nullptr && am->local_slot < sub.locals.size())
-                                      ? &sub.locals[am->local_slot]
-                                      : nullptr;
-    if (am != nullptr && !NeedsArgumentValue(am->dir, *a)) {
-      out.call.args.push_back(std::make_unique<ir::IrExpr>(ir::IrExpr{
-          .node = ir::ConstExpr{.value = Logic4::Zero(am->width, am->is_signed)}, .loc = a->loc}));
-      out.arg_hvl_kinds.push_back(ir::HvlKind::kNone);
-      continue;
-    }
-    const bool is_non_ref_seq =
-        (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
-         (lm->hvl_kind == ir::HvlKind::kQueue || lm->hvl_kind == ir::HvlKind::kDynArray));
-    if (is_non_ref_seq) {
-      if (const auto* ar = std::get_if<ir::ArrayReadExpr>(&a->node); ar != nullptr) {
-        const ArrayId ra = ResolveActiveArray(ar->array);
-        if (ra.IsValid() && ra.Index() < design.arrays.size() &&
-            ar->indices.size() < design.arrays[ra.Index()].dims.size()) {
-          Logic4 h = MarshalFixedArrayToContainer(design, state, *ar, *lm, caller_locals, now,
-                                                  rec_depth + 1u);
-          out.call.args.push_back(std::make_unique<ir::IrExpr>(
-              ir::IrExpr{.node = ir::ConstExpr{.value = std::move(h)}, .loc = a->loc}));
-          out.arg_hvl_kinds.push_back(lm->hvl_kind);
-          if (ShouldHaltExecution()) {
-            break;
-          }
-          continue;
-        }
-      }
-    }
-    const std::optional<uint32_t> ctx_w =
-        (am != nullptr)
-            ? std::optional<uint32_t>(
-                  (lm != nullptr && lm->hvl_kind != ir::HvlKind::kNone) ? 64u : am->width)
-            : std::nullopt;
-    const EvalVal av = EvalExpr(design, state, *a, caller_locals, now, rec_depth + 1u, ctx_w);
-    if (ShouldHaltExecution()) {
-      break;
-    }
-    const ir::HvlKind actual_hk = ResolveReceiverHvlKind(design, av, *a);
-    if (av.is_string) {
-      out.call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::StringConstExpr{.value = av.str}, .loc = a->loc}));
-      out.arg_hvl_kinds.push_back(ir::HvlKind::kString);
-    } else if (am != nullptr && am->dir != ir::ArgDir::kRef && lm != nullptr &&
-               (lm->hvl_kind == ir::HvlKind::kAssocArray || lm->hvl_kind == ir::HvlKind::kQueue ||
-                lm->hvl_kind == ir::HvlKind::kDynArray)) {
-      const bool allow_elide =
-          !CanLaterArgsOrOutTargetsMutate(raw_args, nullptr, i, has_non_input);
-      Logic4 converted = CloneInputArgIfNeeded(sub_id, i, *lm, actual_hk, av.logic,
-                                               av.is_fresh_temp_container, allow_elide);
-      out.call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = std::move(converted)}, .loc = a->loc}));
-      out.arg_hvl_kinds.push_back(lm->hvl_kind);
-      if (ShouldHaltExecution()) {
-        break;
-      }
-    } else {
-      out.call.args.push_back(std::make_unique<ir::IrExpr>(
-          ir::IrExpr{.node = ir::ConstExpr{.value = av.logic, .is_real = av.is_real},
-                     .loc = a->loc}));
-      out.arg_hvl_kinds.push_back(actual_hk);
-    }
-  }
+  detail::MarshalSubprogramArgsToPreEval(*this, design, state, sub_id, ObjectId::Invalid(),
+                                         raw_args, 0u, caller_locals, now, rec_depth, nullptr,
+                                         out.pre_eval_args);
   return out;
 }
 

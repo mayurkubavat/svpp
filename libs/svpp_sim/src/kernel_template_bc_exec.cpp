@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <optional>
 #include <span>
@@ -26,6 +27,7 @@
 #include "kernel_internal.hpp"
 #include "kernel_parallel_internal.hpp"
 #include "kernel_template_bc.hpp"
+#include "kernel_template_bc_ops.hpp"
 
 namespace svpp::sim::detail {
 
@@ -55,6 +57,8 @@ constexpr uint64_t kMaxBcLoopBackEdges = 65536u;
 
 template <bool HasForce, bool HasShadow>
 [[nodiscard]] bool ExecBytecodeLoop(const BcProgram& prog, std::span<const BcSigBinding> bindings,
+                                    std::span<const BcWideSigBinding> wide_bindings,
+                                    std::span<const BcArrayBinding> arr_bindings,
                                     const StateBuffer& state, const ir::SimProcess& proc,
                                     std::vector<Logic4>* locals, SimWriteLog& log,
                                     NarrowWriteLog* narrow_log, uint64_t max_back_edges) {
@@ -76,6 +80,11 @@ template <bool HasForce, bool HasShadow>
   const size_t code_sz = prog.code.size();
   const BcReg* const consts = prog.consts.data();
   const BcSliceMeta* const slice_metas = prog.slice_metas.data();
+  const BcWideConstSliceMeta* const wide_const_slices = prog.wide_const_slices.data();
+  const BcWideDynSliceMeta* const wide_dyn_slices = prog.wide_dyn_slices.data();
+  const BcArrConstReadMeta* const arr_const_reads = prog.arr_const_reads.data();
+  const BcArrReadMeta* const arr_read_metas = prog.arr_read_metas.data();
+  const BcInsideRangeMeta* const inside_range_metas = prog.inside_range_metas.data();
 
   auto is_dirty = [&](uint16_t slot) noexcept -> bool {
     return ((dirty_bits[slot >> 6u] >> (slot & 63u)) & 1ULL) != 0ULL;
@@ -176,6 +185,23 @@ template <bool HasForce, bool HasShadow>
         regs[inst.dst] = ReadDrivenBinding(val_w, xz_w, b);
         break;
       }
+      case BcOp::kLoadWideSliceConst:
+        regs[inst.dst] = EvalBcWideConstSlice<HasForce>(state, val_w, xz_w, wide_bindings,
+                                                        wide_const_slices[inst.imm]);
+        break;
+      case BcOp::kLoadWideSliceDyn:
+        regs[inst.dst] = EvalBcWideDynSlice<HasForce>(state, val_w, xz_w, wide_bindings,
+                                                      wide_dyn_slices[inst.imm], regs[inst.src1]);
+        break;
+      case BcOp::kLoadArrConst: {
+        const BcArrConstReadMeta& cm = arr_const_reads[inst.imm];
+        regs[inst.dst] = ReadBcArrayElem64(state, arr_bindings[cm.arr_slot], cm.linear);
+        break;
+      }
+      case BcOp::kLoadArrDyn:
+        regs[inst.dst] =
+            EvalBcArrayDynRead(state, prog, arr_bindings, regs.data(), arr_read_metas[inst.imm]);
+        break;
       case BcOp::kMove:
         regs[inst.dst] = regs[inst.src1];
         break;
@@ -249,6 +275,16 @@ template <bool HasForce, bool HasShadow>
             break;
         }
         regs[inst.dst] = {.val = out.val, .xz = out.xz};
+        break;
+      }
+      case BcOp::kSysFunc:
+        regs[inst.dst] =
+            EvalBcSysFunc(static_cast<BcSysFuncOp>(inst.subop), regs[inst.src1], inst.width);
+        break;
+      case BcOp::kInsideRange: {
+        const BcInsideRangeMeta& rm = inside_range_metas[inst.imm];
+        regs[inst.dst] = EvalBcInsideRangeAccum(regs[inst.dst], regs[rm.lhs_reg], regs[inst.src1],
+                                                regs[inst.src2], rm);
         break;
       }
       case BcOp::kTernarySelect: {
@@ -336,6 +372,12 @@ template <bool HasForce, bool HasShadow>
         break;
       case BcOp::kJumpIfFalse:
         if ((regs[inst.src1].val & ~regs[inst.src1].xz) == 0u) pc = inst.imm;
+        break;
+      case BcOp::kJumpIfTrue:
+        if ((regs[inst.src1].val & ~regs[inst.src1].xz) != 0u) pc = inst.imm;
+        break;
+      case BcOp::kJumpIfKnownFalse:
+        if (regs[inst.src1].val == 0u && regs[inst.src1].xz == 0u) pc = inst.imm;
         break;
       case BcOp::kCaseEqJump: {
         const BcReg& s = regs[inst.src1];
@@ -462,10 +504,23 @@ template <bool HasForce, bool HasShadow>
 
   if (prog.num_locals > 0u && locals != nullptr) {
     const size_t n = std::min<size_t>(prog.num_locals, locals->size());
-    for (size_t i = 0u; i < n; ++i) {
-      const BcLocalMeta& lm = prog.local_metas[i];
-      (*locals)[i] = PackFast4ToLogic4(MakeFast4(
-          regs[i].val, regs[i].xz, lm.width, (lm.flags & BcSigBinding::kFlagSigned) != 0u));
+    if (prog.repack_all_locals) {
+      for (size_t i = 0u; i < n; ++i) {
+        const BcLocalMeta& lm = prog.local_metas[i];
+        (*locals)[i] = PackFast4ToLogic4(MakeFast4(
+            regs[i].val, regs[i].xz, lm.width, (lm.flags & BcSigBinding::kFlagSigned) != 0u));
+      }
+    } else {
+      uint64_t mask = prog.written_local_mask;
+      while (mask != 0u) {
+        const auto i = static_cast<size_t>(std::countr_zero(mask));
+        mask &= (mask - 1u);
+        if (i < n) {
+          const BcLocalMeta& lm = prog.local_metas[i];
+          (*locals)[i] = PackFast4ToLogic4(MakeFast4(
+              regs[i].val, regs[i].xz, lm.width, (lm.flags & BcSigBinding::kFlagSigned) != 0u));
+        }
+      }
     }
   }
   return true;
@@ -483,6 +538,8 @@ bool TryEvalTemplateBytecodeProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
   const BcProgram* prog = bc_rt.ProgramForProcess(proc.id);
   if (prog == nullptr) return false;
   const auto bindings = bc_rt.BindingsForProcess(proc.id);
+  const auto wide_bindings = bc_rt.WideBindingsForProcess(proc.id);
+  const auto arr_bindings = bc_rt.ArrayBindingsForProcess(proc.id);
   const bool has_force = pctx.state.HasAnyActiveForce();
   const bool has_shadow = prog->has_blocking_sig_writes;
   const size_t saved_direct = pctx.log.direct_writes.size();
@@ -498,17 +555,20 @@ bool TryEvalTemplateBytecodeProcess(PureEvalCtx& pctx, const ir::SimProcess& pro
           : kMaxBcLoopBackEdges;
   bool ok = false;
   if (!has_force && !has_shadow) {
-    ok = ExecBytecodeLoop<false, false>(*prog, bindings, pctx.state, proc, pctx.locals, pctx.log,
-                                        pctx.narrow_log, max_back_edges);
+    ok = ExecBytecodeLoop<false, false>(*prog, bindings, wide_bindings, arr_bindings, pctx.state,
+                                        proc, pctx.locals, pctx.log, pctx.narrow_log,
+                                        max_back_edges);
   } else if (!has_force && has_shadow) {
-    ok = ExecBytecodeLoop<false, true>(*prog, bindings, pctx.state, proc, pctx.locals, pctx.log,
-                                       pctx.narrow_log, max_back_edges);
+    ok = ExecBytecodeLoop<false, true>(*prog, bindings, wide_bindings, arr_bindings, pctx.state,
+                                       proc, pctx.locals, pctx.log, pctx.narrow_log,
+                                       max_back_edges);
   } else if (has_force && !has_shadow) {
-    ok = ExecBytecodeLoop<true, false>(*prog, bindings, pctx.state, proc, pctx.locals, pctx.log,
-                                       pctx.narrow_log, max_back_edges);
+    ok = ExecBytecodeLoop<true, false>(*prog, bindings, wide_bindings, arr_bindings, pctx.state,
+                                       proc, pctx.locals, pctx.log, pctx.narrow_log,
+                                       max_back_edges);
   } else {
-    ok = ExecBytecodeLoop<true, true>(*prog, bindings, pctx.state, proc, pctx.locals, pctx.log,
-                                      pctx.narrow_log, max_back_edges);
+    ok = ExecBytecodeLoop<true, true>(*prog, bindings, wide_bindings, arr_bindings, pctx.state,
+                                      proc, pctx.locals, pctx.log, pctx.narrow_log, max_back_edges);
   }
   if (!ok) {
     pctx.log.direct_writes.resize(saved_direct);

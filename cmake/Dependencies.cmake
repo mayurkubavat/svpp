@@ -61,7 +61,7 @@ else()
     FetchContent_Declare(
       svlang
       GIT_REPOSITORY https://github.com/mayurkubavat/svlang.git
-      GIT_TAG 9b9e1fae39ba4448457fb4b586758c167e1bbc03
+      GIT_TAG 4b4237ee02dee54c5d4f3750a2ba08a3dfe37e57
       GIT_SHALLOW FALSE
       SOURCE_SUBDIR sdk
       FIND_PACKAGE_ARGS 0.6 CONFIG)

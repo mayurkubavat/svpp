@@ -14,6 +14,8 @@ add_library(
   src/kernel_fastpath_4s.cpp
   src/kernel_fastpath_4s_wide.cpp
   src/kernel_template_bc.cpp
+  src/kernel_template_bc_ops.cpp
+  src/kernel_template_bc_build.cpp
   src/kernel_template_bc_stmt.cpp
   src/kernel_template_bc_exec.cpp
   src/kernel_parallel.cpp
