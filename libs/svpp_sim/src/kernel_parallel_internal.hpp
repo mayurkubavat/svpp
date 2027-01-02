@@ -111,8 +111,11 @@ struct PureTypeInfo {
 };
 
 [[nodiscard]] Logic4 ResizeForPureAssign(const Logic4& rhs, uint32_t target_w, bool target_signed);
+[[nodiscard]] Logic4 ResizeForPureAssign(Logic4&& rhs, uint32_t target_w, bool target_signed);
 [[nodiscard]] PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx,
                                              const ir::IrExpr& expr) noexcept;
+[[nodiscard]] std::optional<int64_t> EvalPureKnownI64(PureEvalCtx& ctx, const ir::IrExpr& expr);
+[[nodiscard]] Logic4 EvalPureSliceExpr(PureEvalCtx& ctx, const ir::SliceIrExpr& node);
 [[nodiscard]] std::optional<uint32_t> EvalPureArrayIndex(
     PureEvalCtx& ctx, const ir::SimArray& arr, const std::vector<ir::IrExprPtr>& idx_exprs);
 void StagePureConditionDecision(PureEvalCtx& ctx, const ir::IrExpr* cond_expr, bool decision_true);

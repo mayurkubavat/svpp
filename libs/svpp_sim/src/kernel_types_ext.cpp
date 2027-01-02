@@ -94,12 +94,6 @@ std::string UnpackBitsToString(const Logic4& bits) {
 // 1. IEEE 1800-2023 §11.6 / §11.8 Width & Signedness Inference
 // =============================================================================
 
-Logic4 Kernel::Impl::ResizeForAssign(const Logic4& rhs, uint32_t target_w, bool target_signed) {
-  // IEEE 1800-2023 §10.7 & §11.8.2: RHS extends according to its OWN signedness, then adopts
-  // the LHS signedness attribute without changing bit patterns.
-  return rhs.Resize(target_w, rhs.IsSigned()).Resize(target_w, target_signed);
-}
-
 Kernel::Impl::ExprTypeInfo Kernel::Impl::InferExprTypeInfo(
     const ir::SimDesign& design, const ir::IrExpr& expr, const std::vector<Logic4>& locals) const {
   if (expr.cached_width > 0u) {

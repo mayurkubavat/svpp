@@ -221,6 +221,38 @@ class StateBuffer {
   /// @return Effective `Bit4` value, or `Bit4::kX` if @p id or @p bit_idx is out of bounds.
   [[nodiscard]] Bit4 ReadEffectiveBit(SignalId id, int64_t bit_idx) const noexcept;
 
+  /// @brief Reads a clipped bit-slice of a signal directly from planar words (force-aware).
+  /// @param id Signal identifier.
+  /// @param phys_lsb Canonical 0-based physical LSB of the slice.
+  /// @param width Number of bits to extract (must be >= 1).
+  /// @param clip_lo Inclusive lower physical bit clamp from outer slice stages (0 for unclipped).
+  /// @param clip_hi Exclusive upper physical bit clamp from outer slice stages (`lay.width` for unclipped).
+  /// @param result_signed Signedness of the returned `Logic4`.
+  /// @param four_state True fills out-of-bounds bits with `X`; false fills with `0`.
+  /// @return Extracted 4-state `Logic4` slice, or error if `id` is invalid.
+  [[nodiscard]] Result<Logic4> ReadEffectiveClippedSlice(
+      SignalId id, int64_t phys_lsb, uint32_t width, int64_t clip_lo, int64_t clip_hi,
+      bool result_signed, bool four_state) const;
+
+  /// @brief Reads a bit-slice of a signal directly from planar words (force-aware).
+  /// @param id Signal identifier.
+  /// @param phys_lsb Canonical 0-based physical LSB of the slice.
+  /// @param width Number of bits to extract (must be >= 1).
+  /// @param result_signed Signedness of the returned `Logic4`.
+  /// @param four_state True fills out-of-bounds bits with `X`; false fills with `0`.
+  /// @return Extracted 4-state `Logic4` slice, or error if `id` is invalid.
+  [[nodiscard]] Result<Logic4> ReadEffectiveSlice(
+      SignalId id, int64_t phys_lsb, uint32_t width,
+      bool result_signed, bool four_state) const;
+
+  /// @brief Unchecked 1..64-bit planar effective slice read (force-aware, in-bounds `[phys_lsb, phys_lsb + width)`).
+  /// @param id Valid signal identifier.
+  /// @param phys_lsb Valid 0-based physical LSB.
+  /// @param width Slice width in `[1, 64]`, with `phys_lsb + width <= signal_width`.
+  /// @return `(val, xz)` 64-bit masks masked to `width` bits.
+  [[nodiscard]] std::pair<uint64_t, uint64_t> ReadEffectiveSlice64Unchecked(
+      SignalId id, uint32_t phys_lsb, uint32_t width) const noexcept;
+
   /// @brief Reads the underlying unforced driven value of @p id.
   /// @param id Packed signal identifier.
   /// @return Underlying driven 4-state value, or `ErrorCode::kSignalNotFound`.

@@ -2,6 +2,7 @@ add_library(
   svpp_base STATIC
   src/state_buffer.cpp
   src/state_buffer_dirty.cpp
+  src/state_buffer_slice.cpp
   src/ui.cpp)
 
 add_library(svpp::base ALIAS svpp_base)

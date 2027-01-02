@@ -114,6 +114,37 @@ void ZeroFillDualPlaneBitRange(uint32_t* dst_v, uint32_t* dst_x, uint32_t dst_bi
   }
 }
 
+void BlitPartsIntoPlanes(uint32_t* dst_v, uint32_t* dst_x, std::span<const Logic4* const> parts,
+                         uint32_t cursor) noexcept {
+  for (const Logic4* p : parts) {
+    if (p == nullptr) continue;
+    const uint32_t pw = p->Width();
+    if (pw > cursor) break;
+    cursor -= pw;
+    const auto pv = p->ValWords(), px = p->XzWords();
+    CopyDualPlaneBitRange(dst_v, dst_x, cursor, pv.data(), px.data(),
+                          static_cast<uint32_t>(pv.size()), 0u, pw);
+  }
+}
+
+[[nodiscard]] std::pair<uint64_t, uint64_t> PackPartsU64(
+    std::span<const Logic4* const> parts) noexcept {
+  uint64_t acc_v = 0u, acc_x = 0u;
+  for (const Logic4* p : parts) {
+    if (p == nullptr) continue;
+    const uint32_t pw = p->Width();
+    uint64_t pv = static_cast<uint64_t>(p->ValWord(0u));
+    uint64_t px = static_cast<uint64_t>(p->XzWord(0u));
+    if (pw > 32u) {
+      pv |= static_cast<uint64_t>(p->ValWord(1u)) << 32u;
+      px |= static_cast<uint64_t>(p->XzWord(1u)) << 32u;
+    }
+    acc_v = (pw >= 64u) ? pv : ((acc_v << pw) | pv);
+    acc_x = (pw >= 64u) ? px : ((acc_x << pw) | px);
+  }
+  return {acc_v, acc_x};
+}
+
 }  // namespace
 
 Logic4 ExtractClippedSlice(const Logic4& base, int64_t lsb, uint32_t width, int64_t clip_lo,
@@ -253,6 +284,78 @@ Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, ui
   dst_v[out_wc - 1u] &= top;
   dst_x[out_wc - 1u] &= top;
   return Logic4::FromPlanesSpan(out_w, current.IsSigned(), {dst_v, out_wc}, {dst_x, out_wc});
+}
+
+Logic4 ConcatLogic4(std::span<const Logic4* const> parts, uint32_t total_bits) {
+  if (total_bits == 0u) return Logic4::Zero(1u, false);
+  if (total_bits <= 64u) {
+    const auto [acc_v, acc_x] = PackPartsU64(parts);
+    return (total_bits <= 32u)
+               ? Logic4::FromWordPair(total_bits, false, static_cast<uint32_t>(acc_v),
+                                      static_cast<uint32_t>(acc_x))
+               : Logic4::FromWordPair64(total_bits, acc_v, acc_x, false);
+  }
+  const size_t out_wc = WordCount(total_bits);
+  std::array<uint32_t, kInlineScratchWords> inline_v{}, inline_x{};
+  std::vector<uint32_t> heap_v, heap_x;
+  uint32_t* dst_v = (out_wc > kInlineScratchWords) ? (heap_v.assign(out_wc, 0u), heap_v.data())
+                                                   : inline_v.data();
+  uint32_t* dst_x = (out_wc > kInlineScratchWords) ? (heap_x.assign(out_wc, 0u), heap_x.data())
+                                                   : inline_x.data();
+  BlitPartsIntoPlanes(dst_v, dst_x, parts, total_bits);
+  const uint32_t top = TopWordMask(total_bits);
+  dst_v[out_wc - 1u] &= top;
+  dst_x[out_wc - 1u] &= top;
+  return Logic4::FromPlanesSpan(total_bits, false, {dst_v, out_wc}, {dst_x, out_wc});
+}
+
+Logic4 ReplicateLogic4(std::span<const Logic4* const> parts, uint32_t unit_bits,
+                       uint32_t rep_count) {
+  if (rep_count == 0u || unit_bits == 0u) return Logic4::Zero(1u, false);
+  if (rep_count == 1u) return ConcatLogic4(parts, unit_bits);
+  const auto total_bits =
+      static_cast<uint32_t>(static_cast<uint64_t>(unit_bits) * static_cast<uint64_t>(rep_count));
+  if (unit_bits == 1u) {
+    Bit4 bit = Bit4::kZero;
+    for (const Logic4* p : parts) {
+      if (p != nullptr && p->Width() > 0u) {
+        bit = p->Bit(0u);
+        break;
+      }
+    }
+    return FillBits(total_bits, bit, false);
+  }
+  if (total_bits <= 64u) {
+    auto [acc_v, acc_x] = PackPartsU64(parts);
+    for (uint32_t filled = unit_bits; filled < total_bits;) {
+      acc_v |= (acc_v << filled);
+      acc_x |= (acc_x << filled);
+      if (filled >= total_bits - filled) break;
+      filled *= 2u;
+    }
+    return (total_bits <= 32u)
+               ? Logic4::FromWordPair(total_bits, false, static_cast<uint32_t>(acc_v),
+                                      static_cast<uint32_t>(acc_x))
+               : Logic4::FromWordPair64(total_bits, acc_v, acc_x, false);
+  }
+  const size_t out_wc = WordCount(total_bits);
+  std::array<uint32_t, kInlineScratchWords> inline_v{}, inline_x{};
+  std::vector<uint32_t> heap_v, heap_x;
+  uint32_t* dst_v = (out_wc > kInlineScratchWords) ? (heap_v.assign(out_wc, 0u), heap_v.data())
+                                                   : inline_v.data();
+  uint32_t* dst_x = (out_wc > kInlineScratchWords) ? (heap_x.assign(out_wc, 0u), heap_x.data())
+                                                   : inline_x.data();
+  BlitPartsIntoPlanes(dst_v, dst_x, parts, unit_bits);
+  const auto wc_u32 = static_cast<uint32_t>(out_wc);
+  for (uint32_t filled = unit_bits; filled < total_bits;) {
+    const uint32_t chunk = std::min(filled, total_bits - filled);
+    CopyDualPlaneBitRange(dst_v, dst_x, filled, dst_v, dst_x, wc_u32, 0u, chunk);
+    filled += chunk;
+  }
+  const uint32_t top = TopWordMask(total_bits);
+  dst_v[out_wc - 1u] &= top;
+  dst_x[out_wc - 1u] &= top;
+  return Logic4::FromPlanesSpan(total_bits, false, {dst_v, out_wc}, {dst_x, out_wc});
 }
 
 }  // namespace svpp::sim::detail

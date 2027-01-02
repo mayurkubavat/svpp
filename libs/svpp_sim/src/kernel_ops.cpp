@@ -4,7 +4,10 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <limits>
 #include <vector>
 
@@ -39,24 +42,30 @@ Bit4 EvalTriBufBit(Bit4 d, Bit4 en, bool invert_data, bool invert_en) noexcept {
 }
 
 Logic4 FillBits(uint32_t width, Bit4 bit, bool is_signed) {
-  const uint32_t w = width == 0 ? 1u : width;
-  if (bit == Bit4::kZero)
-    return Logic4::Zero(w, is_signed);
-  if (bit == Bit4::kX)
-    return Logic4::AllX(w, is_signed);
-  if (bit == Bit4::kZ)
-    return Logic4::AllZ(w, is_signed);
-  Logic4 out(w, is_signed);
-  for (uint32_t i = 0; i < w; ++i) {
-    out.SetBit(i, Bit4::kOne);
+  const uint32_t w = width == 0u ? 1u : width;
+  if (bit == Bit4::kZero) return Logic4::Zero(w, is_signed);
+  if (bit == Bit4::kX) return Logic4::AllX(w, is_signed);
+  if (bit == Bit4::kZ) return Logic4::AllZ(w, is_signed);
+  if (w <= 32u) return Logic4::FromWordPair(w, is_signed, TopWordMask(w), 0u);
+  if (w <= 64u) {
+    const uint64_t mask = (w == 64u) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1u);
+    return Logic4::FromWordPair64(w, mask, 0u, is_signed);
   }
-  return out;
+  const size_t wc = WordCount(w);
+  constexpr size_t kInlineWords = 16u;
+  if (wc <= kInlineWords) {
+    std::array<uint32_t, kInlineWords> ones;
+    std::fill_n(ones.data(), wc, 0xFFFF'FFFFu);
+    return Logic4::FromPlanesSpan(w, is_signed, {ones.data(), wc}, {});
+  }
+  std::vector<uint32_t> ones(wc, 0xFFFF'FFFFu);
+  return Logic4::FromPlanesSpan(w, is_signed, ones, {});
 }
 
 Logic4 Bit1(Bit4 b) {
-  Logic4 out(1, false);
-  out.SetBit(0, b);
-  return out;
+  const uint32_t v = (b == Bit4::kOne || b == Bit4::kZ) ? 1u : 0u;
+  const uint32_t x = (b == Bit4::kX || b == Bit4::kZ) ? 1u : 0u;
+  return Logic4::FromWordPair(1u, false, v, x);
 }
 
 Logic4 Bool1(bool v) {
@@ -70,31 +79,30 @@ std::optional<int> CompareLogic4(const Logic4& a, const Logic4& b, bool as_signe
     return std::nullopt;
   }
   const uint32_t w = std::max(a.Width(), b.Width());
-  const Logic4 sa = a.Resize(w, as_signed && a.IsSigned());
-  const Logic4 sb = b.Resize(w, as_signed && b.IsSigned());
-
+  Logic4 sa_buf;
+  Logic4 sb_buf;
+  const Logic4& sa = AlignRef(a, w, as_signed && a.IsSigned(), sa_buf);
+  const Logic4& sb = AlignRef(b, w, as_signed && b.IsSigned(), sb_buf);
+  const auto av = sa.ValWords();
+  const auto bv = sb.ValWords();
+  const size_t wc = av.size();
   if (as_signed) {
-    const bool neg_a = sa.Bit(w - 1) == Bit4::kOne;
-    const bool neg_b = sb.Bit(w - 1) == Bit4::kOne;
+    const uint32_t sbit = (w - 1u) & 31u;
+    const bool neg_a = ((av[wc - 1u] >> sbit) & 1u) != 0u;
+    const bool neg_b = ((bv[wc - 1u] >> sbit) & 1u) != 0u;
     if (neg_a != neg_b) {
       return neg_a ? -1 : 1;
     }
   }
-  for (uint32_t i = w; i-- > 0;) {
-    const Bit4 ba = sa.Bit(i);
-    const Bit4 bb = sb.Bit(i);
-    if (ba != bb) {
-      return (ba == Bit4::kOne) ? 1 : -1;
+  for (size_t i = wc; i-- > 0u;) {
+    if (av[i] != bv[i]) {
+      return (av[i] > bv[i]) ? 1 : -1;
     }
   }
   return 0;
 }
 
 namespace {
-
-const Logic4& AlignRef(const Logic4& v, uint32_t w, bool sg, Logic4& buf) {
-  return (v.Width() == w && v.IsSigned() == sg) ? v : (buf = v.Resize(w, sg));
-}
 
 std::string TrimLeadingZeros(std::string s, bool trim) {
   if (!trim) {
@@ -115,24 +123,16 @@ Logic4 EvalLogicalEq(const Logic4& a, const Logic4& b, bool negate) {
   Logic4 sa_buf, sb_buf;
   const Logic4& sa = AlignRef(a, w, both_signed, sa_buf);
   const Logic4& sb = AlignRef(b, w, both_signed, sb_buf);
-  bool saw_unknown = false;
-  for (uint32_t i = 0; i < w; ++i) {
-    const Bit4 ba = sa.Bit(i);
-    const Bit4 bb = sb.Bit(i);
-    const bool ka = (ba == Bit4::kZero || ba == Bit4::kOne);
-    const bool kb = (bb == Bit4::kZero || bb == Bit4::kOne);
-    if (ka && kb) {
-      if (ba != bb) {
-        return Bool1(negate);
-      }
-    } else {
-      saw_unknown = true;
+  const auto av = sa.ValWords(), ax = sa.XzWords();
+  const auto bv = sb.ValWords(), bx = sb.XzWords();
+  uint32_t unk = 0u;
+  for (size_t i = 0u; i < av.size(); ++i) {
+    if (((av[i] ^ bv[i]) & ~ax[i] & ~bx[i]) != 0u) {
+      return Bool1(negate);
     }
+    unk |= ax[i] | bx[i];
   }
-  if (saw_unknown) {
-    return Bit1(Bit4::kX);
-  }
-  return Bool1(!negate);
+  return (unk != 0u) ? Bit1(Bit4::kX) : Bool1(!negate);
 }
 
 Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate) {
@@ -141,8 +141,10 @@ Logic4 EvalCaseEq(const Logic4& a, const Logic4& b, bool negate) {
   Logic4 sa_buf, sb_buf;
   const Logic4& sa = AlignRef(a, w, both_signed, sa_buf);
   const Logic4& sb = AlignRef(b, w, both_signed, sb_buf);
-  for (uint32_t i = 0; i < w; ++i) {
-    if (sa.Bit(i) != sb.Bit(i)) {
+  const auto av = sa.ValWords(), ax = sa.XzWords();
+  const auto bv = sb.ValWords(), bx = sb.XzWords();
+  for (size_t i = 0u; i < av.size(); ++i) {
+    if (av[i] != bv[i] || ax[i] != bx[i]) {
       return Bool1(negate);
     }
   }
@@ -157,13 +159,11 @@ Logic4 EvalCaseZEq(const Logic4& a, const Logic4& b) {
   Logic4 sa_buf, sb_buf;
   const Logic4& sa = AlignRef(a, w, both_signed, sa_buf);
   const Logic4& sb = AlignRef(b, w, both_signed, sb_buf);
-  for (uint32_t i = 0; i < w; ++i) {
-    const Bit4 ba = sa.Bit(i);
-    const Bit4 bb = sb.Bit(i);
-    if (ba == Bit4::kZ || bb == Bit4::kZ) {
-      continue;
-    }
-    if (ba != bb) {
+  const auto av = sa.ValWords(), ax = sa.XzWords();
+  const auto bv = sb.ValWords(), bx = sb.XzWords();
+  for (size_t i = 0u; i < av.size(); ++i) {
+    const uint32_t z_wc = (av[i] & ax[i]) | (bv[i] & bx[i]);
+    if ((((av[i] ^ bv[i]) | (ax[i] ^ bx[i])) & ~z_wc) != 0u) {
       return Bool1(false);
     }
   }
@@ -177,13 +177,11 @@ Logic4 EvalCaseXEq(const Logic4& a, const Logic4& b) {
   Logic4 sa_buf, sb_buf;
   const Logic4& sa = AlignRef(a, w, both_signed, sa_buf);
   const Logic4& sb = AlignRef(b, w, both_signed, sb_buf);
-  for (uint32_t i = 0; i < w; ++i) {
-    const Bit4 ba = sa.Bit(i);
-    const Bit4 bb = sb.Bit(i);
-    if (ba == Bit4::kX || ba == Bit4::kZ || bb == Bit4::kX || bb == Bit4::kZ) {
-      continue;
-    }
-    if (ba != bb) {
+  const auto av = sa.ValWords(), ax = sa.XzWords();
+  const auto bv = sb.ValWords(), bx = sb.XzWords();
+  for (size_t i = 0u; i < av.size(); ++i) {
+    const uint32_t known_both = ~(ax[i] | bx[i]);
+    if (((av[i] ^ bv[i]) & known_both) != 0u) {
       return Bool1(false);
     }
   }
@@ -196,23 +194,17 @@ Logic4 EvalWildEq(const Logic4& a, const Logic4& b, bool negate) {
   Logic4 sa_buf, sb_buf;
   const Logic4& sa = AlignRef(a, w, both_signed, sa_buf);
   const Logic4& sb = AlignRef(b, w, both_signed, sb_buf);
-  bool saw_unknown = false;
-  for (uint32_t i = 0; i < w; ++i) {
-    const Bit4 bb = sb.Bit(i);
-    if (bb == Bit4::kX || bb == Bit4::kZ) {
-      continue;  // RHS X/Z is wildcard don't-care (IEEE 1800 §11.4.6).
-    }
-    const Bit4 ba = sa.Bit(i);
-    if (ba == Bit4::kX || ba == Bit4::kZ) {
-      saw_unknown = true;
-    } else if (ba != bb) {
+  const auto av = sa.ValWords(), ax = sa.XzWords();
+  const auto bv = sb.ValWords(), bx = sb.XzWords();
+  uint32_t unk = 0u;
+  for (size_t i = 0u; i < av.size(); ++i) {
+    const uint32_t active = ~bx[i];  // RHS X/Z is wildcard don't-care (IEEE 1800 §11.4.6).
+    if (((av[i] ^ bv[i]) & active & ~ax[i]) != 0u) {
       return Bool1(negate);
     }
+    unk |= ax[i] & active;
   }
-  if (saw_unknown) {
-    return Bit1(Bit4::kX);
-  }
-  return Bool1(!negate);
+  return (unk != 0u) ? Bit1(Bit4::kX) : Bool1(!negate);
 }
 
 Logic4 EvalInsideInclusiveRangeLogic4(const Logic4& lhs, const Logic4& lo, const Logic4& hi) {
@@ -255,8 +247,13 @@ bool IsKnownOne(const Logic4& v) noexcept {
 }
 
 bool IsKnownAllOnes(const Logic4& v) noexcept {
-  for (uint32_t i = 0u; i < v.Width(); ++i) {
-    if (v.Bit(i) != Bit4::kOne) {
+  const auto vw = v.ValWords();
+  const auto xw = v.XzWords();
+  const size_t wc = vw.size();
+  const uint32_t top = TopWordMask(v.Width());
+  for (size_t i = 0u; i < wc; ++i) {
+    const uint32_t m = (i + 1u == wc) ? top : 0xFFFF'FFFFu;
+    if ((vw[i] & m) != m || (xw[i] & m) != 0u) {
       return false;
     }
   }
@@ -281,12 +278,14 @@ std::optional<uint64_t> TrySmallU64(const Logic4& v) noexcept {
 }
 
 bool UnsignedGte(const Logic4& a, const Logic4& b) noexcept {
-  const uint32_t w = std::max(a.Width(), b.Width());
-  for (uint32_t i = w; i-- > 0u;) {
-    const Bit4 ba = (i < a.Width()) ? a.Bit(i) : Bit4::kZero;
-    const Bit4 bb = (i < b.Width()) ? b.Bit(i) : Bit4::kZero;
-    if (ba != bb) {
-      return ba == Bit4::kOne;
+  const auto av = a.ValWords();
+  const auto bv = b.ValWords();
+  const size_t wc = std::max(av.size(), bv.size());
+  for (size_t i = wc; i-- > 0u;) {
+    const uint32_t wa = (i < av.size()) ? av[i] : 0u;
+    const uint32_t wb = (i < bv.size()) ? bv[i] : 0u;
+    if (wa != wb) {
+      return wa > wb;
     }
   }
   return true;
@@ -352,13 +351,51 @@ Logic4 EvalShift(const Logic4& lhs, const Logic4& rhs, ir::IrBinaryOp op) {
   if (op == ir::IrBinaryOp::kShr || !lhs.IsSigned()) {
     return lhs.Shr(sh);
   }
-  // Arithmetic right shift (`>>>`) on signed operand: fill MSBs with sign bit.
+  // Arithmetic right shift (`>>>`) on signed operand: word-parallel sign-bit fill.
   Logic4 out = lhs.Shr(sh);
-  const Bit4 sign = lhs.Bit(w - 1);
-  for (uint32_t i = w - sh; i < w; ++i) {
-    out.SetBit(i, sign);
+  const Bit4 sign = lhs.Bit(w - 1u);
+  if (sh == 0u || sign == Bit4::kZero) {
+    return out;
   }
-  return out;
+  const uint32_t fill_v = (sign == Bit4::kOne || sign == Bit4::kZ) ? 0xFFFF'FFFFu : 0u;
+  const uint32_t fill_x = (sign == Bit4::kX || sign == Bit4::kZ) ? 0xFFFF'FFFFu : 0u;
+  const uint32_t start = w - sh;
+  const uint32_t top = TopWordMask(w);
+  const size_t wc = WordCount(w);
+  if (wc == 1u) {
+    const uint32_t hi_m = (~((uint32_t{1} << start) - 1u)) & top;
+    return Logic4::FromWordPair(w, true, (out.ValWord(0u) & ~hi_m) | (fill_v & hi_m),
+                                (out.XzWord(0u) & ~hi_m) | (fill_x & hi_m));
+  }
+  auto apply_fill = [&](uint32_t* dv, uint32_t* dx) {
+    std::memcpy(dv, out.ValWords().data(), wc * sizeof(uint32_t));
+    std::memcpy(dx, out.XzWords().data(), wc * sizeof(uint32_t));
+    size_t wi = static_cast<size_t>(start >> 5u);
+    const uint32_t fb = start & 31u;
+    if (fb != 0u) {
+      const uint32_t hi_m = ~((uint32_t{1} << fb) - 1u);
+      dv[wi] = (dv[wi] & ~hi_m) | (fill_v & hi_m);
+      dx[wi] = (dx[wi] & ~hi_m) | (fill_x & hi_m);
+      ++wi;
+    }
+    for (; wi < wc; ++wi) {
+      dv[wi] = fill_v;
+      dx[wi] = fill_x;
+    }
+    dv[wc - 1u] &= top;
+    dx[wc - 1u] &= top;
+  };
+  constexpr size_t kInlineWords = 16u;
+  if (wc <= kInlineWords) {
+    std::array<uint32_t, kInlineWords> dv{};
+    std::array<uint32_t, kInlineWords> dx{};
+    apply_fill(dv.data(), dx.data());
+    return Logic4::FromPlanesSpan(w, true, {dv.data(), wc}, {dx.data(), wc});
+  }
+  std::vector<uint32_t> dv(wc);
+  std::vector<uint32_t> dx(wc);
+  apply_fill(dv.data(), dx.data());
+  return Logic4::FromPlanesSpan(w, true, dv, dx);
 }
 
 Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v) {
@@ -382,43 +419,42 @@ Logic4 EvalUnary(ir::IrUnaryOp op, const Logic4& v) {
     }
     case ir::IrUnaryOp::kRedAnd:
     case ir::IrUnaryOp::kRedNand: {
-      bool saw_x = false;
-      for (uint32_t i = 0; i < v.Width(); ++i) {
-        const Bit4 b = v.Bit(i);
-        if (b == Bit4::kZero)
-          return Bool1(op == ir::IrUnaryOp::kRedNand);
-        if (b != Bit4::kOne)
-          saw_x = true;
+      const auto vw = v.ValWords(), xw = v.XzWords();
+      const size_t wc = vw.size();
+      const uint32_t top = TopWordMask(v.Width());
+      uint32_t unk = 0u;
+      for (size_t i = 0u; i < wc; ++i) {
+        const uint32_t m = (i + 1u == wc) ? top : 0xFFFF'FFFFu;
+        if ((~vw[i] & ~xw[i] & m) != 0u) return Bool1(op == ir::IrUnaryOp::kRedNand);
+        unk |= (xw[i] & m);
       }
-      if (saw_x)
-        return Bit1(Bit4::kX);
-      return Bool1(op == ir::IrUnaryOp::kRedAnd);
+      return (unk != 0u) ? Bit1(Bit4::kX) : Bool1(op == ir::IrUnaryOp::kRedAnd);
     }
     case ir::IrUnaryOp::kRedOr:
     case ir::IrUnaryOp::kRedNor: {
-      bool saw_x = false;
-      for (uint32_t i = 0; i < v.Width(); ++i) {
-        const Bit4 b = v.Bit(i);
-        if (b == Bit4::kOne)
-          return Bool1(op == ir::IrUnaryOp::kRedOr);
-        if (b != Bit4::kZero)
-          saw_x = true;
+      const auto vw = v.ValWords(), xw = v.XzWords();
+      const size_t wc = vw.size();
+      const uint32_t top = TopWordMask(v.Width());
+      uint32_t unk = 0u;
+      for (size_t i = 0u; i < wc; ++i) {
+        const uint32_t m = (i + 1u == wc) ? top : 0xFFFF'FFFFu;
+        if ((vw[i] & ~xw[i] & m) != 0u) return Bool1(op == ir::IrUnaryOp::kRedOr);
+        unk |= (xw[i] & m);
       }
-      if (saw_x)
-        return Bit1(Bit4::kX);
-      return Bool1(op == ir::IrUnaryOp::kRedNor);
+      return (unk != 0u) ? Bit1(Bit4::kX) : Bool1(op == ir::IrUnaryOp::kRedNor);
     }
     case ir::IrUnaryOp::kRedXor:
     case ir::IrUnaryOp::kRedXnor: {
-      uint32_t ones = 0;
-      for (uint32_t i = 0; i < v.Width(); ++i) {
-        const Bit4 b = v.Bit(i);
-        if (b == Bit4::kX || b == Bit4::kZ)
-          return Bit1(Bit4::kX);
-        if (b == Bit4::kOne)
-          ++ones;
+      const auto vw = v.ValWords(), xw = v.XzWords();
+      const size_t wc = vw.size();
+      const uint32_t top = TopWordMask(v.Width());
+      uint32_t parity = 0u;
+      for (size_t i = 0u; i < wc; ++i) {
+        const uint32_t m = (i + 1u == wc) ? top : 0xFFFF'FFFFu;
+        if ((xw[i] & m) != 0u) return Bit1(Bit4::kX);
+        parity ^= (vw[i] & m);
       }
-      const bool odd = (ones & 1u) != 0u;
+      const bool odd = (static_cast<uint32_t>(std::popcount(parity)) & 1u) != 0u;
       return Bool1(op == ir::IrUnaryOp::kRedXor ? odd : !odd);
     }
     case ir::IrUnaryOp::kPostInc:
@@ -724,31 +760,11 @@ Bit4 MergeTMergeBit(Bit4 a, Bit4 b) noexcept {
 }
 
 Logic4 MergeTMergeLogic4(const Logic4& a, const Logic4& b) {
-  const uint32_t w = std::max(a.Width(), b.Width());
-  const bool sg = a.IsSigned() && b.IsSigned();
-  const Logic4 sa = (a.Width() == w && a.IsSigned() == sg) ? a : a.Resize(w, sg);
-  const Logic4 sb = (b.Width() == w && b.IsSigned() == sg) ? b : b.Resize(w, sg);
-  Logic4 out(w, sg);
-  for (uint32_t i = 0; i < w; ++i) {
-    out.SetBit(i, MergeTMergeBit(sa.Bit(i), sb.Bit(i)));
-  }
-  return out;
+  return Logic4::TMerge(a, b);
 }
 
 bool MatchesKnownBits(const Logic4& pat, int64_t val) noexcept {
-  const uint32_t w = pat.Width();
-  const auto uval = static_cast<uint64_t>(val);
-  for (uint32_t i = 0; i < w; ++i) {
-    const Bit4 pb = pat.Bit(i);
-    if (pb == Bit4::kX || pb == Bit4::kZ) {
-      continue;
-    }
-    const bool vbit = (i < 64u) ? (((uval >> i) & 1ULL) != 0ULL) : (pat.IsSigned() && val < 0);
-    if ((pb == Bit4::kOne) != vbit) {
-      return false;
-    }
-  }
-  return true;
+  return pat.MatchesKnownBits(val);
 }
 
 Logic4 EvalTolRangeLogic4(const Logic4& lhs, const Logic4& val, const Logic4& tol, bool is_pct) {

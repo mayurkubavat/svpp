@@ -36,7 +36,7 @@ std::string_view PureQualifierName(ir::IrBranchQualifier q) noexcept {
   return "";
 }
 
-void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4& rhs,
+void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, Logic4 rhs,
                           bool non_blocking) {
   std::visit(
       [&](const auto& target) {
@@ -46,7 +46,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           const ir::SimSignal& meta = ctx.design.signals[rs.Index()];
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
-          Logic4 write_rhs = rhs;
+          Logic4 write_rhs = std::move(rhs);
           if (target.slice.has_value()) {
             const ResolvedBitSlice r =
                 ResolveBitSliceChain(*target.slice, meta.width,
@@ -59,8 +59,8 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
               return;
             }
             if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
-              write_rhs = ExtractSlice(rhs.Resize(r.width, false), cl->src_bit_offset,
-                                       cl->write_width, false);
+              write_rhs = ExtractSlice(AlignOwned(std::move(write_rhs), r.width, false),
+                                       cl->src_bit_offset, cl->write_width, false);
             }
             slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
             slice_w = cl->write_width;
@@ -109,7 +109,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
           }
           std::optional<int64_t> slice_lsb;
           uint32_t slice_w = 0;
-          Logic4 write_rhs = rhs;
+          Logic4 write_rhs = std::move(rhs);
           if (arr_lval.slice.has_value()) {
             const ResolvedBitSlice r =
                 ResolveBitSliceChain(*arr_lval.slice, arr.elem_width,
@@ -122,8 +122,8 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
               return;
             }
             if (cl->src_bit_offset > 0u || cl->write_width < r.width) {
-              write_rhs = ExtractSlice(rhs.Resize(r.width, false), cl->src_bit_offset,
-                                       cl->write_width, false);
+              write_rhs = ExtractSlice(AlignOwned(std::move(write_rhs), r.width, false),
+                                       cl->src_bit_offset, cl->write_width, false);
             }
             slice_lsb = static_cast<int64_t>(cl->dst_bit_offset);
             slice_w = cl->write_width;
@@ -166,7 +166,7 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             return;
           }
           if (!target.slice.has_value()) {
-            Logic4 v = ResizeForPureAssign(rhs, target.width, target.is_signed);
+            Logic4 v = ResizeForPureAssign(std::move(rhs), target.width, target.is_signed);
             if (!target.four_state) {
               v = v.ToTwoState();
             }
@@ -186,12 +186,12 @@ void StagePureLvalueWrite(PureEvalCtx& ctx, const ir::IrLvalue& lv, const Logic4
             }
           }
         } else if constexpr (std::is_same_v<T, ir::ConcatLval>) {
-          const Logic4 sized = rhs.Resize(lv.width, false);
+          const Logic4 sized = AlignOwned(std::move(rhs), lv.width, false);
           uint32_t cursor = lv.width;
           for (const ir::IrLvalue& part : target.parts) {
             cursor -= part.width;
-            const Logic4 slice = ExtractSlice(sized, cursor, part.width, part.is_signed);
-            StagePureLvalueWrite(ctx, part, slice, non_blocking);
+            Logic4 slice = ExtractSlice(sized, cursor, part.width, part.is_signed);
+            StagePureLvalueWrite(ctx, part, std::move(slice), non_blocking);
           }
         }
       },
@@ -228,8 +228,8 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
             }
           }
         } else if constexpr (std::is_same_v<T, ir::AssignIrStmt>) {
-          const Logic4 rhs = EvalPureExpr(ctx, *node.rhs, node.lhs.width);
-          StagePureLvalueWrite(ctx, node.lhs, rhs, node.non_blocking);
+          Logic4 rhs = EvalPureExpr(ctx, *node.rhs, node.lhs.width);
+          StagePureLvalueWrite(ctx, node.lhs, std::move(rhs), node.non_blocking);
         } else if constexpr (std::is_same_v<T, ir::IfIrStmt>) {
           const Logic4 c = EvalPureExpr(ctx, *node.cond);
           const bool taken = c.IsTrue();
@@ -328,12 +328,13 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
               }
             }
           }
-          const Logic4 sel_raw = (node.kind == ir::IrCaseKind::kCaseInside)
-                                     ? EvalPureExpr(ctx, *node.selector)
-                                     : EvalPureExpr(ctx, *node.selector, ctx_w, all_signed);
+          Logic4 sel_raw = (node.kind == ir::IrCaseKind::kCaseInside)
+                               ? EvalPureExpr(ctx, *node.selector)
+                               : EvalPureExpr(ctx, *node.selector, ctx_w, all_signed);
+          const uint32_t sel_w = std::max(ctx_w, sel_raw.Width());
           const Logic4 sel_cmp = (node.kind == ir::IrCaseKind::kCaseInside)
                                      ? sel_raw
-                                     : sel_raw.Resize(std::max(ctx_w, sel_raw.Width()), all_signed);
+                                     : AlignOwned(std::move(sel_raw), sel_w, all_signed);
 
           const bool check_qual =
               (node.qualifier != ir::IrBranchQualifier::kNone && !ctx.in_pure_func);
@@ -392,7 +393,8 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
                 }
               } else {
                 Logic4 pv = EvalPureExpr(ctx, *pat, ctx_w, all_signed);
-                pv = pv.Resize(std::max(ctx_w, pv.Width()), all_signed);
+                const uint32_t pw = std::max(ctx_w, pv.Width());
+                pv = AlignOwned(std::move(pv), pw, all_signed);
                 if (node.kind == ir::IrCaseKind::kCase) {
                   eq = EvalCaseEq(sel_cmp, pv, false).IsTrue();
                 } else if (node.kind == ir::IrCaseKind::kCasez) {
@@ -537,7 +539,7 @@ void EvalPureStmt(PureEvalCtx& ctx, const ir::IrStmt& stmt) {
           if (node.value != nullptr && ctx.locals != nullptr &&
               ctx.return_slot < ctx.locals->size()) {
             Logic4 rv = EvalPureExpr(ctx, *node.value, ctx.return_width);
-            rv = rv.Resize(ctx.return_width, ctx.return_signed);
+            rv = AlignOwned(std::move(rv), ctx.return_width, ctx.return_signed);
             if (!ctx.return_4s) {
               rv = rv.ToTwoState();
             }
@@ -568,7 +570,7 @@ void EvalPureProcessIntoLog(PureEvalCtx& ctx, const ir::SimProcess& proc) {
           .value = std::move(val),
       });
     } else if (spec.direct_target.has_value()) {
-      StagePureLvalueWrite(ctx, *spec.direct_target, val, false);
+      StagePureLvalueWrite(ctx, *spec.direct_target, std::move(val), false);
     }
     return;
   }

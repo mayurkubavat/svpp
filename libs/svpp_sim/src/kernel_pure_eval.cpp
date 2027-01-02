@@ -12,9 +12,12 @@
 #include <fmt/format.h>
 
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -24,6 +27,10 @@ namespace svpp::sim::detail {
 
 Logic4 ResizeForPureAssign(const Logic4& rhs, uint32_t target_w, bool target_signed) {
   return rhs.ResizeForAssign(target_w, target_signed);
+}
+
+Logic4 ResizeForPureAssign(Logic4&& rhs, uint32_t target_w, bool target_signed) {
+  return std::move(rhs).ResizeForAssign(target_w, target_signed);
 }
 
 PureTypeInfo InferPureTypeInfo(const PureEvalCtx& ctx, const ir::IrExpr& expr) noexcept {
@@ -160,12 +167,11 @@ std::optional<uint32_t> EvalPureArrayIndex(PureEvalCtx& ctx, const ir::SimArray&
   }
   uint32_t linear = 0;
   for (size_t d = 0; d < arr.dims.size(); ++d) {
-    const Logic4 iv = EvalPureExpr(ctx, *idx_exprs[d]);
-    if (!iv.IsKnown()) {
+    const auto idx_i64 = EvalPureKnownI64(ctx, *idx_exprs[d]);
+    if (!idx_i64.has_value()) {
       return std::nullopt;
     }
-    const auto idx_i64 = static_cast<int64_t>(iv.Resize(64, iv.IsSigned()).ToU64().value_or(0));
-    const auto norm = arr.NormalizeIndex(d, idx_i64);
+    const auto norm = arr.NormalizeIndex(d, *idx_i64);
     if (!norm.has_value()) {
       return std::nullopt;
     }
@@ -257,9 +263,9 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             const PureTypeInfo oi = InferPureTypeInfo(ctx, *node.operand);
             const uint32_t w = std::max(ctx_width.value_or(0u), oi.width);
             const bool sg = ctx_signed.value_or(oi.is_signed);
-            const Logic4 op = EvalPureExpr(ctx, *node.operand, w, sg);
+            Logic4 op = EvalPureExpr(ctx, *node.operand, w, sg);
             const uint32_t eff_w = std::max(w, op.Width());
-            return EvalUnary(node.op, op.Resize(eff_w, sg));
+            return EvalUnary(node.op, AlignOwned(std::move(op), eff_w, sg));
           }
           return EvalUnary(node.op, EvalPureExpr(ctx, *node.operand));
         } else if constexpr (std::is_same_v<T, ir::BinaryIrExpr>) {
@@ -294,10 +300,10 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             const PureTypeInfo li = InferPureTypeInfo(ctx, *node.lhs);
             const uint32_t w = std::max(ctx_width.value_or(0u), li.width);
             const bool sg = ctx_signed.value_or(li.is_signed);
-            const Logic4 l = EvalPureExpr(ctx, *node.lhs, w, sg);
+            Logic4 l = EvalPureExpr(ctx, *node.lhs, w, sg);
             const Logic4 r = EvalPureExpr(ctx, *node.rhs);
             const uint32_t eff_w = std::max(w, l.Width());
-            return EvalBinary(node.op, l.Resize(eff_w, sg), r);
+            return EvalBinary(node.op, AlignOwned(std::move(l), eff_w, sg), r);
           }
           const PureTypeInfo li = InferPureTypeInfo(ctx, *node.lhs);
           const PureTypeInfo ri = InferPureTypeInfo(ctx, *node.rhs);
@@ -305,12 +311,10 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
                                     : std::max({ctx_width.value_or(0u), li.width, ri.width});
           const bool sg = is_cmp ? (li.is_signed && ri.is_signed)
                                  : ctx_signed.value_or(li.is_signed && ri.is_signed);
-          const Logic4 l = EvalPureExpr(ctx, *node.lhs, w, sg);
-          const Logic4 r = EvalPureExpr(ctx, *node.rhs, w, sg);
-          if (l.Width() == w && l.IsSigned() == sg && r.Width() == w && r.IsSigned() == sg) {
-            return EvalBinary(node.op, l, r);
-          }
-          return EvalBinary(node.op, l.Resize(w, sg), r.Resize(w, sg));
+          Logic4 l = EvalPureExpr(ctx, *node.lhs, w, sg);
+          Logic4 r = EvalPureExpr(ctx, *node.rhs, w, sg);
+          return EvalBinary(node.op, AlignOwned(std::move(l), w, sg),
+                            AlignOwned(std::move(r), w, sg));
         } else if constexpr (std::is_same_v<T, ir::TernaryIrExpr>) {
           const Logic4 c = EvalPureExpr(ctx, *node.cond);
           const PureTypeInfo ti = InferPureTypeInfo(ctx, *node.then_expr);
@@ -324,27 +328,20 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
                   .scope = ctx.scope, .ir_node = &expr, .arm_index = cond_true ? 0u : 1u});
               StagePureConditionDecision(ctx, node.cond.get(), cond_true);
             }
-            const Logic4 res =
-                EvalPureExpr(ctx, cond_true ? *node.then_expr : *node.else_expr, w, sg);
+            Logic4 res = EvalPureExpr(ctx, cond_true ? *node.then_expr : *node.else_expr, w, sg);
             const uint32_t eff_w = std::max(w, res.Width());
-            return (res.Width() == eff_w && res.IsSigned() == sg) ? res : res.Resize(eff_w, sg);
+            return AlignOwned(std::move(res), eff_w, sg);
           }
-          const Logic4 tv = EvalPureExpr(ctx, *node.then_expr, w, sg);
-          const Logic4 ev = EvalPureExpr(ctx, *node.else_expr, w, sg);
+          Logic4 tv = EvalPureExpr(ctx, *node.then_expr, w, sg);
+          Logic4 ev = EvalPureExpr(ctx, *node.else_expr, w, sg);
           const uint32_t eff_w = std::max({w, tv.Width(), ev.Width()});
           if (ctx.xprop_mode == XPropMode::kXMerge) {
             ++ctx.log.xprop_merges;
             return Logic4::AllX(eff_w, sg);
           }
-          const Logic4 st = tv.Resize(eff_w, sg);
-          const Logic4 se = ev.Resize(eff_w, sg);
-          Logic4 out(eff_w, sg);
-          for (uint32_t b = 0; b < eff_w; ++b) {
-            const Bit4 bt = st.Bit(b);
-            const Bit4 be = se.Bit(b);
-            out.SetBit(b, (bt == be && (bt == Bit4::kZero || bt == Bit4::kOne)) ? bt : Bit4::kX);
-          }
-          return out;
+          const Logic4 st = AlignOwned(std::move(tv), eff_w, sg);
+          const Logic4 se = AlignOwned(std::move(ev), eff_w, sg);
+          return Logic4::TMerge(st, se);
         } else if constexpr (std::is_same_v<T, ir::ConcatIrExpr>) {
           std::vector<Logic4> parts;
           parts.reserve(node.parts.size());
@@ -355,10 +352,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
                 continue;
               }
               if (rep->dyn_count != nullptr) {
-                const Logic4 cv = EvalPureExpr(ctx, *rep->dyn_count);
-                const auto sc =
-                    static_cast<int64_t>(cv.Resize(64, cv.IsSigned()).ToU64().value_or(0));
-                if (sc <= 0) {
+                if (EvalPureKnownI64(ctx, *rep->dyn_count).value_or(0) <= 0) {
                   continue;
                 }
               }
@@ -374,21 +368,31 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             return Logic4::AllX(1);
           }
           const auto total_u32 = static_cast<uint32_t>(total_w);
-          Logic4 out(std::max<uint32_t>(1u, total_u32), false);
-          uint32_t cursor = total_u32;
-          for (const Logic4& pv : parts) {
-            cursor -= pv.Width();
-            for (uint32_t b = 0; b < pv.Width(); ++b) {
-              out.SetBit(cursor + b, pv.Bit(b));
-            }
+          if (total_u32 == 0u) {
+            return Logic4::Zero(1u, false);
           }
-          return out;
+          if (parts.size() == 1u) {
+            const uint32_t pw = parts[0].Width();
+            return std::move(parts[0]).ResizeForAssign(pw, false);
+          }
+          if (parts.size() <= 16u) {
+            std::array<const Logic4*, 16u> ptrs{};
+            for (size_t i = 0u; i < parts.size(); ++i) {
+              ptrs[i] = &parts[i];
+            }
+            return ConcatLogic4(std::span<const Logic4* const>(ptrs.data(), parts.size()),
+                                total_u32);
+          }
+          std::vector<const Logic4*> ptrs;
+          ptrs.reserve(parts.size());
+          for (const Logic4& pv : parts) {
+            ptrs.push_back(&pv);
+          }
+          return ConcatLogic4(ptrs, total_u32);
         } else if constexpr (std::is_same_v<T, ir::ReplicateIrExpr>) {
           uint32_t rep_count = node.count;
           if (node.dyn_count != nullptr) {
-            const Logic4 cv = EvalPureExpr(ctx, *node.dyn_count);
-            const auto signed_c =
-                static_cast<int64_t>(cv.Resize(64, cv.IsSigned()).ToU64().value_or(0));
+            const int64_t signed_c = EvalPureKnownI64(ctx, *node.dyn_count).value_or(0);
             rep_count =
                 (signed_c > 0) ? static_cast<uint32_t>(std::min<int64_t>(signed_c, 65536)) : 0u;
           }
@@ -406,52 +410,26 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
                 Error::Make(ErrorCode::kRuntime, "replication exceeds packed width", expr.loc));
             return Logic4::AllX(1);
           }
-          const auto total_bits = static_cast<uint32_t>(unit_w * rep_count);
-          const uint32_t total_w = std::max<uint32_t>(1u, total_bits);
-          Logic4 out(total_w, false);
-          uint32_t cursor = total_bits;
-          for (uint32_t r = 0; r < rep_count; ++r) {
-            for (const Logic4& pv : parts) {
-              cursor -= pv.Width();
-              for (uint32_t b = 0; b < pv.Width(); ++b) {
-                out.SetBit(cursor + b, pv.Bit(b));
-              }
-            }
+          if (rep_count == 0u || unit_w == 0u) {
+            return Logic4::Zero(1u, false);
           }
-          return out;
+          const auto unit_u32 = static_cast<uint32_t>(unit_w);
+          if (parts.size() <= 16u) {
+            std::array<const Logic4*, 16u> ptrs{};
+            for (size_t i = 0u; i < parts.size(); ++i) {
+              ptrs[i] = &parts[i];
+            }
+            return ReplicateLogic4(std::span<const Logic4* const>(ptrs.data(), parts.size()),
+                                   unit_u32, rep_count);
+          }
+          std::vector<const Logic4*> ptrs;
+          ptrs.reserve(parts.size());
+          for (const Logic4& pv : parts) {
+            ptrs.push_back(&pv);
+          }
+          return ReplicateLogic4(ptrs, unit_u32, rep_count);
         } else if constexpr (std::is_same_v<T, ir::SliceIrExpr>) {
-          const Logic4 idx = EvalPureExpr(ctx, *node.lsb_expr);
-          if (!idx.IsKnown()) {
-            return node.four_state ? Logic4::AllX(node.width, node.result_signed)
-                                   : Logic4::Zero(node.width, node.result_signed);
-          }
-          const auto raw_idx =
-              static_cast<int64_t>(idx.Resize(64, idx.IsSigned()).ToU64().value_or(0));
-          const int64_t adj_idx = AddI64Wrap(raw_idx, static_cast<int64_t>(node.index_offset));
-          const int64_t phys_lsb =
-              node.raw_zero_based
-                  ? adj_idx
-                  : (node.base_descending
-                         ? SubI64Wrap(adj_idx, static_cast<int64_t>(node.base_lsb))
-                         : SubI64Wrap(static_cast<int64_t>(node.base_lsb), adj_idx));
-          if (node.width == 1u) {
-            if (const auto* sr = std::get_if<ir::SignalReadExpr>(&node.base->node); sr != nullptr) {
-              const SignalId rs = ir::ResolveTemplateSignal(sr->signal, ctx.sig_map);
-              if (ctx.sig_overlay.empty() || ctx.FindOverlay(rs) == nullptr) {
-                if (phys_lsb < 0 ||
-                    phys_lsb >= static_cast<int64_t>(ctx.design.signals[rs.Index()].width)) {
-                  return node.four_state ? Logic4::AllX(1u, node.result_signed)
-                                         : Logic4::Zero(1u, node.result_signed);
-                }
-                const Bit4 bit = ctx.state.ReadEffectiveBit(rs, phys_lsb);
-                const uint32_t v = (bit == Bit4::kOne || bit == Bit4::kZ) ? 1u : 0u;
-                const uint32_t x = (bit == Bit4::kX || bit == Bit4::kZ) ? 1u : 0u;
-                return Logic4::FromWordPair(1u, node.result_signed, v, x);
-              }
-            }
-          }
-          const Logic4 base = EvalPureExpr(ctx, *node.base);
-          return ExtractSlice(base, phys_lsb, node.width, node.result_signed, node.four_state);
+          return EvalPureSliceExpr(ctx, node);
         } else if constexpr (std::is_same_v<T, ir::CastIrExpr>) {
           const std::optional<uint32_t> hint =
               (!node.self_determined_operand && node.target_width > 0)
@@ -511,12 +489,16 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
           if (node.args.empty() || node.args[0] == nullptr) {
             return Logic4::AllX(1);
           }
-          const Logic4 a = EvalPureExpr(ctx, *node.args[0]);
+          Logic4 a = EvalPureExpr(ctx, *node.args[0]);
           switch (node.kind) {
-            case ir::SysFuncKind::kSigned:
-              return a.Resize(a.Width(), true);
-            case ir::SysFuncKind::kUnsigned:
-              return a.Resize(a.Width(), false);
+            case ir::SysFuncKind::kSigned: {
+              const uint32_t aw = a.Width();
+              return std::move(a).ResizeForAssign(aw, true);
+            }
+            case ir::SysFuncKind::kUnsigned: {
+              const uint32_t aw = a.Width();
+              return std::move(a).ResizeForAssign(aw, false);
+            }
             case ir::SysFuncKind::kBits:
               return Logic4::FromU64(32u, a.Width(), true);
             case ir::SysFuncKind::kIsUnknown:
@@ -525,10 +507,10 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             case ir::SysFuncKind::kOneHot0:
             case ir::SysFuncKind::kCountOnes: {
               uint32_t ones = 0u;
-              for (uint32_t b = 0u; b < a.Width(); ++b) {
-                if (a.Bit(b) == Bit4::kOne) {
-                  ++ones;
-                }
+              const auto vw = a.ValWords();
+              const auto xw = a.XzWords();
+              for (size_t i = 0u; i < vw.size(); ++i) {
+                ones += static_cast<uint32_t>(std::popcount(vw[i] & ~xw[i]));
               }
               if (node.kind == ir::SysFuncKind::kCountOnes) {
                 return Logic4::FromU64(32u, ones, true);
@@ -672,10 +654,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
             return Logic4::Zero(1);
           }
           Logic4& ret_slot = flocs[sub.return_slot];
-          Logic4 rv =
-              (ret_slot.Width() == sub.return_width && ret_slot.IsSigned() == sub.return_signed)
-                  ? std::move(ret_slot)
-                  : ret_slot.Resize(sub.return_width, sub.return_signed);
+          Logic4 rv = AlignOwned(std::move(ret_slot), sub.return_width, sub.return_signed);
           if (!sub.return_four_state) {
             rv = rv.ToTwoState();
           }
@@ -688,7 +667,7 @@ Logic4 EvalPureExpr(PureEvalCtx& ctx, const ir::IrExpr& expr, std::optional<uint
 }
 
 Logic4 EvalPureGate(PureEvalCtx& ctx, const ir::GateEvalSpec& spec) {
-  const Logic4 d = EvalPureExpr(ctx, *spec.data_expr);
+  Logic4 d = EvalPureExpr(ctx, *spec.data_expr);
   const uint32_t w = spec.width;
   if (spec.kind == ir::SimGateKind::kBufif1 || spec.kind == ir::SimGateKind::kBufif0 ||
       spec.kind == ir::SimGateKind::kNotif1 || spec.kind == ir::SimGateKind::kNotif0) {
@@ -707,14 +686,14 @@ Logic4 EvalPureGate(PureEvalCtx& ctx, const ir::GateEvalSpec& spec) {
     return out;
   }
   if (spec.kind == ir::SimGateKind::kBuf) {
-    return d.Resize(w, false);
+    return AlignOwned(std::move(d), w, false);
   }
   if (spec.kind == ir::SimGateKind::kNot) {
-    return d.Resize(w, false).BitNot();
+    return AlignOwned(std::move(d), w, false).BitNot();
   }
-  Logic4 acc = d.Resize(w, false);
+  Logic4 acc = AlignOwned(std::move(d), w, false);
   for (const ir::IrExprPtr& ex : spec.extra_inputs) {
-    const Logic4 ev = EvalPureExpr(ctx, *ex).Resize(w, false);
+    const Logic4 ev = AlignOwned(EvalPureExpr(ctx, *ex), w, false);
     switch (spec.kind) {
       case ir::SimGateKind::kAnd:
       case ir::SimGateKind::kNand:

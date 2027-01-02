@@ -184,13 +184,7 @@ struct SvaReadFrame {
       return ExtractSlice64FromWords(st.ValWords().data() + off, st.XzWords().data() + off, bit_lo,
                                      w);
     }
-    uint64_t rv = 0u, rx = 0u;
-    for (uint32_t b = 0u; b < w; ++b) {
-      const Bit4 bit = st.ReadEffectiveBit(sig, static_cast<int64_t>(bit_lo + b));
-      if (bit == Bit4::kOne || bit == Bit4::kZ) rv |= (uint64_t{1} << b);
-      if (bit == Bit4::kX || bit == Bit4::kZ) rx |= (uint64_t{1} << b);
-    }
-    return {rv, rx};
+    return st.ReadEffectiveSlice64Unchecked(sig, bit_lo, w);
   };
   if (frame.snap != nullptr) {
     if (frame.snap->fallback_full != nullptr) {

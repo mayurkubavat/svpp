@@ -48,14 +48,7 @@ template <bool HasForce>
     const BcWideSigBinding& wb, uint32_t bit_lo, uint32_t w) noexcept {
   if constexpr (HasForce) {
     if (state.IsForced(wb.sig)) [[unlikely]] {
-      uint64_t rv = 0u;
-      uint64_t rx = 0u;
-      for (uint32_t b = 0u; b < w; ++b) {
-        const Bit4 bit = state.ReadEffectiveBit(wb.sig, static_cast<int64_t>(bit_lo + b));
-        if (bit == Bit4::kOne || bit == Bit4::kZ) rv |= (uint64_t{1} << b);
-        if (bit == Bit4::kX || bit == Bit4::kZ) rx |= (uint64_t{1} << b);
-      }
-      return {rv, rx};
+      return state.ReadEffectiveSlice64Unchecked(wb.sig, bit_lo, w);
     }
   }
   const size_t off = static_cast<size_t>(wb.word_offset);

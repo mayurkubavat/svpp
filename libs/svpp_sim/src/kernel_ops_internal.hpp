@@ -14,6 +14,7 @@
 #include <limits>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -40,6 +41,39 @@ Logic4 EvalBinary(ir::IrBinaryOp op, const Logic4& a, const Logic4& b);
 Logic4 ExtractSlice(const Logic4& base, int64_t lsb, uint32_t width, bool result_signed,
                     bool four_state = true);
 Logic4 ApplySliceWrite(const Logic4& current, const Logic4& rhs, int64_t lsb, uint32_t width);
+[[nodiscard]] Logic4 ConcatLogic4(std::span<const Logic4* const> parts, uint32_t total_bits);
+[[nodiscard]] Logic4 ReplicateLogic4(std::span<const Logic4* const> parts,
+                                     uint32_t unit_bits, uint32_t rep_count);
+
+[[nodiscard]] inline std::optional<int64_t> Logic4ToKnownI64(const Logic4& v) noexcept {
+  if (!v.IsKnown()) return std::nullopt;
+  uint64_t u = v.ValWord(0);
+  if (v.Width() > 32u) {
+    u |= static_cast<uint64_t>(v.ValWord(1)) << 32u;
+  }
+  if (v.IsSigned() && v.Width() < 64u) {
+    const uint64_t sb = uint64_t{1} << (v.Width() - 1u);
+    u = (u ^ sb) - sb;
+  }
+  return static_cast<int64_t>(u);
+}
+
+/// Zero-copy when width matches (in-place signed flip via ResizeForAssign);
+/// preserves exact IEEE 1800-2023 §11.8.2 Resize() rules when width differs.
+[[nodiscard]] inline Logic4 AlignOwned(Logic4&& v, uint32_t w, bool sg) {
+  if (v.Width() == w) {
+    if (v.IsSigned() == sg) return std::move(v);
+    return std::move(v).ResizeForAssign(w, sg);
+  }
+  return v.Resize(w, sg);
+}
+
+[[nodiscard]] inline const Logic4& AlignRef(const Logic4& v, uint32_t w, bool sg,
+                                            Logic4& scratch) {
+  if (v.Width() == w && v.IsSigned() == sg) return v;
+  scratch = (v.Width() == w) ? v.ResizeForAssign(w, sg) : v.Resize(w, sg);
+  return scratch;
+}
 std::string FormatBinary(const Logic4& v, bool trim_zeros);
 std::string FormatHex(const Logic4& v, bool trim_zeros);
 std::string FormatDecimal(const Logic4& v, bool zero_width);

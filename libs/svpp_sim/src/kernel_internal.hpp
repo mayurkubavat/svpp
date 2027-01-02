@@ -1979,6 +1979,15 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                    const std::vector<Logic4>& locals, uint64_t now, uint32_t rec_depth,
                    std::optional<uint32_t> ctx_width = std::nullopt,
                    std::optional<bool> ctx_signed = std::nullopt);
+  [[nodiscard]] std::optional<int64_t> EvalKnownI64(const ir::SimDesign& design,
+                                                    const StateBuffer& state,
+                                                    const ir::IrExpr& expr,
+                                                    const std::vector<Logic4>& locals, uint64_t now,
+                                                    uint32_t rec_depth);
+  [[nodiscard]] EvalVal EvalSliceExpr(const ir::SimDesign& design, const StateBuffer& state,
+                                      const ir::SliceIrExpr& node, SourceLoc expr_loc,
+                                      const std::vector<Logic4>& locals, uint64_t now,
+                                      uint32_t rec_depth);
   EvalVal EvalSysFuncExpr(const ir::SimDesign& design, const StateBuffer& state,
                           const ir::SysFuncIrExpr& node, const std::vector<Logic4>& locals,
                           uint64_t now, uint32_t rec_depth);
@@ -1987,7 +1996,14 @@ struct Kernel::Impl : detail::SvaRuntimeState,
     uint32_t width = 32;
     bool is_signed = false;
   };
-  static Logic4 ResizeForAssign(const Logic4& rhs, uint32_t target_w, bool target_signed);
+  [[nodiscard]] static Logic4 ResizeForAssign(const Logic4& rhs, uint32_t target_w,
+                                              bool target_signed) {
+    return rhs.ResizeForAssign(target_w, target_signed);
+  }
+  [[nodiscard]] static Logic4 ResizeForAssign(Logic4&& rhs, uint32_t target_w,
+                                              bool target_signed) {
+    return std::move(rhs).ResizeForAssign(target_w, target_signed);
+  }
   [[nodiscard]] static bool ExprHasDynamicTypedLeaf(const ir::IrExpr& expr,
                                                     uint32_t depth = 0u) noexcept;
   static void AdjustDynamicUnsizedFillPair(const ir::IrExpr& lhs_expr, const ir::IrExpr& rhs_expr,
@@ -2738,13 +2754,19 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                        bool is_concurrent);
   AssertionStats& MonitorAssertionStats(uint32_t aid, const ir::SimConcurrentAssert& a,
                                         std::string_view kind_override = {});
-  [[nodiscard]] Result<Logic4> ReadEffectiveSignal(const StateBuffer& state, SignalId sig) const {
+  [[nodiscard]] const Logic4* FindSvaOverlaySignal(SignalId sig) const noexcept {
     if (sva_read_overlay_ != nullptr && !sva_read_overlay_->signal_vals.empty()) {
       if (const auto it = sva_tracked_sig_to_slot_.find(sig.raw);
           it != sva_tracked_sig_to_slot_.end() &&
           it->second < sva_read_overlay_->signal_vals.size()) {
-        return sva_read_overlay_->signal_vals[it->second];
+        return &sva_read_overlay_->signal_vals[it->second];
       }
+    }
+    return nullptr;
+  }
+  [[nodiscard]] Result<Logic4> ReadEffectiveSignal(const StateBuffer& state, SignalId sig) const {
+    if (const Logic4* ov = FindSvaOverlaySignal(sig); ov != nullptr) {
+      return *ov;
     }
     return state.ReadEffective(sig);
   }

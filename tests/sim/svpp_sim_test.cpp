@@ -899,5 +899,395 @@ endmodule
   EXPECT_EQ(pres->end_time, sres->end_time);
 }
 
+TEST(SimKernelTest, Wide1024PlanarSlicesStaticDynamicNestedOobForced) {
+  const auto design = frontend::CompileString("wide_1024_planar_slices.sv", R"(
+module wide_1024_planar_slices;
+  logic [1023:0]      desc_bus;
+  logic [0:1023]      asc_bus;
+  logic [7:0][127:0]  pmat;
+  bit   [7:0][127:0]  pmat2s;
+  int                 idx;
+  int                 asc_i;
+  int                 oob_i;
+  int                 neg_i;
+
+  logic [63:0]  comb_s64;
+  logic [31:0]  comb_dyn32;
+  logic [127:0] comb_wide128;
+  logic [63:0]  comb_nested;
+  logic [15:0]  comb_nested_oob4s;
+  logic [15:0]  comb_nested_oob2s;
+  logic [31:0]  comb_asc32;
+  logic [7:0]   comb_oob_hi;
+  logic [7:0]   comb_oob_lo;
+  logic [63:0]  comb_span_force;
+
+  always_comb begin
+    comb_s64          = desc_bus[511:448];
+    comb_dyn32        = desc_bus[(idx * 32) +: 32];
+    comb_wide128      = desc_bus[639:512];
+    comb_nested       = pmat[4][79:16];
+    comb_nested_oob4s = pmat[4][oob_i +: 16];
+    comb_nested_oob2s = pmat2s[4][oob_i +: 16];
+    comb_asc32        = asc_bus[asc_i +: 32];
+    comb_oob_hi       = desc_bus[1020 +: 8];
+    comb_oob_lo       = desc_bus[neg_i +: 8];
+    comb_span_force   = desc_bus[559:496];
+  end
+
+  initial begin
+    logic [7:0][127:0] loc_mat;
+    logic [63:0]       loc_nested;
+    logic [15:0]       loc_oob;
+
+    desc_bus           = 1024'd0;
+    desc_bus[31:0]     = 32'h1111_2222;
+    desc_bus[511:448]  = 64'h0123_4567_89ab_cdef;
+    desc_bus[543:512]  = 32'ha5a5_5a5a;
+    desc_bus[575:544]  = 32'hdead_beef;
+    desc_bus[607:576]  = 32'h1357_2468;
+    desc_bus[639:608]  = 32'hfedc_ba98;
+    desc_bus[1023:992] = 32'h8888_9999;
+
+    asc_bus           = 1024'd0;
+    asc_bus[0:31]     = 32'habcd_ef01;
+    asc_bus[512:543]  = 32'h5566_7788;
+    asc_bus[992:1023] = 32'hface_feed;
+
+    pmat    = desc_bus;
+    pmat[5] = {96'd0, 32'h1122_3344};
+    pmat2s  = pmat;
+
+    idx   = 17;
+    asc_i = 512;
+    oob_i = 120;
+    neg_i = -4;
+    #1;
+
+    loc_mat    = pmat;
+    loc_nested = loc_mat[4][79:16];
+    loc_oob    = loc_mat[4][oob_i +: 16];
+
+    $display("PRE S64=%016h DYN=%08h W128=%032h NEST=%016h NOOB4=%04h NOOB2=%04h ASC=%08h HI=%02h LO=%02h LN=%016h LOOB=%04h",
+             comb_s64, comb_dyn32, comb_wide128, comb_nested, comb_nested_oob4s,
+             comb_nested_oob2s, comb_asc32, comb_oob_hi, comb_oob_lo, loc_nested, loc_oob);
+
+    force desc_bus[543:512] = 32'hcafe_babe;
+    #1;
+    $display("FRC SL32=%08h W128LO=%08h SPAN=%016h",
+             desc_bus[543:512], comb_wide128[31:0], comb_span_force);
+
+    release desc_bus[543:512];
+    #1;
+    $display("REL SL32=%08h W128LO=%08h", desc_bus[543:512], comb_wide128[31:0]);
+    desc_bus[543:512] = 32'h7654_3210;
+    #1;
+    $display("POST SL32=%08h W128LO=%08h", desc_bus[543:512], comb_wide128[31:0]);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const std::string expected =
+      "PRE S64=0123456789abcdef DYN=deadbeef W128=fedcba9813572468deadbeefa5a55a5a "
+      "NEST=2468deadbeefa5a5 NOOB4=xxfe NOOB2=00fe ASC=55667788 HI=x8 LO=2x "
+      "LN=2468deadbeefa5a5 LOOB=xxfe\n"
+      "FRC SL32=cafebabe W128LO=cafebabe SPAN=beefcafebabe0123\n"
+      "REL SL32=cafebabe W128LO=cafebabe\n"
+      "POST SL32=76543210 W128LO=76543210\n";
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text, expected);
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
+TEST(SimKernelTest, WideConcatReplicateFourStateAndDynamicCount) {
+  const auto design = frontend::CompileString("wide_concat_replicate_4s.sv", R"(
+module wide_concat_replicate_4s;
+  logic [63:0]  p0;
+  logic [64:0]  p1;
+  logic [62:0]  p2;
+  logic [63:0]  p3;
+  logic [32:0]  u33;
+  logic [255:0] comb_cat256;
+  logic [511:0] comb_rep512;
+  logic [263:0] comb_rep_unaligned;
+  logic [127:0] comb_zcat;
+
+  always_comb begin
+    comb_cat256        = {p3, p2, p1, p0};
+    comb_rep512        = {4{{p3, p0}}};
+    comb_rep_unaligned = {8{u33}};
+    comb_zcat          = {{0{32'hdead_beef}}, p3, p0};
+  end
+
+  initial begin
+    int           dyn_n;
+    int           dyn_zero;
+    string        dyn_s;
+    string        dyn_s0;
+    logic [255:0] proc_cat256;
+    logic [255:0] dyn_v;
+    bit           ok_cat;
+    bit           ok_rep;
+    bit           ok_unaligned;
+    bit           ok_zcat;
+    bit           ok_dynv;
+
+    p0  = 64'h1234_5678_9abc_def0;
+    p1  = {1'bx, 64'hfedc_ba98_7654_3210};
+    p2  = {3'bz10, 60'h1234_5678_9abc_def};
+    p3  = 64'h00ff_zzxx_aa55_1122;
+    u33 = 33'b1_1010_0101_xxxx_zzzz_1100_0011_1001_0110;
+    #1;
+
+    proc_cat256 = {p3, p2, p1, p0};
+    ok_cat = (comb_cat256 === proc_cat256) &&
+             (comb_cat256[63:0] === p0) &&
+             (comb_cat256[128:64] === p1) &&
+             (comb_cat256[191:129] === p2) &&
+             (comb_cat256[255:192] === p3);
+
+    ok_rep = (comb_rep512[127:0] === {p3, p0}) &&
+             (comb_rep512[255:128] === {p3, p0}) &&
+             (comb_rep512[383:256] === {p3, p0}) &&
+             (comb_rep512[511:384] === {p3, p0});
+
+    ok_unaligned = 1'b1;
+    for (int k = 0; k < 8; k++) begin
+      if (comb_rep_unaligned[k * 33 +: 33] !== u33) begin
+        ok_unaligned = 1'b0;
+      end
+    end
+
+    ok_zcat = (comb_zcat === {p3, p0});
+
+    dyn_n    = 3;
+    dyn_zero = 0;
+    dyn_s    = {dyn_n{"XY"}};
+    dyn_s0   = {dyn_zero{"XY"}};
+    dyn_v    = {dyn_n{p0}};
+    ok_dynv  = (dyn_v === {64'd0, p0, p0, p0});
+
+    $display("CAT=%0d REP=%0d UNA=%0d ZCAT=%0d DYNV=%0d DYNS=%s DYN0=%0d",
+             ok_cat, ok_rep, ok_unaligned, ok_zcat, ok_dynv, dyn_s, dyn_s0.len());
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const std::string expected = "CAT=1 REP=1 UNA=1 ZCAT=1 DYNV=1 DYNS=XYXYXY DYN0=0\n";
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text, expected);
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
+TEST(SimKernelTest, Wide256FourStateCompareReduceAndTernaryTMerge) {
+  const auto design = frontend::CompileString("wide_256_cmp_red_tmerge.sv", R"(
+module wide_256_cmp_red_tmerge;
+  logic [255:0] a;
+  logic [255:0] b;
+  logic [255:0] cx;
+  logic [255:0] cz;
+  logic [255:0] all1;
+  logic [255:0] one_hi;
+  logic [255:0] all1_x;
+  logic [255:0] zero_z;
+  logic [255:0] ta;
+  logic [255:0] tb;
+  logic         cond_x;
+
+  logic         c_eq_ab, c_eq_ax, c_ceq_ax, c_ceq_xx, c_weq_az, c_weq_xa;
+  logic [1:0]   c_casez_hit, c_casex_hit;
+  logic         r_and1, r_nand1, r_or1, r_nor1, r_xor1, r_xnor1;
+  logic         r_and_x, r_or_x, r_xor_x, r_and_z, r_or_z;
+  logic         oh_hi, oh0_hi, oh_z, oh0_z;
+  int           cnt_all1, cnt_x, cnt_z;
+  logic [255:0] comb_tmerge;
+
+  always_comb begin
+    c_eq_ab  = (a == b);
+    c_eq_ax  = (a == cx);
+    c_ceq_ax = (a === cx);
+    c_ceq_xx = (cx === cx);
+    c_weq_az = (a ==? cz);
+    c_weq_xa = (cx ==? a);
+
+    casez (a)
+      {64'h0000_0000_0000_000?, 192'h0}: c_casez_hit = 2'd1;
+      default:                           c_casez_hit = 2'd0;
+    endcase
+
+    casex (cx)
+      {64'h0000_0000_0000_0001, 192'h0}: c_casex_hit = 2'd2;
+      default:                           c_casex_hit = 2'd0;
+    endcase
+
+    r_and1  = &all1;
+    r_nand1 = ~&all1;
+    r_or1   = |all1;
+    r_nor1  = ~|all1;
+    r_xor1  = ^all1;
+    r_xnor1 = ~^all1;
+    r_and_x = &all1_x;
+    r_or_x  = |all1_x;
+    r_xor_x = ^all1_x;
+    r_and_z = &zero_z;
+    r_or_z  = |zero_z;
+
+    oh_hi    = $onehot(one_hi);
+    oh0_hi   = $onehot0(one_hi);
+    oh_z     = $onehot(zero_z);
+    oh0_z    = $onehot0(zero_z);
+    cnt_all1 = $countones(all1);
+    cnt_x    = $countones(all1_x);
+    cnt_z    = $countones(zero_z);
+
+    comb_tmerge = cond_x ? ta : tb;
+  end
+
+  initial begin
+    logic [255:0] proc_tmerge;
+    logic [255:0] exp_tmerge;
+
+    a      = {64'h0000_0000_0000_0001, 192'h0};
+    b      = {64'h0000_0000_0000_0001, 192'h0};
+    cx     = {64'h0000_0000_0000_000x, 192'h0};
+    cz     = {64'h0000_0000_0000_000z, 192'h0};
+    all1   = {256{1'b1}};
+    one_hi = {1'b1, 255'b0};
+    all1_x = {1'bx, {255{1'b1}}};
+    zero_z = {1'bz, 255'b0};
+    cond_x = 1'bx;
+
+    ta = {32'hf0f0_0f0f, 128'h0, 32'hzzzz_0000, 32'haaaa_5555, 32'h0000_ffff};
+    tb = {32'hf000_000f, 128'h0, 32'hzzzz_0000, 32'h5555_aaaa, 32'h0000_ffff};
+    exp_tmerge = {32'hf0x0_0x0f, 128'h0, 32'hxxxx_0000, 32'hxxxx_xxxx, 32'h0000_ffff};
+    #1;
+
+    proc_tmerge = cond_x ? ta : tb;
+
+    $display("CMP=%b%b%b%b%b%b CASE=%0d%0d RED=%b%b%b%b%b%b%b%b%b%b%b OH=%b%b%b%b CNT=%0d,%0d,%0d TM=%0d%0d",
+             c_eq_ab, c_eq_ax, c_ceq_ax, c_ceq_xx, c_weq_az, c_weq_xa,
+             c_casez_hit, c_casex_hit,
+             r_and1, r_nand1, r_or1, r_nor1, r_xor1, r_xnor1,
+             r_and_x, r_or_x, r_xor_x, r_and_z, r_or_z,
+             oh_hi, oh0_hi, oh_z, oh0_z,
+             cnt_all1, cnt_x, cnt_z,
+             (comb_tmerge === exp_tmerge), (proc_tmerge === exp_tmerge));
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const std::string expected =
+      "CMP=1x011x CASE=12 RED=101001x1x0x OH=1101 CNT=256,255,0 TM=11\n";
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text, expected);
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
+TEST(SimKernelTest, ContextDeterminedSignedUnsignedExtensionEdgeCases) {
+  const auto design = frontend::CompileString("context_signed_unsigned_ext.sv", R"(
+module context_signed_unsigned_ext;
+  logic signed [3:0] sn4;
+  logic        [7:0] u8;
+  logic        [7:0] u8_ff;
+  logic signed [7:0] s8;
+  logic              cond1;
+
+  logic [7:0] c_add_u;
+  logic       c_eq_u;
+  logic [7:0] c_assign_s;
+  logic [7:0] c_add_s;
+  logic [7:0] c_tern_u;
+  logic [7:0] c_tern_s;
+  logic       c_scast_lt;
+  logic [7:0] c_ucast;
+  logic [7:0] c_shift_u;
+
+  always_comb begin
+    c_add_u    = u8 + sn4;
+    c_eq_u     = (u8_ff == sn4);
+    c_assign_s = sn4;
+    c_add_s    = sn4 + s8;
+    c_tern_u   = cond1 ? sn4 : u8;
+    c_tern_s   = cond1 ? sn4 : s8;
+    c_scast_lt = ($signed(u8_ff) < 8'sd0);
+    c_ucast    = $unsigned(sn4);
+    c_shift_u  = (sn4 + 4'd0) << 1;
+  end
+
+  initial begin
+    logic [7:0] p_add_u, p_assign_s, p_add_s, p_tern_u, p_tern_s, p_ucast, p_shift_u;
+    logic       p_eq_u, p_scast_lt;
+
+    sn4   = -4'sd1;
+    u8    = 8'd1;
+    u8_ff = 8'hff;
+    s8    = 8'sd1;
+    cond1 = 1'b1;
+    #1;
+
+    p_add_u    = u8 + sn4;
+    p_eq_u     = (u8_ff == sn4);
+    p_assign_s = sn4;
+    p_add_s    = sn4 + s8;
+    p_tern_u   = cond1 ? sn4 : u8;
+    p_tern_s   = cond1 ? sn4 : s8;
+    p_scast_lt = ($signed(u8_ff) < 8'sd0);
+    p_ucast    = $unsigned(sn4);
+    p_shift_u  = (sn4 + 4'd0) << 1;
+
+    $display("COMB %02h %0d %02h %02h %02h %02h %0d %02h %02h",
+             c_add_u, c_eq_u, c_assign_s, c_add_s, c_tern_u, c_tern_s,
+             c_scast_lt, c_ucast, c_shift_u);
+    $display("PROC %02h %0d %02h %02h %02h %02h %0d %02h %02h",
+             p_add_u, p_eq_u, p_assign_s, p_add_s, p_tern_u, p_tern_s,
+             p_scast_lt, p_ucast, p_shift_u);
+    $finish;
+  end
+endmodule
+)");
+  ASSERT_TRUE(design.has_value()) << design.error().Format();
+
+  const std::string expected =
+      "COMB 10 0 ff 00 0f ff 1 0f 1e\n"
+      "PROC 10 0 ff 00 0f ff 1 0f 1e\n";
+
+  Kernel scalar_k(*design, RunOptions{.backend = BackendKind::kCpuScalar});
+  const auto sres = scalar_k.Run();
+  ASSERT_TRUE(sres.has_value()) << sres.error().Format();
+  EXPECT_EQ(sres->stdout_text, expected);
+
+  Kernel par_k(*design, RunOptions{.backend = BackendKind::kCpuParallel, .threads = 4});
+  const auto pres = par_k.Run();
+  ASSERT_TRUE(pres.has_value()) << pres.error().Format();
+  EXPECT_EQ(pres->stdout_text, sres->stdout_text);
+}
+
 }  // namespace
 }  // namespace svpp::sim

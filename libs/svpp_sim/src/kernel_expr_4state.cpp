@@ -272,13 +272,14 @@ Kernel::Impl::CaseSelectResult Kernel::Impl::EvalCaseSelect(const ir::SimDesign&
     ComputeCaseContextType(design, stmt, locals, ctx_w, all_signed);
   }
 
-  const EvalVal sel_raw =
+  EvalVal sel_raw =
       (stmt.kind == ir::IrCaseKind::kCaseInside)
           ? EvalExpr(design, state, *stmt.selector, locals, now, rec_depth)
           : EvalExpr(design, state, *stmt.selector, locals, now, rec_depth, ctx_w, all_signed);
-  EvalVal sel_cmp = sel_raw;
+  EvalVal sel_cmp = (stmt.kind == ir::IrCaseKind::kCaseInside) ? sel_raw : std::move(sel_raw);
   if (stmt.kind != ir::IrCaseKind::kCaseInside && !sel_cmp.is_string && !sel_cmp.is_real) {
-    sel_cmp.logic = sel_cmp.logic.Resize(std::max(ctx_w, sel_cmp.logic.Width()), all_signed);
+    const uint32_t sw = std::max(ctx_w, sel_cmp.logic.Width());
+    sel_cmp.logic = AlignOwned(std::move(sel_cmp.logic), sw, all_signed);
   }
 
   CaseSelectResult out;
@@ -301,7 +302,8 @@ Kernel::Impl::CaseSelectResult Kernel::Impl::EvalCaseSelect(const ir::SimDesign&
       } else {
         EvalVal pv = EvalExpr(design, state, *pat, locals, now, rec_depth, ctx_w, all_signed);
         if (!pv.is_string && !pv.is_real) {
-          pv.logic = pv.logic.Resize(std::max(ctx_w, pv.logic.Width()), all_signed);
+          const uint32_t pw = std::max(ctx_w, pv.logic.Width());
+          pv.logic = AlignOwned(std::move(pv.logic), pw, all_signed);
         }
         if (stmt.kind == ir::IrCaseKind::kCase) {
           eq = (sel_cmp.is_string && pv.is_string)
