@@ -61,7 +61,7 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_dpi` | 2 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime`, `ExportStubDeleter` ... |
 | `svpp_fc4sc` | 1 | — |
 | `svpp_frontend` | 6 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `IrPartitionPkgImport`, `IrPartitionChildDep`, `IrPartitionImportTable` ... |
-| `svpp_ir` | 12 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
+| `svpp_ir` | 13 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |
 | `svpp_lp` | 1 | — |
 | `svpp_mcp` | 1 | `SessionFactories`, `McpServer`, `Session` |
 | `svpp_query` | 1 | `EdgeQueryKind`, `EdgeHit`, `FirstXHit`, `TraceIndex`, `WhatIfMutation`, `SignalDiff`, `WhatIfReport`, `JournalEntry` ... |

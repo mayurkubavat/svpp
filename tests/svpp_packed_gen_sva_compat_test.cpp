@@ -20,7 +20,9 @@
 #include <utility>
 #include <vector>
 
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/frontend/lower.hpp"
+#include "svpp/ir/ir_pack_generated.h"
 #include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
 #ifdef SVPP_HAS_CRAVE
@@ -979,9 +981,8 @@ module top;
   end
 endmodule
 )");
-  EXPECT_NE(
-      out.find("ARR=4,11,44 ALIAS=4,22 CROSS=4,88 Q=4,4,4,4,4,4 AA=77 DA=3,55 UQ=66"),
-      std::string::npos)
+  EXPECT_NE(out.find("ARR=4,11,44 ALIAS=4,22 CROSS=4,88 Q=4,4,4,4,4,4 AA=77 DA=3,55 UQ=66"),
+            std::string::npos)
       << out;
 
   // Fixed-size typedef unpacked array in `$unit` must be diagnosed rather than dropped to scalar.
@@ -1460,73 +1461,69 @@ TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
   ASSERT_EQ(compiled.design->signals.size(), 1u);
   ASSERT_EQ(compiled.design->signal_packed_dims.size(), 1u);
 
-  const std::filesystem::path base_path =
-      std::filesystem::temp_directory_path() / "svpp_s7_spd_corrupt_base.ircache";
   const std::filesystem::path test_path =
       std::filesystem::temp_directory_path() / "svpp_s7_spd_corrupt_test.ircache";
   std::error_code ec;
-  std::filesystem::remove(base_path, ec);
   std::filesystem::remove(test_path, ec);
 
   const std::string fp = "s7_spd_fp";
-  auto saved = sim::SaveSimDesignCache(*compiled.design, base_path, fp);
-  ASSERT_TRUE(saved.has_value()) << saved.error().message;
 
-  std::ifstream ifs(base_path, std::ios::binary);
-  ASSERT_TRUE(ifs.is_open());
-  std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)),
-                           std::istreambuf_iterator<char>());
-  ifs.close();
-  std::filesystem::remove(base_path, ec);
-
-  // Header: 8B magic + 4B schema + 8B payload_len + 32B digest + 4B fp_len + fp.size().
-  const size_t payload_off = 8u + 4u + 8u + 32u + 4u + fp.size();
-  ASSERT_GT(raw.size(), payload_off);
-  const std::vector<uint8_t> base_payload(raw.begin() + static_cast<std::ptrdiff_t>(payload_off),
-                                          raw.end());
-
-  auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
-    for (uint32_t i = 0; i < 4u; ++i) {
-      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-    }
+  struct PackedDimSpec {
+    uint32_t sid;
+    std::vector<std::pair<int32_t, int32_t>> dims;
   };
-  auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
-    for (uint32_t i = 0; i < 8u; ++i) {
-      b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-    }
-  };
-  auto push_str = [&](std::vector<uint8_t>& b, std::string_view s) {
-    push_u32(b, static_cast<uint32_t>(s.size()));
-    b.insert(b.end(), s.begin(), s.end());
-  };
-  auto encode_words = [&](std::initializer_list<uint32_t> words) {
-    std::vector<uint8_t> out;
-    out.reserve(words.size() * 4u);
-    for (uint32_t w : words) {
-      push_u32(out, w);
-    }
-    return out;
-  };
-  auto write_v10 = [&](const std::vector<uint8_t>& payload) {
-    std::vector<uint8_t> digest_in;
-    push_u32(digest_in, sim::kIrCacheSchemaVersion);
-    push_u64(digest_in, sim::kIrCacheLayoutFingerprint);
-    push_str(digest_in, fp);
-    digest_in.insert(digest_in.end(), payload.begin(), payload.end());
-    const std::string hex = sim::ComputeSha256Hex(digest_in);
-    auto nib = [](char c) -> uint8_t {
-      return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
-                                    : static_cast<uint8_t>(10 + (c - 'a'));
+  auto write_svpk_with_packed_dims = [&](const std::vector<PackedDimSpec>& entries) {
+    flatbuffers::FlatBufferBuilder fbb(512);
+    const auto hdr =
+        ir_pack::CreateIrPackHeader(fbb, ir::kIrPackContainerVersion, sim::kIrCacheSchemaVersion,
+                                    sim::kIrCacheLayoutFingerprint, fbb.CreateString(fp), -9, -9);
+    // String pool: 0="", 1="t", 2="x", 3="t.x"
+    const std::vector<uint8_t> sp_blob = {'t', 'x', 't', '.', 'x'};
+    const std::vector<uint32_t> sp_offs = {0u, 0u, 1u, 2u, 5u};
+    const auto sp =
+        ir_pack::CreateStringPoolSection(fbb, fbb.CreateVector(sp_blob), fbb.CreateVector(sp_offs));
+    const std::vector<uint32_t> l4_words = {0u, 0xFFFF'FFFFu};
+    const std::vector<ir_pack::Logic4DescFb> l4_entries = {
+        ir_pack::Logic4DescFb(32u, 0u, 1u, 0u),
     };
-    std::array<uint8_t, 32> digest{};
-    for (size_t i = 0; i < 32u; ++i) {
-      digest[i] = static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u]));
+    const auto l4 = ir_pack::CreateLogic4PoolSection(fbb, fbb.CreateVector(l4_words),
+                                                     fbb.CreateVectorOfStructs(l4_entries));
+    const std::vector<ir_pack::ScopeRowFb> sc_rows = {
+        ir_pack::ScopeRowFb(0u, 0xFFFF'FFFFu, 1u, 1u, 1u, -9, -9, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 1u,
+                            0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u),
+    };
+    const auto scopes = ir_pack::CreateScopesSection(fbb, fbb.CreateVectorOfStructs(sc_rows), 0,
+                                                     fbb.CreateVector(std::vector<uint32_t>{0u}));
+    const std::vector<ir_pack::SignalCoreFb> sig_cores = {
+        ir_pack::SignalCoreFb(0u, 0u, 2u, 3u, 32u, 31, 0, 2u, 0u, 0u, 0u, 0u, 0xFFFF'FFFFu,
+                              0xFFFF'FFFFu, 0xFFFF'FFFFu, ir_pack::SourceLocFb(0u, 0u, 0u)),
+    };
+    std::vector<flatbuffers::Offset<ir_pack::SignalPackedDimEntryFb>> pd_offs;
+    pd_offs.reserve(entries.size());
+    for (const auto& e : entries) {
+      std::vector<ir_pack::I32PairFb> pairs;
+      pairs.reserve(e.dims.size());
+      for (const auto& [hi, lo] : e.dims) {
+        pairs.emplace_back(hi, lo);
+      }
+      pd_offs.push_back(
+          ir_pack::CreateSignalPackedDimEntryFb(fbb, e.sid, fbb.CreateVectorOfStructs(pairs)));
     }
-    std::vector<uint8_t> bytes = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
-    push_u32(bytes, sim::kIrCacheSchemaVersion);
-    push_u64(bytes, static_cast<uint64_t>(payload.size()));
-    bytes.insert(bytes.end(), digest.begin(), digest.end());
-    push_str(bytes, fp);
+    const auto sigs = ir_pack::CreateSignalsSection(fbb, fbb.CreateVectorOfStructs(sig_cores), 0,
+                                                    fbb.CreateVector(pd_offs));
+    ir_pack::FinishIrPackBuffer(fbb,
+                                ir_pack::CreateIrPack(fbb, hdr, sp, 0, l4, 0, scopes, 0, sigs));
+
+    const std::span<const uint8_t> payload(fbb.GetBufferPointer(), fbb.GetSize());
+    std::vector<uint8_t> bytes;
+    bytes.reserve(ir::kIrPackEnvelopeBytes + payload.size());
+    bytes.insert(bytes.end(), ir::kIrPackEnvelopeMagic.begin(), ir::kIrPackEnvelopeMagic.end());
+    for (uint32_t i = 0; i < 8u; ++i) {
+      bytes.push_back(
+          static_cast<uint8_t>((static_cast<uint64_t>(payload.size()) >> (i * 8u)) & 0xFFu));
+    }
+    const auto digest = cache::Blake3Stream::HashBytes(payload);
+    bytes.insert(bytes.end(), digest.bytes.begin(), digest.bytes.end());
     bytes.insert(bytes.end(), payload.begin(), payload.end());
     std::ofstream ofs(test_path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(ofs.is_open());
@@ -1535,32 +1532,16 @@ TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
     ASSERT_TRUE(ofs.good());
   };
 
-  // Locate the serialized `signal_packed_dims` block: {nspd=1, sid=0, nd=2, 3, 0, 7, 0}.
-  const std::vector<uint8_t> orig_spd = encode_words({1u, 0u, 2u, 3u, 0u, 7u, 0u});
-  const auto it = std::search(base_payload.begin(), base_payload.end(), orig_spd.begin(),
-                              orig_spd.end());
-  ASSERT_NE(it, base_payload.end());
-  const size_t spd_pos = static_cast<size_t>(it - base_payload.begin());
-  EXPECT_EQ(std::search(it + 1, base_payload.end(), orig_spd.begin(), orig_spd.end()),
-            base_payload.end());
-
-  auto splice_payload = [&](const std::vector<uint8_t>& replacement) {
-    std::vector<uint8_t> out;
-    out.insert(out.end(), base_payload.begin(),
-               base_payload.begin() + static_cast<std::ptrdiff_t>(spd_pos));
-    out.insert(out.end(), replacement.begin(), replacement.end());
-    out.insert(out.end(),
-               base_payload.begin() + static_cast<std::ptrdiff_t>(spd_pos + orig_spd.size()),
-               base_payload.end());
-    return out;
-  };
-
-  // Baseline unmodified framing succeeds.
-  write_v10(base_payload);
-  EXPECT_TRUE(sim::LoadSimDesignCache(test_path, fp).has_value());
+  // Baseline valid SVPK signal_packed_dims succeeds.
+  write_svpk_with_packed_dims({{.sid = 0u, .dims = {{3, 0}, {7, 0}}}});
+  {
+    auto ok = sim::LoadSimDesignCache(test_path, fp);
+    ASSERT_TRUE(ok.has_value()) << ok.error().message;
+    ASSERT_EQ(ok->signal_packed_dims.size(), 1u);
+  }
 
   // 1) nd == 1 (< 2) rejected with ErrorCode::kIo.
-  write_v10(splice_payload(encode_words({1u, 0u, 1u, 3u, 0u})));
+  write_svpk_with_packed_dims({{.sid = 0u, .dims = {{3, 0}}}});
   {
     auto res = sim::LoadSimDesignCache(test_path, fp);
     ASSERT_FALSE(res.has_value());
@@ -1568,7 +1549,8 @@ TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
   }
 
   // 2) Duplicate sid_raw rejected with ErrorCode::kIo.
-  write_v10(splice_payload(encode_words({2u, 0u, 2u, 3u, 0u, 7u, 0u, 0u, 2u, 3u, 0u, 7u, 0u})));
+  write_svpk_with_packed_dims(
+      {{.sid = 0u, .dims = {{3, 0}, {7, 0}}}, {.sid = 0u, .dims = {{3, 0}, {7, 0}}}});
   {
     auto res = sim::LoadSimDesignCache(test_path, fp);
     ASSERT_FALSE(res.has_value());
@@ -1576,7 +1558,7 @@ TEST(SignalPackedDimsIrTest, IrCacheRejectsCorruptSignalPackedDims) {
   }
 
   // 3) Out-of-range sid_raw rejected with ErrorCode::kIo.
-  write_v10(splice_payload(encode_words({1u, 999u, 2u, 3u, 0u, 7u, 0u})));
+  write_svpk_with_packed_dims({{.sid = 999u, .dims = {{3, 0}, {7, 0}}}});
   {
     auto res = sim::LoadSimDesignCache(test_path, fp);
     ASSERT_FALSE(res.has_value());

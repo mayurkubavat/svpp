@@ -14,8 +14,10 @@
 #include <vector>
 
 #include "sv/db/svdb.hpp"
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/frontend/separate_compile.hpp"
+#include "svpp/ir/codec.hpp"
 #include "svpp/sim/checkpoint.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
@@ -742,16 +744,17 @@ TEST(SvppSeparateCompileCkptTest, IrCacheStructuralFingerprintMismatchHardEvicts
   std::vector<uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
   ifs.close();
 
-  const size_t payload_off = 8u + 4u + 8u + 32u + 4u + src_fp.size();
+  static_assert(ir::kIrPackEnvelopeBytes % 16u == 0u);
+  const size_t payload_off = ir::kIrPackEnvelopeBytes;
   ASSERT_GT(raw.size(), payload_off);
   EXPECT_EQ(raw[0], static_cast<uint8_t>('S'));
   EXPECT_EQ(raw[1], static_cast<uint8_t>('V'));
-  EXPECT_EQ(raw[2], static_cast<uint8_t>('I'));
-  EXPECT_EQ(raw[3], static_cast<uint8_t>('R'));
-  EXPECT_EQ(raw[4], 0x02u);
+  EXPECT_EQ(raw[2], static_cast<uint8_t>('P'));
+  EXPECT_EQ(raw[3], static_cast<uint8_t>('K'));
+  EXPECT_EQ(raw[4], 0x01u);
 
-  // Recompute a valid SHA-256 digest using a different structural layout fingerprint to simulate
-  // a cache artifact produced by a binary with changed IR struct/enum layout.
+  // Mutate `layout_fingerprint` inside the FlatBuffers IrPackHeader and re-sign the 48B SVPK
+  // BLAKE3 envelope to simulate an artifact produced by a binary with a different wire schema.
   auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
     for (uint32_t i = 0; i < 4u; ++i) {
       b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
@@ -762,24 +765,19 @@ TEST(SvppSeparateCompileCkptTest, IrCacheStructuralFingerprintMismatchHardEvicts
       b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
     }
   };
-  std::vector<uint8_t> digest_in;
-  push_u32(digest_in, kIrCacheSchemaVersion);
-  push_u64(digest_in, kIrCacheLayoutFingerprint ^ 0xA5A5A5A5A5A5A5A5ULL);
-  push_u32(digest_in, static_cast<uint32_t>(src_fp.size()));
-  digest_in.insert(digest_in.end(), src_fp.begin(), src_fp.end());
-  digest_in.insert(digest_in.end(), raw.begin() + static_cast<std::ptrdiff_t>(payload_off),
-                   raw.end());
-  const std::string stale_hex = ComputeSha256Hex(digest_in);
-  ASSERT_EQ(stale_hex.size(), 64u);
-  auto nibble = [](char c) -> uint8_t {
-    return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
-                                  : static_cast<uint8_t>(10 + (c - 'a'));
-  };
+  std::vector<uint8_t> fp_bytes;
+  push_u64(fp_bytes, kIrCacheLayoutFingerprint);
   std::vector<uint8_t> stale_raw = raw;
-  for (size_t i = 0; i < 32u; ++i) {
-    stale_raw[20u + i] =
-        static_cast<uint8_t>((nibble(stale_hex[i * 2u]) << 4u) | nibble(stale_hex[i * 2u + 1u]));
+  const auto fp_it = std::search(stale_raw.begin() + static_cast<std::ptrdiff_t>(payload_off),
+                                 stale_raw.end(), fp_bytes.begin(), fp_bytes.end());
+  ASSERT_NE(fp_it, stale_raw.end());
+  const uint64_t bad_fp = kIrCacheLayoutFingerprint ^ 0xA5A5A5A5A5A5A5A5ULL;
+  for (uint32_t i = 0; i < 8u; ++i) {
+    fp_it[static_cast<std::ptrdiff_t>(i)] = static_cast<uint8_t>((bad_fp >> (i * 8u)) & 0xFFu);
   }
+  const auto stale_digest = cache::Blake3Stream::HashBytes(
+      std::span<const uint8_t>(stale_raw.data() + payload_off, stale_raw.size() - payload_off));
+  std::copy(stale_digest.bytes.begin(), stale_digest.bytes.end(), stale_raw.begin() + 16);
   {
     std::ofstream ofs(stale_path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(ofs.is_open());
@@ -792,32 +790,26 @@ TEST(SvppSeparateCompileCkptTest, IrCacheStructuralFingerprintMismatchHardEvicts
   ASSERT_FALSE(evicted.has_value());
   EXPECT_EQ(evicted.error().code, ErrorCode::kIo);
 
-  // Forged legacy v1 magic (`0x01`) omitting `kIrCacheLayoutFingerprint` must also be rejected.
-  std::vector<uint8_t> legacy_digest_in;
-  push_u32(legacy_digest_in, kIrCacheSchemaVersion);
-  push_u32(legacy_digest_in, static_cast<uint32_t>(src_fp.size()));
-  legacy_digest_in.insert(legacy_digest_in.end(), src_fp.begin(), src_fp.end());
-  legacy_digest_in.insert(legacy_digest_in.end(),
-                          raw.begin() + static_cast<std::ptrdiff_t>(payload_off), raw.end());
-  const std::string legacy_hex = ComputeSha256Hex(legacy_digest_in);
-  ASSERT_EQ(legacy_hex.size(), 64u);
-  std::vector<uint8_t> legacy_raw = raw;
-  legacy_raw[4] = 0x01u;
-  for (size_t i = 0; i < 32u; ++i) {
-    legacy_raw[20u + i] =
-        static_cast<uint8_t>((nibble(legacy_hex[i * 2u]) << 4u) | nibble(legacy_hex[i * 2u + 1u]));
+  // Forged legacy SVIR\x01 and SVIR\x02 files must both be rejected cleanly.
+  for (uint8_t legacy_ver : {uint8_t{0x01u}, uint8_t{0x02u}}) {
+    std::vector<uint8_t> legacy_raw = {'S', 'V', 'I', 'R', legacy_ver, 0x00, 0x00, 0x00};
+    push_u32(legacy_raw, kIrCacheSchemaVersion);
+    push_u64(legacy_raw, 0u);
+    legacy_raw.resize(legacy_raw.size() + 32u, 0u);
+    push_u32(legacy_raw, static_cast<uint32_t>(src_fp.size()));
+    legacy_raw.insert(legacy_raw.end(), src_fp.begin(), src_fp.end());
+    const auto legacy_path = tmp.dir / ("legacy_v" + std::to_string(legacy_ver) + ".ircache");
+    {
+      std::ofstream ofs(legacy_path, std::ios::binary | std::ios::trunc);
+      ASSERT_TRUE(ofs.is_open());
+      ofs.write(reinterpret_cast<const char*>(legacy_raw.data()),
+                static_cast<std::streamsize>(legacy_raw.size()));
+      ASSERT_TRUE(ofs.good());
+    }
+    auto legacy_rejected = LoadSimDesignCache(legacy_path, src_fp);
+    ASSERT_FALSE(legacy_rejected.has_value());
+    EXPECT_EQ(legacy_rejected.error().code, ErrorCode::kIo);
   }
-  const auto legacy_path = tmp.dir / "legacy_v1.ircache";
-  {
-    std::ofstream ofs(legacy_path, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(ofs.is_open());
-    ofs.write(reinterpret_cast<const char*>(legacy_raw.data()),
-              static_cast<std::streamsize>(legacy_raw.size()));
-    ASSERT_TRUE(ofs.good());
-  }
-  auto legacy_rejected = LoadSimDesignCache(legacy_path, src_fp);
-  ASSERT_FALSE(legacy_rejected.has_value());
-  EXPECT_EQ(legacy_rejected.error().code, ErrorCode::kIo);
 
   // Atomic replacement overwrites stale file cleanly and restores loadability with no temp files.
   auto resaved = SaveSimDesignCache(*design, stale_path, src_fp);
@@ -883,8 +875,8 @@ endmodule
   auto a_tb = AnalyzeToLibrary({tb_sv}, tb_opts);
   ASSERT_TRUE(a_tb.has_value()) << a_tb.error().Format();
   ASSERT_EQ(a_tb->analyzed_units.size(), 1u);
-  ASSERT_TRUE(
-      std::filesystem::is_regular_file(lib_dir / "tb_lib" / a_tb->analyzed_units[0].cached_svdb_relpath));
+  ASSERT_TRUE(std::filesystem::is_regular_file(lib_dir / "tb_lib" /
+                                               a_tb->analyzed_units[0].cached_svdb_relpath));
 
   ElaborateSnapshotOptions eopts;
   eopts.lib_root_dir = lib_dir;

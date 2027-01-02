@@ -9,7 +9,7 @@
 ///        sequential equivalence checking (SEC) miter generation.
 ///
 /// Provides four related compilation and verification services:
-/// - SHA-256 content/schema-fingerprinted binary caching of `ir::SimDesign`.
+/// - Zero-copy `mmap` BLAKE3-verified FlatBuffers SoA binary caching (`SVPK`) of `ir::SimDesign`.
 /// - Static 2-state soundness checking and fused 4-state/2-state C++20 model
 ///   emission with zero `svpp` header dependencies.
 /// - Standalone shared-library compilation and RAII dynamic loading
@@ -43,13 +43,13 @@ using ir::kMaxDpiTypeKind;
 using ir::kMaxHvlKind;
 using ir::kMaxSysFuncKind;
 
-/// @brief Integrity metadata for a serialized `svpp::ir::SimDesign` binary cache.
+/// @brief Integrity metadata for a serialized `svpp::ir::SimDesign` binary `SVPK` IR pack cache.
 struct IrCacheMetadata {
-  uint32_t schema_version = kIrCacheSchemaVersion;  ///< Binary IR cache format version number.
+  uint32_t schema_version = kIrCacheSchemaVersion;  ///< Binary IR pack schema version number.
   uint64_t layout_fingerprint =
-      kIrCacheLayoutFingerprint;   ///< Compile-time 64-bit structural layout fingerprint.
-  uint64_t payload_bytes = 0u;     ///< Size of the serialized IR payload in bytes.
-  std::string content_sha256;      ///< Lowercase 64-char SHA-256 hex digest of the payload.
+      kIrCacheLayoutFingerprint;   ///< Compile-time 64-bit wire-schema compatibility fingerprint.
+  uint64_t payload_bytes = 0u;     ///< Size of the serialized FlatBuffers IR payload in bytes.
+  std::string content_sha256;      ///< Lowercase 64-char BLAKE3 hex digest from the SVPK envelope.
   std::string source_fingerprint;  ///< Caller-supplied source fingerprint stored in the cache.
 };
 
@@ -63,8 +63,8 @@ struct IrCacheMetadata {
 /// @return Lowercase 64-character hexadecimal SHA-256 digest string.
 [[nodiscard]] std::string ComputeSha256Hex(std::string_view text);
 
-/// @brief Serializes an elaborated `ir::SimDesign` to a binary IR cache with SHA-256 content and
-///        schema fingerprinting.
+/// @brief Serializes an elaborated `ir::SimDesign` to a 16-byte-aligned `SVPK` FlatBuffers SoA
+///        binary IR pack with BLAKE3 integrity verification and schema fingerprinting.
 /// @param design Elaborated simulation design IR to serialize.
 /// @param path Destination filesystem path for the cache file.
 /// @param source_fingerprint Optional caller-computed source fingerprint embedded for staleness
@@ -74,8 +74,8 @@ struct IrCacheMetadata {
                                                          const std::filesystem::path& path,
                                                          std::string_view source_fingerprint = {});
 
-/// @brief Loads and validates a binary `ir::SimDesign` cache, rejecting corrupted digests, schema
-///        mismatches, or stale source fingerprints.
+/// @brief Memory-maps, verifies, and hydrates a binary `SVPK` `ir::SimDesign` cache, rejecting
+///        corrupted BLAKE3 digests, schema/section mismatches, or stale source fingerprints.
 /// @param path Source filesystem path of the binary cache file.
 /// @param expected_source_fingerprint Optional expected source fingerprint; when non-empty, a
 ///                                    mismatch causes loading to fail.

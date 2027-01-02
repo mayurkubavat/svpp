@@ -1,103 +1,28 @@
 // =============================================================================
-// svpp_sim/src/ir_cache_serialize.cpp — File-Based SimDesign IR Cache + SHA-256
+// svpp_sim/src/ir_cache_serialize.cpp — SimDesign IR Pack Facade + SHA-256
 // =============================================================================
 
 /// @file ir_cache_serialize.cpp
-/// @brief SHA-256 keyed on-disk `.ircache` persistence built atop `svpp::ir` codec.
-
-#include <fmt/format.h>
-
-#ifdef _WIN32
-#include <process.h>
-#else
-#include <unistd.h>
-#endif
+/// @brief Zero-copy `mmap` `SVPK` IR pack cache facade built atop `svpp::ir`,
+///        plus standalone FIPS 180-4 SHA-256 digest helpers.
 
 #include <algorithm>
 #include <array>
-#include <atomic>
-#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <fstream>
 #include <span>
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 #include "svpp/ir/codec.hpp"
+#include "svpp/ir/mapped_view.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 
 namespace svpp::sim {
 
 namespace {
-
-constexpr std::array<uint8_t, 8> kIrCacheMagic = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
-
-void PushU32Le(std::vector<uint8_t>& buf, uint32_t v) {
-  for (uint32_t i = 0; i < 4u; ++i) {
-    buf.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-  }
-}
-
-void PushU64Le(std::vector<uint8_t>& buf, uint64_t v) {
-  for (uint32_t i = 0; i < 8u; ++i) {
-    buf.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-  }
-}
-
-void PushStrLe(std::vector<uint8_t>& buf, std::string_view s) {
-  PushU32Le(buf, static_cast<uint32_t>(s.size()));
-  buf.insert(buf.end(), s.begin(), s.end());
-}
-
-struct HeaderReader {
-  std::span<const uint8_t> data;
-  size_t pos = 0u;
-  bool ok = true;
-
-  bool Need(size_t n) noexcept {
-    if (!ok || n > data.size() - pos) {
-      ok = false;
-      return false;
-    }
-    return true;
-  }
-
-  uint32_t U32() noexcept {
-    if (!Need(4u)) {
-      return 0u;
-    }
-    uint32_t v = 0u;
-    for (uint32_t i = 0; i < 4u; ++i) {
-      v |= static_cast<uint32_t>(data[pos++]) << (i * 8u);
-    }
-    return v;
-  }
-
-  uint64_t U64() noexcept {
-    if (!Need(8u)) {
-      return 0u;
-    }
-    uint64_t v = 0u;
-    for (uint32_t i = 0; i < 8u; ++i) {
-      v |= static_cast<uint64_t>(data[pos++]) << (i * 8u);
-    }
-    return v;
-  }
-
-  std::string Str() {
-    const uint32_t n = U32();
-    if (!Need(n)) {
-      return {};
-    }
-    std::string s(reinterpret_cast<const char*>(data.data() + pos), n);
-    pos += n;
-    return s;
-  }
-};
 
 class Sha256State {
  public:
@@ -228,21 +153,6 @@ std::array<uint8_t, 32> Sha256Raw(std::span<const uint8_t> data) noexcept {
   return st.Finish();
 }
 
-std::array<uint8_t, 32> ComputeCacheDigest(uint32_t schema, uint64_t layout_fp,
-                                           std::string_view src_fp,
-                                           std::span<const uint8_t> payload) noexcept {
-  std::vector<uint8_t> prefix;
-  prefix.reserve(16u + src_fp.size());
-  PushU32Le(prefix, schema);
-  PushU64Le(prefix, layout_fp);
-  PushStrLe(prefix, src_fp);
-  Sha256State st;
-  st.Init();
-  st.Update(prefix);
-  st.Update(payload);
-  return st.Finish();
-}
-
 std::string BytesToHex(std::span<const uint8_t> bytes) {
   static constexpr std::string_view kHex = "0123456789abcdef";
   std::string out;
@@ -252,73 +162,6 @@ std::string BytesToHex(std::span<const uint8_t> bytes) {
     out.push_back(kHex[static_cast<unsigned>(b) & 0xFu]);
   }
   return out;
-}
-
-Status WriteIrCacheFileAtomic(const std::filesystem::path& path, std::span<const uint8_t> header,
-                              std::span<const uint8_t> payload) {
-  std::error_code ec;
-  if (path.has_parent_path()) {
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec) {
-      return std::unexpected(Error::Make(
-          ErrorCode::kIo, fmt::format("failed to create IR cache parent directory '{}': {}",
-                                      path.parent_path().string(), ec.message())));
-    }
-  }
-  static std::atomic<uint64_t> tmp_seq{0u};
-  const uint64_t seq = tmp_seq.fetch_add(1u, std::memory_order_relaxed);
-#ifdef _WIN32
-  const auto pid = static_cast<uint64_t>(::_getpid());
-#else
-  const auto pid = static_cast<uint64_t>(::getpid());
-#endif
-  std::filesystem::path tmp_path = path;
-  tmp_path += fmt::format(".tmp.{}.{}", pid, seq);
-  auto io_err = [](std::string_view verb, const std::filesystem::path& p, int err) {
-    return Error::Make(ErrorCode::kIo,
-                       err != 0 ? fmt::format("{} '{}': {}", verb, p.string(), std::strerror(err))
-                                : fmt::format("{} '{}'", verb, p.string()));
-  };
-  {
-    errno = 0;
-    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
-    if (!ofs.is_open()) {
-      return std::unexpected(io_err("failed to open IR cache", tmp_path, errno));
-    }
-    auto write_span = [&](std::span<const uint8_t> sp) {
-      if (!sp.empty()) {
-        ofs.write(reinterpret_cast<const char*>(sp.data()), static_cast<std::streamsize>(sp.size()));
-      }
-    };
-    write_span(header);
-    write_span(payload);
-    ofs.flush();
-    const bool write_ok = ofs.good();
-    const int write_err = errno;
-    ofs.close();
-    if (!write_ok || ofs.fail()) {
-      std::filesystem::remove(tmp_path, ec);
-      return std::unexpected(io_err("failed writing IR cache", path, write_err));
-    }
-  }
-  ec.clear();
-  std::filesystem::rename(tmp_path, path, ec);
-#ifdef _WIN32
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(path, rm_ec);
-    ec.clear();
-    std::filesystem::rename(tmp_path, path, ec);
-  }
-#endif
-  if (ec) {
-    std::error_code rm_ec;
-    std::filesystem::remove(tmp_path, rm_ec);
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo,
-        fmt::format("failed atomically installing IR cache '{}': {}", path.string(), ec.message())));
-  }
-  return OkStatus();
 }
 
 }  // namespace
@@ -335,91 +178,37 @@ std::string ComputeSha256Hex(std::string_view text) {
 Result<IrCacheMetadata> SaveSimDesignCache(const ir::SimDesign& design,
                                            const std::filesystem::path& path,
                                            std::string_view source_fingerprint) {
-  SVPP_ASSIGN_OR_RETURN(const std::vector<uint8_t> payload, ir::SerializeDesignPayload(design));
-  const std::string src_fp =
-      source_fingerprint.empty() ? ComputeSha256Hex(payload) : std::string(source_fingerprint);
-  const auto digest =
-      ComputeCacheDigest(kIrCacheSchemaVersion, kIrCacheLayoutFingerprint, src_fp, payload);
-  const std::string digest_hex = BytesToHex(digest);
-
-  std::vector<uint8_t> hdr_buf;
-  hdr_buf.reserve(8u + 4u + 8u + 32u + 4u + src_fp.size());
-  hdr_buf.insert(hdr_buf.end(), kIrCacheMagic.begin(), kIrCacheMagic.end());
-  PushU32Le(hdr_buf, kIrCacheSchemaVersion);
-  PushU64Le(hdr_buf, payload.size());
-  hdr_buf.insert(hdr_buf.end(), digest.begin(), digest.end());
-  PushStrLe(hdr_buf, src_fp);
-
-  SVPP_RETURN_IF_ERROR(WriteIrCacheFileAtomic(path, hdr_buf, payload));
+  std::string blake3_hex;
+  uint64_t payload_bytes = 0u;
+  SVPP_RETURN_IF_ERROR(
+      ir::SaveSimDesignPack(design, path, source_fingerprint, &blake3_hex, &payload_bytes));
   return IrCacheMetadata{
       .schema_version = kIrCacheSchemaVersion,
       .layout_fingerprint = kIrCacheLayoutFingerprint,
-      .payload_bytes = payload.size(),
-      .content_sha256 = digest_hex,
-      .source_fingerprint = src_fp,
+      .payload_bytes = payload_bytes,
+      .content_sha256 = std::move(blake3_hex),
+      .source_fingerprint = std::string(source_fingerprint),
   };
 }
 
 Result<ir::SimDesign> LoadSimDesignCache(const std::filesystem::path& path,
                                          std::string_view expected_source_fingerprint,
                                          IrCacheMetadata* out_meta) {
-  std::ifstream ifs(path, std::ios::binary);
-  if (!ifs.is_open()) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("IR cache '{}' not found", path.string())));
-  }
-  ifs.seekg(0, std::ios::end);
-  const std::streampos end_pos = ifs.tellg();
-  std::vector<uint8_t> raw;
-  if (end_pos > 0) {
-    ifs.seekg(0, std::ios::beg);
-    raw.resize(static_cast<size_t>(end_pos));
-    ifs.read(reinterpret_cast<char*>(raw.data()), static_cast<std::streamsize>(raw.size()));
-    raw.resize(static_cast<size_t>(ifs.gcount()));
-  }
-  if (raw.size() < 8u + 4u + 8u + 32u + 4u) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache file is truncated"));
-  }
-  if (!std::equal(kIrCacheMagic.begin(), kIrCacheMagic.end(), raw.begin())) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache magic header mismatch"));
-  }
-  HeaderReader hdr{.data = raw, .pos = 8u, .ok = true};
-  const uint32_t schema = hdr.U32();
-  if (schema != kIrCacheSchemaVersion) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo, fmt::format("IR cache schema mismatch: {}", schema)));
-  }
-  const uint64_t payload_len = hdr.U64();
-  std::array<uint8_t, 32> stored_digest{};
-  if (!hdr.Need(32u)) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "truncated IR cache digest"));
-  }
-  std::memcpy(stored_digest.data(), raw.data() + hdr.pos, 32u);
-  hdr.pos += 32u;
-  const std::string src_fp = hdr.Str();
-  if (!hdr.ok || raw.size() - hdr.pos != payload_len) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache payload length mismatch"));
-  }
-  if (!expected_source_fingerprint.empty() && src_fp != expected_source_fingerprint) {
-    return std::unexpected(Error::Make(ErrorCode::kIo, "IR cache source fingerprint mismatch"));
-  }
-  const std::span<const uint8_t> payload_span(raw.data() + hdr.pos,
-                                              static_cast<size_t>(payload_len));
-  if (ComputeCacheDigest(schema, kIrCacheLayoutFingerprint, src_fp, payload_span) !=
-      stored_digest) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kIo,
-                    "IR cache SHA-256 integrity or structural layout fingerprint mismatch"));
-  }
-  SVPP_ASSIGN_OR_RETURN(ir::SimDesign design, ir::DeserializeDesignPayload(payload_span));
-  if (out_meta != nullptr) {
-    *out_meta = IrCacheMetadata{
-        .schema_version = schema,
-        .layout_fingerprint = kIrCacheLayoutFingerprint,
-        .payload_bytes = payload_len,
-        .content_sha256 = BytesToHex(stored_digest),
-        .source_fingerprint = src_fp,
-    };
+  ir::SimDesign design;
+  {
+    SVPP_ASSIGN_OR_RETURN(const auto view,
+                          ir::MappedSimDesignView::Open(path, expected_source_fingerprint));
+    SVPP_ASSIGN_OR_RETURN(design, view.Hydrate());
+    if (out_meta != nullptr) {
+      const ir::IrPackMetadata meta = view.Metadata();
+      *out_meta = IrCacheMetadata{
+          .schema_version = meta.schema_version,
+          .layout_fingerprint = meta.layout_fingerprint,
+          .payload_bytes = meta.payload_bytes,
+          .content_sha256 = meta.content_blake3,
+          .source_fingerprint = meta.source_fingerprint,
+      };
+    }
   }
   return design;
 }

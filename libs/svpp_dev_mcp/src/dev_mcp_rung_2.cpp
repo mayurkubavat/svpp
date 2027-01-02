@@ -17,14 +17,21 @@
 
 #include "dev_mcp_internal.hpp"
 #include "svpp/base/text_util.hpp"
+#include "svpp/ir/codec.hpp"
+#include "svpp/ir/mapped_view.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 
 namespace svpp::dev_mcp {
 
 namespace {
 
-constexpr std::array<uint8_t, 8> kExpectedIrCacheMagic = {'S', 'V', 'I', 'R',
-                                                          0x02, 0x00, 0x00, 0x00};
+uint64_t ReadU64Le(const uint8_t* p) noexcept {
+  uint64_t v = 0u;
+  for (uint32_t i = 0; i < 8u; ++i) {
+    v |= static_cast<uint64_t>(p[i]) << (i * 8u);
+  }
+  return v;
+}
 
 std::string HexBytes(const uint8_t* data, size_t n) {
   std::string out;
@@ -94,10 +101,9 @@ Result<std::string> HandleIrInspect(DevMcpState& state, yyjson_val* args, size_t
     }
   } else if (section == "processes") {
     for (const auto& p : design.processes) {
-      const std::string sp =
-          (p.scope.IsValid() && p.scope.Index() < design.scopes.size())
-              ? design.scopes[p.scope.Index()].full_path
-              : "";
+      const std::string sp = (p.scope.IsValid() && p.scope.Index() < design.scopes.size())
+                                 ? design.scopes[p.scope.Index()].full_path
+                                 : "";
       if (!MatchGlob(name_glob, sp)) {
         continue;
       }
@@ -221,14 +227,14 @@ Result<std::string> HandleIrCacheInspect(DevMcpState& state, yyjson_val* args,
   std::error_code ec;
   const auto st = std::filesystem::status(cache_path, ec);
   if (ec || !std::filesystem::exists(st)) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo, fmt::format("cannot stat '{}': {}", cache_path.string(),
-                                    ec ? ec.message() : "no such file")));
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo, fmt::format("cannot stat '{}': {}", cache_path.string(),
+                                                ec ? ec.message() : "no such file")));
   }
   if (!std::filesystem::is_regular_file(st)) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kIo,
-        fmt::format("refusing to inspect non-regular file '{}'", cache_path.string())));
+    return std::unexpected(
+        Error::Make(ErrorCode::kIo,
+                    fmt::format("refusing to inspect non-regular file '{}'", cache_path.string())));
   }
   const uintmax_t file_bytes = std::filesystem::file_size(cache_path, ec);
   if (ec) {
@@ -237,13 +243,13 @@ Result<std::string> HandleIrCacheInspect(DevMcpState& state, yyjson_val* args,
         fmt::format("cannot determine size of '{}': {}", cache_path.string(), ec.message())));
   }
   if (file_bytes > kMaxReadFileBytes) {
-    return std::unexpected(Error::Make(
-        ErrorCode::kResourceLimit,
-        fmt::format("cache file '{}' size {} exceeds limit of {} bytes", cache_path.string(),
-                    file_bytes, kMaxReadFileBytes)));
+    return std::unexpected(
+        Error::Make(ErrorCode::kResourceLimit,
+                    fmt::format("cache file '{}' size {} exceeds limit of {} bytes",
+                                cache_path.string(), file_bytes, kMaxReadFileBytes)));
   }
 
-  std::array<uint8_t, 20> hdr{};
+  std::array<uint8_t, 16> hdr{};
   size_t hdr_bytes = 0u;
   {
     std::ifstream ifs(cache_path, std::ios::binary);
@@ -261,23 +267,31 @@ Result<std::string> HandleIrCacheInspect(DevMcpState& state, yyjson_val* args,
 
   bool magic_valid = false;
   std::string magic_hex;
-  uint32_t schema_ver = 0;
   uint64_t payload_bytes = 0;
   if (hdr_bytes >= 8u) {
     magic_hex = HexBytes(hdr.data(), 8u);
-    magic_valid = std::memcmp(hdr.data(), kExpectedIrCacheMagic.data(), 8u) == 0;
+    magic_valid = std::memcmp(hdr.data(), ir::kIrPackEnvelopeMagic.data(), 8u) == 0;
   }
-  if (hdr_bytes >= 20u) {
-    std::memcpy(&schema_ver, hdr.data() + 8u, sizeof(uint32_t));
-    std::memcpy(&payload_bytes, hdr.data() + 12u, sizeof(uint64_t));
+  if (hdr_bytes >= 16u) {
+    payload_bytes = ReadU64Le(hdr.data() + 8u);
   }
 
-  sim::IrCacheMetadata meta{};
-  auto load_res = sim::LoadSimDesignCache(cache_path, {}, &meta);
+  ir::IrPackMetadata meta{};
+  bool valid = false;
+  std::string validation_error;
+  {
+    auto view_res = ir::MappedSimDesignView::Open(cache_path);
+    if (view_res.has_value()) {
+      valid = true;
+      meta = view_res->Metadata();
+    } else {
+      validation_error = view_res.error().Format();
+    }
+  }
   temp_guard.Cleanup();
 
-  const bool valid = load_res.has_value();
-  const bool schema_match = (schema_ver == sim::kIrCacheSchemaVersion);
+  const uint32_t schema_ver = valid ? meta.schema_version : 0u;
+  const bool schema_match = valid && (schema_ver == sim::kIrCacheSchemaVersion);
   const bool layout_match = valid && (meta.layout_fingerprint == sim::kIrCacheLayoutFingerprint);
 
   yyjson_mut_doc* doc = yyjson_mut_doc_new(nullptr);
@@ -292,19 +306,25 @@ Result<std::string> HandleIrCacheInspect(DevMcpState& state, yyjson_val* args,
   const std::string exp_fp = fmt::format("{:016x}", sim::kIrCacheLayoutFingerprint);
   const std::string act_fp = valid ? fmt::format("{:016x}", meta.layout_fingerprint) : "";
   yyjson_mut_obj_add_strncpy(doc, root, "layout_fingerprint", act_fp.data(), act_fp.size());
-  yyjson_mut_obj_add_strncpy(doc, root, "expected_layout_fingerprint", exp_fp.data(), exp_fp.size());
+  yyjson_mut_obj_add_strncpy(doc, root, "expected_layout_fingerprint", exp_fp.data(),
+                             exp_fp.size());
   yyjson_mut_obj_add_bool(doc, root, "layout_match", layout_match);
   yyjson_mut_obj_add_uint(doc, root, "file_bytes", static_cast<uint64_t>(file_bytes));
   yyjson_mut_obj_add_uint(doc, root, "payload_bytes", valid ? meta.payload_bytes : payload_bytes);
   yyjson_mut_obj_add_bool(doc, root, "valid", valid);
   if (valid) {
-    yyjson_mut_obj_add_strncpy(doc, root, "content_sha256", meta.content_sha256.data(),
-                               meta.content_sha256.size());
+    yyjson_mut_obj_add_uint(doc, root, "container_version", meta.container_version);
+    yyjson_mut_obj_add_uint(doc, root, "scope_count", meta.scope_count);
+    yyjson_mut_obj_add_uint(doc, root, "signal_count", meta.signal_count);
+    yyjson_mut_obj_add_uint(doc, root, "array_count", meta.array_count);
+    yyjson_mut_obj_add_uint(doc, root, "process_count", meta.process_count);
+    yyjson_mut_obj_add_strncpy(doc, root, "content_sha256", meta.content_blake3.data(),
+                               meta.content_blake3.size());
     yyjson_mut_obj_add_strncpy(doc, root, "source_fingerprint", meta.source_fingerprint.data(),
                                meta.source_fingerprint.size());
   } else {
-    const std::string err_s = load_res.error().Format();
-    yyjson_mut_obj_add_strncpy(doc, root, "validation_error", err_s.data(), err_s.size());
+    yyjson_mut_obj_add_strncpy(doc, root, "validation_error", validation_error.data(),
+                               validation_error.size());
   }
   return EnforceBudgetJson(WriteMutDoc(doc), budget_bytes);
 }

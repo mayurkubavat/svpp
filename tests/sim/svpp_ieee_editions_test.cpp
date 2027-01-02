@@ -16,8 +16,10 @@
 
 #include "sv/sema/design_index.hpp"
 #include "sv/sema/type_resolver.hpp"
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/frontend/separate_compile.hpp"
+#include "svpp/ir/ir_pack_generated.h"
 #include "svpp/sim/crv_port.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
@@ -2518,33 +2520,17 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
       b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
     }
   };
-  auto push_str = [&](std::vector<uint8_t>& b, std::string_view s) {
-    push_u32(b, static_cast<uint32_t>(s.size()));
-    b.insert(b.end(), s.begin(), s.end());
-  };
-  auto write_crafted_cache = [&](const std::filesystem::path& path, std::string_view fp,
-                                 const std::vector<uint8_t>& payload) {
-    std::vector<uint8_t> digest_in;
-    push_u32(digest_in, svpp::sim::kIrCacheSchemaVersion);
-    push_u64(digest_in, svpp::sim::kIrCacheLayoutFingerprint);
-    push_str(digest_in, fp);
-    digest_in.insert(digest_in.end(), payload.begin(), payload.end());
-    const std::string hex = svpp::sim::ComputeSha256Hex(digest_in);
-    ASSERT_EQ(hex.size(), 64u);
-    auto nibble = [](char c) -> uint8_t {
-      return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
-                                    : static_cast<uint8_t>(10 + (c - 'a'));
-    };
-    std::array<uint8_t, 32> digest{};
-    for (size_t i = 0; i < 32u; ++i) {
-      digest[i] = static_cast<uint8_t>((nibble(hex[i * 2u]) << 4u) | nibble(hex[i * 2u + 1u]));
-    }
-    std::vector<uint8_t> file_bytes = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
-    push_u32(file_bytes, svpp::sim::kIrCacheSchemaVersion);
+  auto write_svpk_cache = [&](const std::filesystem::path& path, std::span<const uint8_t> payload,
+                              std::span<const uint8_t> trailing_bytes = {}) {
+    std::vector<uint8_t> file_bytes;
+    file_bytes.reserve(svpp::ir::kIrPackEnvelopeBytes + payload.size() + trailing_bytes.size());
+    file_bytes.insert(file_bytes.end(), svpp::ir::kIrPackEnvelopeMagic.begin(),
+                      svpp::ir::kIrPackEnvelopeMagic.end());
     push_u64(file_bytes, static_cast<uint64_t>(payload.size()));
-    file_bytes.insert(file_bytes.end(), digest.begin(), digest.end());
-    push_str(file_bytes, fp);
+    const auto digest = svpp::cache::Blake3Stream::HashBytes(payload);
+    file_bytes.insert(file_bytes.end(), digest.bytes.begin(), digest.bytes.end());
     file_bytes.insert(file_bytes.end(), payload.begin(), payload.end());
+    file_bytes.insert(file_bytes.end(), trailing_bytes.begin(), trailing_bytes.end());
     std::ofstream ofs(path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(ofs.is_open());
     ofs.write(reinterpret_cast<const char*>(file_bytes.data()),
@@ -2552,60 +2538,63 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
     ASSERT_TRUE(ofs.good());
   };
 
-  auto build_single_scope_payload = [&](uint8_t err_handling_byte, bool with_logic_bomb,
-                                        bool truncated_logic_words) {
-    std::vector<uint8_t> p;
-    push_u32(p, static_cast<uint32_t>(-9));  // timescale.unit_exp
-    push_u32(p, static_cast<uint32_t>(-9));  // timescale.precision_exp
-    push_u32(p, 0u);                         // files
-    push_u32(p, 1u);                         // scopes
-    push_u32(p, 0u);                         // sc.id
-    push_u32(p, 0xFFFF'FFFFu);               // sc.parent
-    push_str(p, "t");                        // sc.name
-    push_str(p, "t");                        // sc.full_path
-    push_str(p, "t");                        // sc.module_name
-    push_u32(p, static_cast<uint32_t>(-9));  // sc.timescale.unit_exp
-    push_u32(p, static_cast<uint32_t>(-9));  // sc.timescale.precision_exp
-    for (int i = 0; i < 7; ++i) {
-      p.push_back(0u);  // has_timescale..allow_debug
-    }
-    p.push_back(err_handling_byte);  // ip_rights.error_handling
-    for (int i = 0; i < 5; ++i) {
-      push_u32(p, 0u);  // viewport_signals, children, signals, signal_aliases, arrays
-    }
+  auto build_single_scope_payload = [&](std::string_view fp, uint8_t err_handling_byte,
+                                        bool with_logic_bomb, bool truncated_logic_words) {
+    flatbuffers::FlatBufferBuilder fbb(512);
+    const auto fp_off = fbb.CreateString(fp.data(), fp.size());
+    const auto hdr = svpp::ir_pack::CreateIrPackHeader(
+        fbb, svpp::ir::kIrPackContainerVersion, svpp::sim::kIrCacheSchemaVersion,
+        svpp::sim::kIrCacheLayoutFingerprint, fp_off, -9, -9);
+
+    // String pool: 0="", 1="t", 2="bomb"
+    const std::vector<uint8_t> sp_blob = {'t', 'b', 'o', 'm', 'b'};
+    const std::vector<uint32_t> sp_offs = {0u, 0u, 1u, 5u};
+    const auto sp = svpp::ir_pack::CreateStringPoolSection(fbb, fbb.CreateVector(sp_blob),
+                                                           fbb.CreateVector(sp_offs));
+
+    flatbuffers::Offset<svpp::ir_pack::Logic4PoolSection> l4_off = 0;
+    std::vector<svpp::ir_pack::StrLogicPairFb> lps;
     if (with_logic_bomb) {
-      push_u32(p, 1u);  // localparams count
-      push_str(p, "bomb");
+      lps.emplace_back(2u, 0u);
       if (truncated_logic_words) {
-        push_u32(p, 32768u);  // w = 32768 bits -> wc = 1024 words (8192 bytes)
-        p.push_back(0u);      // signed
-        push_u32(p, 1024u);   // wc matches WordCount(w), but 0 payload bytes remain!
-        return p;
+        // w = 32768 bits -> wc = 1024 words matches WordCount(w), but words pool is empty!
+        const std::vector<svpp::ir_pack::Logic4DescFb> entries = {
+            svpp::ir_pack::Logic4DescFb(32768u, 0u, 1024u, 0u),
+        };
+        l4_off = svpp::ir_pack::CreateLogic4PoolSection(
+            fbb, fbb.CreateVector(std::vector<uint32_t>{}), fbb.CreateVectorOfStructs(entries));
+      } else {
+        // 1 GiB width/word-count mismatch (wc = 1 != WordCount(0xFFFF'FF00u)).
+        const std::vector<svpp::ir_pack::Logic4DescFb> entries = {
+            svpp::ir_pack::Logic4DescFb(0xFFFF'FF00u, 0u, 1u, 0u),
+        };
+        const std::vector<uint32_t> words = {0u, 0u};
+        l4_off = svpp::ir_pack::CreateLogic4PoolSection(fbb, fbb.CreateVector(words),
+                                                        fbb.CreateVectorOfStructs(entries));
       }
-      push_u32(p, 0xFFFF'FF00u);  // 1 GiB width/word-count mismatch
-      p.push_back(0u);            // signed
-      push_u32(p, 1u);            // wc = 1 != WordCount(w)
-      push_u32(p, 0u);            // vw[0]
-      push_u32(p, 0u);            // xw[0]
-    } else {
-      push_u32(p, 0u);  // localparams
     }
-    push_u32(p, 0u);  // scope.subprograms
-    push_u32(p, 0u);  // scope.template_sig_table
-    push_u32(p, 0u);  // scope.template_arr_table
-    for (int i = 0; i < 33; ++i) {
-      push_u32(p, 0u);  // struct_field_layouts..processes (19) + gls (5) + gate_switch (9)
-    }
-    return p;
+
+    const std::vector<svpp::ir_pack::ScopeRowFb> rows = {
+        svpp::ir_pack::ScopeRowFb(0u, 0xFFFF'FFFFu, 1u, 1u, 1u, -9, -9, 0u, err_handling_byte, 0u,
+                                  0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u,
+                                  static_cast<uint32_t>(lps.size()), 0u, 0u),
+    };
+    const auto scopes =
+        svpp::ir_pack::CreateScopesSection(fbb, fbb.CreateVectorOfStructs(rows), 0, 0, 0, 0, 0, 0,
+                                           0, lps.empty() ? 0 : fbb.CreateVectorOfStructs(lps), 0);
+    const auto root = svpp::ir_pack::CreateIrPack(fbb, hdr, sp, 0, l4_off, 0, scopes);
+    svpp::ir_pack::FinishIrPackBuffer(fbb, root);
+    return std::vector<uint8_t>(fbb.GetBufferPointer(), fbb.GetBufferPointer() + fbb.GetSize());
   };
 
   const std::filesystem::path tmp_path =
       std::filesystem::temp_directory_path() / "svpp_ircache_v7_negative.ircache";
   std::error_code ec;
 
-  // Baseline valid crafted payload succeeds (proves byte layout matches v7 codec).
-  const std::vector<uint8_t> valid_payload = build_single_scope_payload(0u, false, false);
-  write_crafted_cache(tmp_path, "fp_valid", valid_payload);
+  // Baseline valid crafted SVPK payload succeeds.
+  const std::vector<uint8_t> valid_payload =
+      build_single_scope_payload("fp_valid", 0u, false, false);
+  write_svpk_cache(tmp_path, valid_payload);
   {
     auto ok = svpp::sim::LoadSimDesignCache(tmp_path, "fp_valid");
     ASSERT_TRUE(ok.has_value()) << ok.error().message;
@@ -2614,7 +2603,7 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
   }
 
   // (a) Out-of-range enum byte (`IpErrorHandling = 0xFF`).
-  write_crafted_cache(tmp_path, "fp_bad_enum", build_single_scope_payload(0xFFu, false, false));
+  write_svpk_cache(tmp_path, build_single_scope_payload("fp_bad_enum", 0xFFu, false, false));
   {
     auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_bad_enum");
     ASSERT_FALSE(bad.has_value());
@@ -2622,39 +2611,71 @@ TEST(SvppIeeeEditionsTest, IrCacheV7NegativeCorruptionAndUnsupportedGuards) {
   }
 
   // (b1) Crafted `Logic4` width/word-count mismatch (would have tried ~1 GiB allocation).
-  write_crafted_cache(tmp_path, "fp_logic_mismatch", build_single_scope_payload(0u, true, false));
+  write_svpk_cache(tmp_path, build_single_scope_payload("fp_logic_mismatch", 0u, true, false));
   {
     auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_logic_mismatch");
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
   }
 
-  // (b2) Crafted `Logic4` matching `WordCount(w) == wc` but exceeding remaining payload bytes.
-  write_crafted_cache(tmp_path, "fp_logic_trunc", build_single_scope_payload(0u, true, true));
+  // (b2) Crafted `Logic4` matching `WordCount(w) == wc` but exceeding remaining pool words.
+  write_svpk_cache(tmp_path, build_single_scope_payload("fp_logic_trunc", 0u, true, true));
   {
     auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_logic_trunc");
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
   }
 
-  // (c) Crafted `ReadCount` > remaining payload bytes (within `kMaxCacheElements`).
+  // (c) Crafted oversized FlatBuffers vector count bomb (500,000 files in tiny payload).
   {
-    std::vector<uint8_t> count_bomb;
-    push_u32(count_bomb, static_cast<uint32_t>(-9));
-    push_u32(count_bomb, static_cast<uint32_t>(-9));
-    push_u32(count_bomb, 500'000u);  // files count > 0 remaining bytes
-    write_crafted_cache(tmp_path, "fp_count_bomb", count_bomb);
+    flatbuffers::FlatBufferBuilder fbb(256);
+    const auto hdr = svpp::ir_pack::CreateIrPackHeader(
+        fbb, svpp::ir::kIrPackContainerVersion, svpp::sim::kIrCacheSchemaVersion,
+        svpp::sim::kIrCacheLayoutFingerprint, fbb.CreateString("fp_count_bomb"), -9, -9);
+    const std::vector<uint8_t> sp_blob = {'x'};
+    const std::vector<uint32_t> sp_offs = {0u, 0u, 1u};
+    const auto sp = svpp::ir_pack::CreateStringPoolSection(fbb, fbb.CreateVector(sp_blob),
+                                                           fbb.CreateVector(sp_offs));
+    const std::vector<svpp::ir_pack::SourceFileFb> files_vec = {
+        svpp::ir_pack::SourceFileFb(0x24681357u, 1u, 0u, 0u, 0u),
+    };
+    const auto files = svpp::ir_pack::CreateFilesSection(fbb, fbb.CreateVectorOfStructs(files_vec));
+    svpp::ir_pack::FinishIrPackBuffer(fbb, svpp::ir_pack::CreateIrPack(fbb, hdr, sp, 0, 0, files));
+    std::vector<uint8_t> count_bomb(fbb.GetBufferPointer(), fbb.GetBufferPointer() + fbb.GetSize());
+    const std::vector<uint8_t> needle = {0x01u, 0x00u, 0x00u, 0x00u, 0x57u, 0x13u, 0x68u, 0x24u};
+    const auto it = std::search(count_bomb.begin(), count_bomb.end(), needle.begin(), needle.end());
+    ASSERT_NE(it, count_bomb.end());
+    const uint32_t bomb_n = 500'000u;
+    for (uint32_t i = 0; i < 4u; ++i) {
+      it[static_cast<std::ptrdiff_t>(i)] = static_cast<uint8_t>((bomb_n >> (i * 8u)) & 0xFFu);
+    }
+    write_svpk_cache(tmp_path, count_bomb);
     auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_count_bomb");
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
   }
 
-  // (d) Trailing unconsumed bytes after valid payload.
+  // (d) Trailing unconsumed bytes after valid SVPK envelope.
   {
-    std::vector<uint8_t> trailing = valid_payload;
-    trailing.push_back(0x42u);
-    write_crafted_cache(tmp_path, "fp_trailing", trailing);
-    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_trailing");
+    const std::vector<uint8_t> trailing_bytes = {0x42u};
+    write_svpk_cache(tmp_path, valid_payload, trailing_bytes);
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_valid");
+    ASSERT_FALSE(bad.has_value());
+    EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
+  }
+
+  // (d2) Legacy SVIR\x02 file magic must be rejected cleanly.
+  {
+    std::vector<uint8_t> legacy = {'S', 'V', 'I', 'R', 0x02, 0x00, 0x00, 0x00};
+    push_u32(legacy, svpp::sim::kIrCacheSchemaVersion);
+    push_u64(legacy, 0u);
+    legacy.resize(legacy.size() + 36u, 0u);
+    std::ofstream ofs(tmp_path, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(ofs.is_open());
+    ofs.write(reinterpret_cast<const char*>(legacy.data()),
+              static_cast<std::streamsize>(legacy.size()));
+    ofs.close();
+    auto bad = svpp::sim::LoadSimDesignCache(tmp_path, "fp_valid");
     ASSERT_FALSE(bad.has_value());
     EXPECT_EQ(bad.error().code, svpp::ErrorCode::kIo);
   }

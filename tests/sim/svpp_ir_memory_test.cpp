@@ -26,9 +26,11 @@
 #include <utility>
 #include <vector>
 
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/frontend/ip_protect.hpp"
 #include "svpp/frontend/lower.hpp"
 #include "svpp/ir/design.hpp"
+#include "svpp/ir/ir_pack_generated.h"
 #include "svpp/sim/code_coverage.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 #include "svpp/sim/kernel.hpp"
@@ -1504,98 +1506,47 @@ endmodule
     save_and_expect_io_error(d, "tagged_slot_in_non_templated_proc");
   }
 
-  // (5) Crafted raw `.ircache` v8 payload with OOB struct_layout_id on a SimSignal.
+  // (5) Crafted valid-envelope SVPK FlatBuffer with OOB struct_layout_id on a SimSignal.
   {
-    auto push_u32 = [](std::vector<uint8_t>& b, uint32_t v) {
-      for (uint32_t i = 0; i < 4u; ++i) {
-        b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-      }
-    };
-    auto push_u64 = [](std::vector<uint8_t>& b, uint64_t v) {
-      for (uint32_t i = 0; i < 8u; ++i) {
-        b.push_back(static_cast<uint8_t>((v >> (i * 8u)) & 0xFFu));
-      }
-    };
-    auto push_str = [&](std::vector<uint8_t>& b, std::string_view s) {
-      push_u32(b, static_cast<uint32_t>(s.size()));
-      b.insert(b.end(), s.begin(), s.end());
-    };
-    std::vector<uint8_t> payload;
-    push_u32(payload, static_cast<uint32_t>(-9));  // timescale.unit_exp
-    push_u32(payload, static_cast<uint32_t>(-9));  // timescale.precision_exp
-    push_u32(payload, 0u);                         // files
-    push_u32(payload, 0u);                         // scopes
-    push_u32(payload, 0u);                         // struct_field_layouts (empty!)
-    push_u32(payload, 1u);                         // signals count = 1
-    // Minimal SimSignal with struct_layout_idx = OptionalU32(5u) (OOB >= 0)!
-    push_u32(payload, 0u);  // id
-    push_u32(payload, 0u);  // scope
-    push_str(payload, "s");
-    push_str(payload, "s");
-    push_u32(payload, 8u);            // width
-    push_u32(payload, 7u);            // msb
-    push_u32(payload, 0u);            // lsb
-    payload.push_back(0u);            // is_signed
-    payload.push_back(1u);            // four_state
-    payload.push_back(0u);            // net_kind
-    payload.push_back(0u);            // hvl_kind
-    push_u32(payload, 0xFFFF'FFFFu);  // class_id
-    payload.push_back(0u);            // covergroup_id
-    payload.push_back(0u);            // enum_id
-    payload.push_back(0u);            // hvl_key_is_string
-    push_u32(payload, 0xFFFF'FFFFu);  // hvl_key_class_id
-    payload.push_back(0u);            // hvl_key_enum_id
-    payload.push_back(0u);            // hvl_elem_is_string
-    payload.push_back(0u);            // hvl_elem_is_real
-    payload.push_back(0u);            // hvl_elem_kind
-    push_u32(payload, 1u);            // hvl_elem_width
-    payload.push_back(0u);            // hvl_elem_signed
-    payload.push_back(1u);            // hvl_elem_four_state
-    push_u32(payload, 0u);            // queue_capacity
-    push_u32(payload, 0u);            // elem_queue_capacity
-    push_u32(payload, 0u);            // fixed_array_size
-    push_u64(payload, 0u);            // fixed_array_lo
-    payload.push_back(0u);            // fixed_array_descending
-    payload.push_back(0u);            // is_port
-    payload.push_back(0u);            // is_input_port
-    payload.push_back(0u);            // is_inout
-    push_u32(payload, 8u);            // init_val width
-    payload.push_back(0u);            // init_val signed
-    push_u32(payload, 1u);            // init_val wc
-    push_u32(payload, 0u);            // vw[0]
-    push_u32(payload, 0u);            // xw[0]
-    push_u32(payload, 0xFFFF'FFFFu);  // backing_net
-    push_u32(payload, 0u);            // loc.file
-    push_u32(payload, 0u);            // loc.line
-    push_u32(payload, 0u);            // loc.column
-    payload.push_back(0u);            // is_real
-    payload.push_back(0u);            // is_shortreal
-    payload.push_back(0u);            // is_user_nettype
-    payload.push_back(0u);            // is_const
-    payload.push_back(0u);            // ip_protected
-    payload.push_back(1u);            // struct_layout_idx.has_value = true
-    push_u32(payload, 5u);            // OOB layout index 5 >= 0!
-    for (int i = 0; i < 15; ++i) {
-      push_u32(payload, 0u);
-    }
-
     const std::string fp = "oob_struct_layout_id";
-    std::vector<uint8_t> digest_in;
-    push_u32(digest_in, 8u);
-    push_str(digest_in, fp);
-    digest_in.insert(digest_in.end(), payload.begin(), payload.end());
-    const std::string hex = svpp::sim::ComputeSha256Hex(digest_in);
-    auto nib = [](char c) -> uint8_t {
-      return (c >= '0' && c <= '9') ? static_cast<uint8_t>(c - '0')
-                                    : static_cast<uint8_t>(10 + (c - 'a'));
+    flatbuffers::FlatBufferBuilder fbb(512);
+    const auto hdr = svpp::ir_pack::CreateIrPackHeader(
+        fbb, svpp::ir::kIrPackContainerVersion, svpp::sim::kIrCacheSchemaVersion,
+        svpp::sim::kIrCacheLayoutFingerprint, fbb.CreateString(fp), -9, -9);
+    const std::vector<uint8_t> sp_blob = {'s'};
+    const std::vector<uint32_t> sp_offs = {0u, 0u, 1u};
+    const auto sp = svpp::ir_pack::CreateStringPoolSection(fbb, fbb.CreateVector(sp_blob),
+                                                           fbb.CreateVector(sp_offs));
+    const std::vector<uint32_t> l4_words = {0u, 0u};
+    const std::vector<svpp::ir_pack::Logic4DescFb> l4_entries = {
+        svpp::ir_pack::Logic4DescFb(8u, 0u, 1u, 0u),
     };
-    std::vector<uint8_t> raw = {'S', 'V', 'I', 'R', 0x01, 0x00, 0x00, 0x00};
-    push_u32(raw, 8u);
-    push_u64(raw, payload.size());
-    for (size_t i = 0; i < 32u; ++i) {
-      raw.push_back(static_cast<uint8_t>((nib(hex[i * 2u]) << 4u) | nib(hex[i * 2u + 1u])));
+    const auto l4 = svpp::ir_pack::CreateLogic4PoolSection(fbb, fbb.CreateVector(l4_words),
+                                                           fbb.CreateVectorOfStructs(l4_entries));
+    // Empty struct_layouts (layout_offsets = {0u} -> 0 layouts).
+    const auto sls = svpp::ir_pack::CreateStructLayoutsSection(
+        fbb, 0, fbb.CreateVector(std::vector<uint32_t>{0u}));
+    // Minimal SimSignal with struct_layout_id = 5u (OOB >= 0)!
+    const std::vector<svpp::ir_pack::SignalCoreFb> sig_cores = {
+        svpp::ir_pack::SignalCoreFb(0u, 0u, 1u, 1u, 8u, 7, 0, 2u, 0u, 0u, 0u, 0u, 0xFFFF'FFFFu, 5u,
+                                    0xFFFF'FFFFu, svpp::ir_pack::SourceLocFb(0u, 0u, 0u)),
+    };
+    const auto sigs =
+        svpp::ir_pack::CreateSignalsSection(fbb, fbb.CreateVectorOfStructs(sig_cores));
+    svpp::ir_pack::FinishIrPackBuffer(
+        fbb, svpp::ir_pack::CreateIrPack(fbb, hdr, sp, 0, l4, 0, 0, sls, sigs));
+
+    const std::span<const uint8_t> payload(fbb.GetBufferPointer(), fbb.GetSize());
+    std::vector<uint8_t> raw;
+    raw.reserve(svpp::ir::kIrPackEnvelopeBytes + payload.size());
+    raw.insert(raw.end(), svpp::ir::kIrPackEnvelopeMagic.begin(),
+               svpp::ir::kIrPackEnvelopeMagic.end());
+    for (uint32_t i = 0; i < 8u; ++i) {
+      raw.push_back(
+          static_cast<uint8_t>((static_cast<uint64_t>(payload.size()) >> (i * 8u)) & 0xFFu));
     }
-    push_str(raw, fp);
+    const auto digest = svpp::cache::Blake3Stream::HashBytes(payload);
+    raw.insert(raw.end(), digest.bytes.begin(), digest.bytes.end());
     raw.insert(raw.end(), payload.begin(), payload.end());
     std::ofstream ofs(cache_path, std::ios::binary | std::ios::trunc);
     ASSERT_TRUE(ofs.is_open());
@@ -1748,7 +1699,8 @@ endmodule
     }
   }
 
-  // 3. Repeated 256-tile compiles via CompileString must succeed cleanly with deterministic IR stats.
+  // 3. Repeated 256-tile compiles via CompileString must succeed cleanly with deterministic IR
+  // stats.
   const std::string tile_sv = MakeIdenticalRtlTileSv(256u, false);
   uint64_t ref_bytes = 0u;
   const auto t0 = std::chrono::steady_clock::now();
@@ -1767,8 +1719,7 @@ endmodule
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0)
           .count();
   std::cout << "[svpp_ir_memory_test] 3x 256-tile CompileString (early token+AST+elab free): "
-            << (static_cast<double>(dt_us) / 1000.0) << " ms, ir_total_bytes=" << ref_bytes
-            << "\n";
+            << (static_cast<double>(dt_us) / 1000.0) << " ms, ir_total_bytes=" << ref_bytes << "\n";
 
   std::error_code ec;
   (void)std::filesystem::remove_all(tmp_dir, ec);

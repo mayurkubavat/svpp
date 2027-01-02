@@ -1,0 +1,2049 @@
+// FlatBuffers SoA schema for zero-copy mmap SimDesign IR containers (SVPK).
+//
+// Regenerate `libs/svpp_ir/include/svpp/ir/ir_pack_generated.h` with:
+//   flatc --cpp --scoped-enums --filename-suffix _generated \
+//         -o libs/svpp_ir/include/svpp/ir \
+//         libs/svpp_ir/schemas/ir_pack.fbs
+
+namespace svpp.ir_pack;
+
+file_identifier "SVPK";
+
+// =============================================================================
+// 1. Common Fixed-Size Value Structs (Zero VTable Overhead)
+// =============================================================================
+
+struct SectionVersionFb {
+  section_id: uint16;
+  writer_version: uint16;
+  min_reader_version: uint16;
+  reserved: uint16;
+}
+
+struct SourceLocFb {
+  file: uint32;
+  line: uint32;
+  column: uint32;
+}
+
+struct Logic4DescFb {
+  width: uint32;
+  word_offset: uint32;
+  word_count: uint32;
+  flags: uint32;
+}
+
+struct SourceFileFb {
+  id: uint32;
+  path_str: uint32;
+  ip_protected: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct StrU32PairFb {
+  name_str: uint32;
+  value: uint32;
+}
+
+struct StrU64PairFb {
+  name_str: uint32;
+  value: uint64;
+}
+
+struct StrBoolPairFb {
+  name_str: uint32;
+  value: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct StrLogicPairFb {
+  name_str: uint32;
+  logic4_id: uint32;
+}
+
+struct StrNetDriverPairFb {
+  name_str: uint32;
+  net_id: uint32;
+  driver_id: uint32;
+}
+
+struct U32U32PairFb {
+  key: uint32;
+  value: uint32;
+}
+
+struct U64U32PairFb {
+  key: uint64;
+  value: uint32;
+}
+
+struct I32PairFb {
+  first: int32;
+  second: int32;
+}
+
+struct ArrayDimFb {
+  left: int32;
+  right: int32;
+  count: uint32;
+}
+
+struct StructFieldFb {
+  name_str: uint32;
+  lsb_offset: uint32;
+  width: uint32;
+  flags: uint32;
+}
+
+struct ClassFieldDimFb {
+  fixed_lo: int64;
+  fixed_size: uint32;
+  queue_capacity: uint32;
+  key_width: uint32;
+  key_class_id: uint32;
+  key_enum_id: uint32;
+  kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+struct ClassMemberAccessFb {
+  name_str: uint32;
+  owner_class: uint32;
+  flags: uint32;
+}
+
+struct NetDriverSlotFb {
+  id: uint32;
+  bit_lsb: uint32;
+  width: uint32;
+  loc: SourceLocFb;
+}
+
+struct NetDriverTargetFb {
+  net: uint32;
+  driver: uint32;
+  slice_lsb: uint32;
+  width: uint32;
+}
+
+struct TemplateSigSlotFb {
+  slot: uint32;
+  width: uint32;
+  flags: uint32;
+}
+
+struct TemplateArrSlotFb {
+  slot: uint32;
+  elem_width: uint32;
+  dim_count: uint32;
+  flags: uint32;
+}
+
+struct SensitivityFb {
+  signal: uint32;
+  edge: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  clocking_block_id: uint32;
+  iff_expr_id: uint32;
+}
+
+struct DynamicSensitivityFb {
+  target_expr_id: uint32;
+  edge: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  clocking_name_str: uint32;
+  iff_expr_id: uint32;
+}
+
+struct SvaClockEventFb {
+  sig: uint32;
+  edge: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct SvaSeqStepFb {
+  min_delay: uint32;
+  max_delay: uint32;
+  expr_id: uint32;
+}
+
+struct SvaLocalAssignFb {
+  local_slot: uint32;
+  rhs_expr_id: uint32;
+  call_stmt_id: uint32;
+  compound_op: ubyte;
+  has_compound_op: ubyte;
+  pad0: uint16;
+}
+
+struct DelayTripletFb {
+  min_val: double;
+  typ_val: double;
+  max_val: double;
+  present_mask: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  pad2: uint32;
+}
+
+struct UdpSymbolFb {
+  is_edge: ubyte;
+  is_no_change: ubyte;
+  level_mask: ubyte;
+  edge_from_mask: ubyte;
+  edge_to_mask: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct TimingCondTermFb {
+  sig: uint32;
+  flags: ubyte;
+  cmp_val: ubyte;
+  pad0: uint16;
+}
+
+struct SignalBitRefFb {
+  signal: uint32;
+  net: uint32;
+  lsb: uint32;
+  width: uint32;
+}
+
+struct ArrayElemNetBridgeFb {
+  array: uint32;
+  linear_index: uint32;
+  proxy_signal: uint32;
+  proxy_net: uint32;
+  array_driver: uint32;
+}
+
+struct WildcardPatternFb {
+  value: uint64;
+  mask: uint64;
+}
+
+struct BinRangeFb {
+  low: int64;
+  high: int64;
+  low_logic4_id: uint32;
+  high_logic4_id: uint32;
+  flags: uint32;
+}
+
+struct RandFieldDeclFb {
+  fixed_array_lo: int64;
+  name_str: uint32;
+  field_index: uint32;
+  width: uint32;
+  fixed_array_size: uint32;
+  elem_width: uint32;
+  qual: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+  loc: SourceLocFb;
+}
+
+// =============================================================================
+// 2. Header, String Pool, Path Hash Tables & Logic4 Pool
+// =============================================================================
+
+table IrPackHeader {
+  container_version: uint32 = 1;
+  schema_version: uint32;
+  layout_fingerprint: uint64;
+  source_fingerprint: string;
+  timescale_unit_exp: int32 = -9;
+  timescale_precision_exp: int32 = -9;
+  sections: [SectionVersionFb];
+}
+
+table StringPoolSection {
+  blob: [ubyte];
+  offsets: [uint32];
+}
+
+table PathHashTableSection {
+  signal_slots: [uint32];
+  alias_slots: [uint32];
+  array_slots: [uint32];
+  scope_slots: [uint32];
+}
+
+table Logic4PoolSection {
+  words: [uint32];
+  entries: [Logic4DescFb];
+}
+
+// =============================================================================
+// 3. Files, Scopes, Struct Layouts, Signals, Aliases, Arrays & Nets
+// =============================================================================
+
+table FilesSection {
+  files: [SourceFileFb];
+}
+
+struct ScopeRowFb {
+  id: uint32;
+  parent: uint32;
+  name_str: uint32;
+  full_path_str: uint32;
+  module_name_str: uint32;
+  unit_exp: int32;
+  prec_exp: int32;
+  flags: uint32;
+  ip_error_handling: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  children_off: uint32;
+  children_len: uint32;
+  signals_off: uint32;
+  signals_len: uint32;
+  aliases_off: uint32;
+  aliases_len: uint32;
+  arrays_off: uint32;
+  arrays_len: uint32;
+  tmpl_sig_off: uint32;
+  tmpl_sig_len: uint32;
+  tmpl_arr_off: uint32;
+  tmpl_arr_len: uint32;
+  viewport_off: uint32;
+  viewport_len: uint32;
+  localparams_off: uint32;
+  localparams_len: uint32;
+  subprograms_off: uint32;
+  subprograms_len: uint32;
+}
+
+table ScopesSection {
+  rows: [ScopeRowFb];
+  children: [uint32];
+  signals: [uint32];
+  signal_aliases: [uint32];
+  arrays: [uint32];
+  template_sig_table: [uint32];
+  template_arr_table: [uint32];
+  viewport_signals: [uint32];
+  localparams: [StrLogicPairFb];
+  subprograms: [StrU32PairFb];
+}
+
+table StructLayoutsSection {
+  fields: [StructFieldFb];
+  layout_offsets: [uint32];
+}
+
+struct SignalCoreFb {
+  id: uint32;
+  scope: uint32;
+  name_str: uint32;
+  full_path_str: uint32;
+  width: uint32;
+  msb: int32;
+  lsb: int32;
+  flags: uint32;
+  net_kind: ubyte;
+  hvl_kind: ubyte;
+  pad0: uint16;
+  init_logic4_id: uint32;
+  backing_net: uint32;
+  struct_layout_id: uint32;
+  hvl_ext_id: uint32;
+  loc: SourceLocFb;
+}
+
+table SignalHvlExtFb {
+  class_id: uint32 = 4294967295;
+  has_covergroup_id: bool = false;
+  covergroup_id: uint32 = 0;
+  has_enum_id: bool = false;
+  enum_id: uint32 = 0;
+  hvl_key_is_string: bool = false;
+  hvl_key_width: uint32 = 0;
+  hvl_key_signed: bool = true;
+  hvl_key_class_id: uint32 = 4294967295;
+  has_hvl_key_enum_id: bool = false;
+  hvl_key_enum_id: uint32 = 0;
+  hvl_elem_is_string: bool = false;
+  hvl_elem_is_real: bool = false;
+  hvl_elem_kind: ubyte = 0;
+  hvl_elem_width: uint32 = 32;
+  hvl_elem_signed: bool = true;
+  hvl_elem_four_state: bool = false;
+  queue_capacity: uint32 = 0;
+  elem_queue_capacity: uint32 = 0;
+  fixed_array_size: uint32 = 0;
+  fixed_array_lo: int64 = 0;
+  fixed_array_descending: bool = false;
+  embedded_handle_offsets: [uint32];
+  embedded_handle_kinds: [ubyte];
+}
+
+table SignalPackedDimEntryFb {
+  signal_id: uint32;
+  dims: [I32PairFb];
+}
+
+table SignalUnpackedDimEntryFb {
+  signal_id: uint32;
+  dims: [ClassFieldDimFb];
+}
+
+table SignalsSection {
+  cores: [SignalCoreFb];
+  hvl_exts: [SignalHvlExtFb];
+  packed_dims: [SignalPackedDimEntryFb];
+  unpacked_dims: [SignalUnpackedDimEntryFb];
+}
+
+struct SignalAliasFb {
+  scope: uint32;
+  name_str: uint32;
+  full_path_str: uint32;
+  target: uint32;
+  net_kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+table SignalAliasesSection {
+  aliases: [SignalAliasFb];
+}
+
+struct ArrayRowFb {
+  id: uint32;
+  scope: uint32;
+  name_str: uint32;
+  full_path_str: uint32;
+  elem_width: uint32;
+  total_elems: uint32;
+  elem_init_logic4_id: uint32;
+  flags: uint32;
+  net_kind: ubyte;
+  hvl_elem_kind: ubyte;
+  pad0: uint16;
+  dims_off: uint32;
+  dims_len: uint32;
+  eh_off: uint32;
+  eh_len: uint32;
+  loc: SourceLocFb;
+}
+
+table ArraysSection {
+  rows: [ArrayRowFb];
+  dims: [ArrayDimFb];
+  embedded_handle_offsets: [uint32];
+}
+
+struct NetRowFb {
+  id: uint32;
+  signal: uint32;
+  width: uint32;
+  kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+  resolution_fn: uint32;
+  drivers_off: uint32;
+  drivers_len: uint32;
+}
+
+table NetsSection {
+  rows: [NetRowFb];
+  drivers: [NetDriverSlotFb];
+}
+
+// =============================================================================
+// 4. Flat Expression, Lvalue, BitSlice & FormatPrint Arenas
+// =============================================================================
+
+struct BitSliceFb {
+  parent_id: uint32;
+  lsb: uint32;
+  width: uint32;
+  lsb_expr_id: uint32;
+}
+
+struct ClockingDriveFb {
+  skew: uint64;
+  block_id: uint32;
+  net_id: uint32;
+  net_driver: uint32;
+  has_block_id: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct TaggedMemberCheckFb {
+  tag_lsb: uint32;
+  tag_width: uint32;
+  expected: uint32;
+  member_str: uint32;
+}
+
+table PrintFieldFb {
+  name_str: uint32;
+  lsb_offset: uint32;
+  width: uint32;
+  flags: uint32;
+  has_enum_id: bool = false;
+  enum_id: uint32 = 0;
+  sub_field_ids: [uint32];
+}
+
+table FormatPrintFb {
+  kind: ubyte;
+  tag_lsb: uint32;
+  tag_width: uint32;
+  has_enum_id: bool = false;
+  enum_id: uint32 = 0;
+  array_id: uint32 = 4294967295;
+  hvl_kind: ubyte = 0;
+  elem_is_string: bool = false;
+  elem_is_real: bool = false;
+  has_elem_enum_id: bool = false;
+  elem_enum_id: uint32 = 0;
+  member_ids: [uint32];
+}
+
+struct LvalHeaderFb {
+  kind: ubyte;
+  flags: ubyte;
+  hvl_kind: ubyte;
+  pad0: ubyte;
+  payload_idx: uint32;
+  width: uint32;
+  class_id: uint32;
+  covergroup_id: uint32;
+  enum_id: uint32;
+}
+
+struct LvalSignalFb {
+  signal: uint32;
+  slice_id: uint32;
+  clocking_id: uint32;
+}
+
+table LvalArrayFb {
+  array: uint32;
+  index_exprs: [uint32];
+  slice_id: uint32 = 4294967295;
+}
+
+struct LvalLocalFb {
+  slot: uint32;
+  width: uint32;
+  flags: uint32;
+  slice_id: uint32;
+}
+
+table LvalConcatFb {
+  part_lvals: [uint32];
+}
+
+struct LvalArrayRefFb {
+  array: uint32;
+}
+
+struct LvalHvlIndexFb {
+  handle_sig: uint32;
+  local_slot: uint32;
+  handle_expr: uint32;
+  key_expr: uint32;
+  slice_id: uint32;
+  kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+struct LvalObjFieldFb {
+  clocking_skew: uint64;
+  obj_expr: uint32;
+  field_name_str: uint32;
+  clocking_name_str: uint32;
+  slice_id: uint32;
+}
+
+struct StreamLvalItemFb {
+  lval_id: uint32;
+  fixed_array: uint32;
+  elem_width: uint32;
+  hvl_kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+table LvalStreamFb {
+  is_left: bool = false;
+  slice_size: uint32 = 1;
+  slice_size_expr: uint32 = 4294967295;
+  items: [StreamLvalItemFb];
+}
+
+struct ExprHeaderFb {
+  kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+  payload_idx: uint32;
+  cached_width: uint32;
+  format_print_id: uint32;
+  loc: SourceLocFb;
+}
+
+struct ExprConstFb {
+  logic4_id: uint32;
+  fill_bit: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+struct ExprStringConstFb {
+  str_id: uint32;
+}
+
+struct ExprSignalReadFb {
+  signal: uint32;
+}
+
+table ExprArrayReadFb {
+  array: uint32;
+  index_exprs: [uint32];
+}
+
+struct ExprLocalReadFb {
+  slot: uint32;
+  width: uint32;
+  flags: uint32;
+}
+
+struct ExprUnaryFb {
+  op: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  operand: uint32;
+  incdec_lval: uint32;
+}
+
+struct ExprBinaryFb {
+  op: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  lhs: uint32;
+  rhs: uint32;
+}
+
+struct ExprTernaryFb {
+  cond: uint32;
+  then_expr: uint32;
+  else_expr: uint32;
+}
+
+table ExprConcatFb {
+  parts: [uint32];
+}
+
+table ExprReplicateFb {
+  count: uint32 = 1;
+  dyn_count: uint32 = 4294967295;
+  parts: [uint32];
+}
+
+struct ExprSliceFb {
+  base: uint32;
+  lsb_expr: uint32;
+  width: uint32;
+  base_lsb: int32;
+  index_offset: int32;
+  tag_check_id: uint32;
+  hvl_kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+struct ExprCastFb {
+  target_width: uint32;
+  operand: uint32;
+  flags: uint32;
+}
+
+table ExprSysFuncFb {
+  kind: ubyte;
+  args: [uint32];
+  arg_lvals: [uint32];
+  array_target: uint32 = 4294967295;
+  clock_sig: uint32 = 4294967295;
+  clock_edge: ubyte = 1;
+}
+
+table ExprFuncCallFb {
+  subprogram_id: uint32;
+  preserve_this: bool = false;
+  args: [uint32];
+  arg_lvals: [uint32];
+}
+
+struct InsideRangeFb {
+  low_expr: uint32;
+  high_expr: uint32;
+  flags: uint32;
+}
+
+table ExprInsideFb {
+  value_expr: uint32 = 4294967295;
+  ranges: [InsideRangeFb];
+}
+
+struct ExprAssignFb {
+  lhs_lval: uint32;
+  rhs_expr: uint32;
+}
+
+table ExprHvlNewFb {
+  kind: ubyte;
+  class_id: uint32 = 4294967295;
+  has_covergroup_id: bool = false;
+  covergroup_id: uint32 = 0;
+  inst_name_str: uint32 = 0;
+  size_or_bound: uint32 = 4294967295;
+  args: [uint32];
+  elem_width: uint32 = 64;
+  flags: uint32 = 0;
+  elem_kind: ubyte = 0;
+  elem_max_bound: uint32 = 0;
+  elem_handle_offsets: [uint32];
+  elem_handle_kinds: [ubyte];
+  elem_default_logic4_id: uint32 = 4294967295;
+  default_arg_mask: uint64 = 0;
+  fixed_index_lo: int32 = 0;
+}
+
+table ExprHvlMethodCallFb {
+  receiver: uint32 = 4294967295;
+  method_str: uint32 = 0;
+  args: [uint32];
+  arg_lvals: [uint32];
+  default_arg_mask: uint64 = 0;
+  has_static_subprogram_id: bool = false;
+  static_subprogram_id: uint32 = 0;
+}
+
+struct ExprHvlIndexReadFb {
+  handle_sig: uint32;
+  local_slot: uint32;
+  handle_expr: uint32;
+  key_expr: uint32;
+  kind: ubyte;
+  elem_kind: ubyte;
+  flags: ubyte;
+  pad0: ubyte;
+}
+
+struct ExprObjFieldReadFb {
+  input_skew: uint64;
+  obj_expr: uint32;
+  field_name_str: uint32;
+  clocking_name_str: uint32;
+  flags: uint32;
+}
+
+struct ExprScopeHandleFb {
+  interface_scope: uint32;
+}
+
+table ExprScopeArrayIndexFb {
+  left: int32;
+  right: int32;
+  elem_scopes: [uint32];
+  index_expr: uint32 = 4294967295;
+}
+
+struct CapturedStatePairFb {
+  name_str: uint32;
+  expr_id: uint32;
+}
+
+table RandomizePayloadFb {
+  is_std_randomize: bool = false;
+  check_only: bool = false;
+  receiver: uint32 = 4294967295;
+  only_fields: [uint32];
+  std_targets: [uint32];
+  std_target_names: [uint32];
+  std_target_decls: [RandFieldDeclFb];
+  inline_constraint_block_id: uint32 = 4294967295;
+  captured_state: [CapturedStatePairFb];
+}
+
+struct ExprCrvModeFb {
+  obj_expr: uint32;
+  target_name_str: uint32;
+  is_constraint_mode: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct ExprCovTypeQueryFb {
+  covergroup_type_str: uint32;
+}
+
+struct StreamExprItemFb {
+  expr_id: uint32;
+  fixed_array: uint32;
+  elem_width: uint32;
+  hvl_kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+}
+
+table ExprStreamFb {
+  is_left: bool = false;
+  slice_size: uint32 = 1;
+  slice_size_expr: uint32 = 4294967295;
+  items: [StreamExprItemFb];
+}
+
+struct ExprArrayMethodFb {
+  kind: ubyte;
+  collection_kind: ubyte;
+  flags: ubyte;
+  pad0: ubyte;
+  fixed_array: uint32;
+  collection_expr: uint32;
+  elem_width: uint32;
+  item_slot: uint32;
+  index_slot: uint32;
+  with_expr: uint32;
+}
+
+struct OptI64Fb {
+  value: int64;
+  has_value: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  pad2: uint32;
+}
+
+table ExprCollectionLitFb {
+  kind: ubyte;
+  elem_width: uint32 = 32;
+  flags: uint32 = 0;
+  key_width: uint32 = 0;
+  elem_kind: ubyte = 0;
+  elem_handle_offsets: [uint32];
+  elem_handle_kinds: [ubyte];
+  assoc_keys: [OptI64Fb];
+  assoc_str_keys: [uint32];
+  elems: [uint32];
+}
+
+table ExprArenaSection {
+  bit_slices: [BitSliceFb];
+  clocking_drives: [ClockingDriveFb];
+  tag_checks: [TaggedMemberCheckFb];
+  print_fields: [PrintFieldFb];
+  format_prints: [FormatPrintFb];
+
+  lvals: [LvalHeaderFb];
+  lval_signals: [LvalSignalFb];
+  lval_arrays: [LvalArrayFb];
+  lval_locals: [LvalLocalFb];
+  lval_concats: [LvalConcatFb];
+  lval_array_refs: [LvalArrayRefFb];
+  lval_hvl_indices: [LvalHvlIndexFb];
+  lval_obj_fields: [LvalObjFieldFb];
+  lval_streams: [LvalStreamFb];
+
+  exprs: [ExprHeaderFb];
+  consts: [ExprConstFb];
+  string_consts: [ExprStringConstFb];
+  signal_reads: [ExprSignalReadFb];
+  array_reads: [ExprArrayReadFb];
+  local_reads: [ExprLocalReadFb];
+  unaries: [ExprUnaryFb];
+  binaries: [ExprBinaryFb];
+  ternaries: [ExprTernaryFb];
+  concats: [ExprConcatFb];
+  replicates: [ExprReplicateFb];
+  slices: [ExprSliceFb];
+  casts: [ExprCastFb];
+  sysfuncs: [ExprSysFuncFb];
+  funccalls: [ExprFuncCallFb];
+  insides: [ExprInsideFb];
+  assigns: [ExprAssignFb];
+  hvl_news: [ExprHvlNewFb];
+  hvl_method_calls: [ExprHvlMethodCallFb];
+  hvl_index_reads: [ExprHvlIndexReadFb];
+  obj_field_reads: [ExprObjFieldReadFb];
+  scope_handles: [ExprScopeHandleFb];
+  scope_array_indices: [ExprScopeArrayIndexFb];
+  randomizes: [RandomizePayloadFb];
+  crv_modes: [ExprCrvModeFb];
+  cov_type_queries: [ExprCovTypeQueryFb];
+  streams: [ExprStreamFb];
+  array_methods: [ExprArrayMethodFb];
+  collection_lits: [ExprCollectionLitFb];
+}
+
+// =============================================================================
+// 5. Flat Statement Arena (All 41 IrStmtVariant Alternatives)
+// =============================================================================
+
+struct StmtHeaderFb {
+  kind: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  payload_idx: uint32;
+  loc: SourceLocFb;
+}
+
+table StmtBlockFb {
+  label_str: uint32 = 0;
+  stmts: [uint32];
+  auto_local_slots: [uint32];
+}
+
+struct AssignIntraDelayFb {
+  delay_expr: uint32;
+  cycle_delay_expr: uint32;
+  cycle_clk: uint32;
+  cycle_edge: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct StmtAssignFb {
+  flags: uint32;
+  lhs_lval: uint32;
+  rhs_expr: uint32;
+  intra_id: uint32;
+}
+
+table StmtForceReleaseFb {
+  kind: ubyte;
+  signal: uint32 = 4294967295;
+  slice_id: uint32 = 4294967295;
+  rhs_expr: uint32 = 4294967295;
+  rhs_reads: [uint32];
+}
+
+struct StmtIfFb {
+  qualifier: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  cond_expr: uint32;
+  cond_text_str: uint32;
+  then_stmt: uint32;
+  else_stmt: uint32;
+}
+
+table CaseItemFb {
+  is_default: bool = false;
+  patterns: [uint32];
+  body_stmt: uint32 = 4294967295;
+}
+
+table StmtCaseFb {
+  kind: ubyte;
+  qualifier: ubyte;
+  selector_expr: uint32 = 4294967295;
+  selector_text_str: uint32 = 0;
+  items: [CaseItemFb];
+}
+
+table StmtForFb {
+  init_stmts: [uint32];
+  cond_expr: uint32 = 4294967295;
+  step_stmts: [uint32];
+  body_stmt: uint32 = 4294967295;
+}
+
+struct StmtWhileFb {
+  is_do_while: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  cond_expr: uint32;
+  body_stmt: uint32;
+}
+
+struct StmtRepeatFb {
+  count_expr: uint32;
+  body_stmt: uint32;
+}
+
+struct StmtForeverFb {
+  body_stmt: uint32;
+}
+
+struct StmtDelayFb {
+  delay_expr: uint32;
+  body_stmt: uint32;
+  is_step: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+table StmtEventWaitFb {
+  events: [SensitivityFb];
+  array_events: [uint32];
+  dynamic_events: [DynamicSensitivityFb];
+  has_sequence_monitor: bool = false;
+  sequence_monitor: uint32 = 0;
+  body_stmt: uint32 = 4294967295;
+}
+
+table StmtTaskCallFb {
+  subprogram_id: uint32;
+  preserve_this: bool = false;
+  args: [uint32];
+  arg_lvals: [uint32];
+}
+
+struct StmtReturnFb {
+  value_expr: uint32;
+}
+
+table StmtDisplayFb {
+  kind: ubyte;
+  args: [uint32];
+}
+
+struct StmtFinishFb {
+  flags: uint32;
+  diag_level_expr: uint32;
+}
+
+struct StmtAssertFb {
+  kind: ubyte;
+  defer_kind: ubyte;
+  pad0: uint16;
+  scope: uint32;
+  label_str: uint32;
+  cond_text_str: uint32;
+  cond_expr: uint32;
+  pass_stmt: uint32;
+  fail_stmt: uint32;
+}
+
+table StmtForkFb {
+  join_kind: ubyte;
+  branches: [uint32];
+}
+
+struct StmtWaitCondFb {
+  cond_expr: uint32;
+  body_stmt: uint32;
+}
+
+struct StmtReadMemFb {
+  flags: uint32;
+  filename_expr: uint32;
+  array: uint32;
+  start_expr: uint32;
+  finish_expr: uint32;
+}
+
+table StmtAssertControlFb {
+  control_type: uint32 = 4294967295;
+  assertion_type: uint32 = 4294967295;
+  directive_type: uint32 = 4294967295;
+  levels: uint32 = 4294967295;
+  target_paths: [uint32];
+}
+
+struct StmtExpectFb {
+  assertion_id: uint32;
+  scope: uint32;
+  label_str: uint32;
+  pass_stmt: uint32;
+  fail_stmt: uint32;
+}
+
+struct StmtDisableBlockFb {
+  target_block_str: uint32;
+}
+
+struct StmtCastFb {
+  dest_lval: uint32;
+  src_expr: uint32;
+  silent_on_fail: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+table StmtFileIoFb {
+  kind: ubyte;
+  fd_expr: uint32 = 4294967295;
+  array_target: uint32 = 4294967295;
+  args: [uint32];
+  arg_lvals: [uint32];
+}
+
+table StmtTimeSysTaskFb {
+  kind: ubyte;
+  target_scope: uint32 = 4294967295;
+  args: [uint32];
+}
+
+struct StmtTriggerEventFb {
+  flags: uint32;
+  event_sig: uint32;
+  local_slot: uint32;
+  event_expr: uint32;
+  delay_expr: uint32;
+}
+
+struct StmtWaitEventHandleFb {
+  flags: uint32;
+  event_sig: uint32;
+  local_slot: uint32;
+  body_stmt: uint32;
+}
+
+table StmtWaitOrderFb {
+  events: [uint32];
+  pass_stmt: uint32 = 4294967295;
+  fail_stmt: uint32 = 4294967295;
+}
+
+table StmtHvlMethodCallFb {
+  receiver: uint32 = 4294967295;
+  receiver_lval: uint32 = 4294967295;
+  method_str: uint32 = 0;
+  args: [uint32];
+  arg_lvals: [uint32];
+  default_arg_mask: uint64 = 0;
+  has_static_subprogram_id: bool = false;
+  static_subprogram_id: uint32 = 0;
+}
+
+struct StmtCycleDelayFb {
+  cycles_expr: uint32;
+  clock_sig: uint32;
+  clocking_block_id: uint32;
+  body_stmt: uint32;
+  clock_edge: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct StmtRandomizeFb {
+  randomize_payload_id: uint32;
+}
+
+struct StmtCrvModeFb {
+  obj_expr: uint32;
+  target_name_str: uint32;
+  value_expr: uint32;
+  is_constraint_mode: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct StmtCovDbFb {
+  path_expr: uint32;
+  is_load: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+struct StmtArrayMethodFb {
+  kind: ubyte;
+  collection_kind: ubyte;
+  flags: ubyte;
+  pad0: ubyte;
+  fixed_array: uint32;
+  collection_expr: uint32;
+  elem_width: uint32;
+  item_slot: uint32;
+  index_slot: uint32;
+  with_expr: uint32;
+}
+
+table StmtDumpControlFb {
+  kind: ubyte;
+  path_or_stream_expr: uint32 = 4294967295;
+  level_or_limit_or_id_expr: uint32 = 4294967295;
+  label_or_status_expr: uint32 = 4294967295;
+  target_paths: [uint32];
+}
+
+struct StmtHdlXmrOpFb {
+  kind: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  arg0_expr: uint32;
+  arg1_expr: uint32;
+  caller_scope: uint32;
+}
+
+table StmtArenaSection {
+  stmts: [StmtHeaderFb];
+  assign_intras: [AssignIntraDelayFb];
+  blocks: [StmtBlockFb];
+  assigns: [StmtAssignFb];
+  force_releases: [StmtForceReleaseFb];
+  ifs: [StmtIfFb];
+  cases: [StmtCaseFb];
+  fors: [StmtForFb];
+  whiles: [StmtWhileFb];
+  repeats: [StmtRepeatFb];
+  forevers: [StmtForeverFb];
+  delays: [StmtDelayFb];
+  event_waits: [StmtEventWaitFb];
+  task_calls: [StmtTaskCallFb];
+  returns: [StmtReturnFb];
+  displays: [StmtDisplayFb];
+  finishes: [StmtFinishFb];
+  asserts: [StmtAssertFb];
+  forks: [StmtForkFb];
+  wait_conds: [StmtWaitCondFb];
+  read_mems: [StmtReadMemFb];
+  assert_controls: [StmtAssertControlFb];
+  expects: [StmtExpectFb];
+  disable_blocks: [StmtDisableBlockFb];
+  casts: [StmtCastFb];
+  file_ios: [StmtFileIoFb];
+  time_sys_tasks: [StmtTimeSysTaskFb];
+  trigger_events: [StmtTriggerEventFb];
+  wait_event_handles: [StmtWaitEventHandleFb];
+  wait_orders: [StmtWaitOrderFb];
+  hvl_method_calls: [StmtHvlMethodCallFb];
+  cycle_delays: [StmtCycleDelayFb];
+  randomizes: [StmtRandomizeFb];
+  crv_modes: [StmtCrvModeFb];
+  cov_dbs: [StmtCovDbFb];
+  array_methods: [StmtArrayMethodFb];
+  dump_controls: [StmtDumpControlFb];
+  hdl_xmr_ops: [StmtHdlXmrOpFb];
+}
+
+// =============================================================================
+// 6. LocalSlotMeta, ProcessTemplates, Processes, Subprograms & DPI Exports
+// =============================================================================
+
+table LocalSlotMetaFb {
+  name_str: uint32;
+  width: uint32 = 32;
+  flags: uint32 = 0;
+  hvl_kind: ubyte = 0;
+  class_id: uint32 = 4294967295;
+  has_covergroup_id: bool = false;
+  covergroup_id: uint32 = 0;
+  has_enum_id: bool = false;
+  enum_id: uint32 = 0;
+  hvl_elem_width: uint32 = 32;
+  hvl_key_width: uint32 = 0;
+  hvl_key_class_id: uint32 = 4294967295;
+  has_hvl_key_enum_id: bool = false;
+  hvl_key_enum_id: uint32 = 0;
+  hvl_elem_kind: ubyte = 0;
+  queue_capacity: uint32 = 0;
+  elem_queue_capacity: uint32 = 0;
+  fixed_array_size: uint32 = 0;
+  fixed_array_lo: int64 = 0;
+  init_logic4_id: uint32 = 0;
+  init_str_id: uint32 = 0;
+  embedded_handle_offsets: [uint32];
+  embedded_handle_kinds: [ubyte];
+  unpacked_dims: [ClassFieldDimFb];
+}
+
+table ProcessTemplateFb {
+  id: uint32;
+  kind: ubyte;
+  locals: [LocalSlotMetaFb];
+  body_stmt: uint32 = 4294967295;
+  cont_rhs_expr: uint32 = 4294967295;
+  sig_slots: [TemplateSigSlotFb];
+  arr_slots: [TemplateArrSlotFb];
+  read_sig_slots: [uint32];
+  read_arr_slots: [uint32];
+  write_sig_slots: [uint32];
+  write_arr_slots: [uint32];
+  cont_net_target_slot: uint32 = 0;
+  cont_net_slice_lsb: uint32 = 0;
+  cont_net_width: uint32 = 0;
+  loc: SourceLocFb;
+}
+
+table ProcessTemplatesSection {
+  templates: [ProcessTemplateFb];
+}
+
+table GateEvalSpecFb {
+  kind: ubyte;
+  width: uint32 = 1;
+  data_expr: uint32 = 4294967295;
+  ctrl_expr: uint32 = 4294967295;
+  extra_inputs: [uint32];
+  has_net_target: bool = false;
+  net_target: NetDriverTargetFb;
+  direct_target_lval: uint32 = 4294967295;
+}
+
+table SimProcessFb {
+  id: uint32;
+  scope: uint32 = 4294967295;
+  template_id: uint32 = 4294967295;
+  kind: ubyte;
+  flags: uint32 = 0;
+  sensitivity: [SensitivityFb];
+  locals: [LocalSlotMetaFb];
+  body_stmt: uint32 = 4294967295;
+  cont_rhs_expr: uint32 = 4294967295;
+  has_cont_net_target: bool = false;
+  cont_net_target: NetDriverTargetFb;
+  gate_spec: GateEvalSpecFb;
+  read_signals: [uint32];
+  read_arrays: [uint32];
+  write_signals: [uint32];
+  loc: SourceLocFb;
+}
+
+table ProcessesSection {
+  processes: [SimProcessFb];
+}
+
+table DpiStructFieldFb {
+  name_str: uint32;
+  dpi_type: ubyte;
+  sv_lsb_offset: uint32;
+  width: uint32 = 32;
+  flags: uint32;
+  unpacked_dims: [ArrayDimFb];
+  child_field_ids: [uint32];
+}
+
+table SubprogramArgFb {
+  name_str: uint32;
+  dir: ubyte;
+  flags: uint32;
+  local_slot: uint32;
+  width: uint32 = 32;
+  dpi_type: ubyte;
+  dpi_fixed_dims: [ArrayDimFb];
+  dpi_struct_field_ids: [uint32];
+}
+
+table SimSubprogramFb {
+  id: uint32;
+  full_path_str: uint32;
+  unit_exp: int32 = -9;
+  prec_exp: int32 = -9;
+  flags: uint32;
+  return_slot: uint32;
+  return_width: uint32 = 1;
+  dpi_c_name_str: uint32;
+  dpi_scope: uint32 = 4294967295;
+  owner_scope: uint32 = 4294967295;
+  return_dpi_type: ubyte;
+  args: [SubprogramArgFb];
+  locals: [LocalSlotMetaFb];
+  body_stmts: [uint32];
+  loc: SourceLocFb;
+}
+
+struct SimDpiExportFb {
+  c_name_str: uint32;
+  sv_name_str: uint32;
+  subprogram_id: uint32;
+  scope: uint32;
+}
+
+table SubprogramsSection {
+  dpi_struct_fields: [DpiStructFieldFb];
+  subprograms: [SimSubprogramFb];
+  dpi_exports: [SimDpiExportFb];
+}
+
+// =============================================================================
+// 7. Enums & Classes
+// =============================================================================
+
+table SimEnumDefFb {
+  id: uint32;
+  name_str: uint32;
+  width: uint32 = 32;
+  is_signed: bool = true;
+  members: [StrLogicPairFb];
+}
+
+table ClassFieldMetaFb {
+  name_str: uint32;
+  field_index: uint32;
+  width: uint32 = 32;
+  flags: uint32;
+  hvl_kind: ubyte;
+  class_id: uint32 = 4294967295;
+  has_enum_id: bool = false;
+  enum_id: uint32 = 0;
+  has_covergroup_id: bool = false;
+  covergroup_id: uint32 = 0;
+  rand_qual: ubyte;
+  queue_capacity: uint32 = 0;
+  elem_queue_capacity: uint32 = 0;
+  fixed_array_size: uint32 = 0;
+  fixed_array_lo: int64 = 0;
+  elem_width: uint32 = 32;
+  hvl_key_width: uint32 = 0;
+  hvl_key_class_id: uint32 = 4294967295;
+  has_hvl_key_enum_id: bool = false;
+  hvl_key_enum_id: uint32 = 0;
+  hvl_elem_kind: ubyte;
+  owner_class: uint32 = 4294967295;
+  init_logic4_id: uint32 = 0;
+  init_str_id: uint32 = 0;
+  embedded_handle_offsets: [uint32];
+  embedded_handle_kinds: [ubyte];
+  unpacked_dims: [ClassFieldDimFb];
+  packed_dim_count: uint32 = 0;
+  elem_msb: int32 = 0;
+  elem_lsb: int32 = 0;
+}
+
+table SimClassDefFb {
+  id: uint32 = 4294967295;
+  name_str: uint32;
+  flags: uint32;
+  base_class: uint32 = 4294967295;
+  implemented_interfaces: [uint32];
+  fields: [ClassFieldMetaFb];
+  field_index: [StrU32PairFb];
+  static_fields: [StrU32PairFb];
+  static_field_access: [ClassMemberAccessFb];
+  static_methods: [StrU32PairFb];
+  static_method_access: [ClassMemberAccessFb];
+  vtable: [StrU32PairFb];
+  method_access: [ClassMemberAccessFb];
+  unimplemented_pure_virtuals: [uint32];
+  has_constructor_id: bool = false;
+  constructor_id: uint32 = 0;
+}
+
+table EnumsClassesSection {
+  enums: [SimEnumDefFb];
+  classes: [SimClassDefFb];
+  class_by_name: [StrU32PairFb];
+}
+
+// =============================================================================
+// 8. CRV Constraints (Flat Arenas for ConstraintExpr, ConstraintItem & Hops)
+// =============================================================================
+
+struct CIndexedPathHopFb {
+  array_name_str: uint32;
+  index_cexpr: uint32;
+  member_suffix_str: uint32;
+}
+
+struct CExprHeaderFb {
+  kind: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  payload_idx: uint32;
+  loc: SourceLocFb;
+}
+
+struct CExprConstFb {
+  logic4_id: uint32;
+}
+
+struct CExprVarRefFb {
+  name_str: uint32;
+  width: uint32;
+  is_signed: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+table CExprArrayIndexFb {
+  array_name_str: uint32;
+  index_cexpr: uint32 = 4294967295;
+  elem_width: uint32 = 32;
+  elem_signed: bool = true;
+  field_suffix_str: uint32 = 0;
+  outer_hop_ids: [uint32];
+}
+
+table CExprArraySizeFb {
+  array_name_str: uint32;
+  outer_hop_ids: [uint32];
+}
+
+struct CExprArrayReduceFb {
+  array_name_str: uint32;
+  op: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+  with_cexpr: uint32;
+  item_var_str: uint32;
+  index_var_str: uint32;
+  elem_width: uint32;
+}
+
+struct CExprUnaryFb {
+  op: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  operand_cexpr: uint32;
+}
+
+struct CExprBinaryFb {
+  op: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  lhs_cexpr: uint32;
+  rhs_cexpr: uint32;
+}
+
+struct CExprTernaryFb {
+  cond_cexpr: uint32;
+  then_cexpr: uint32;
+  else_cexpr: uint32;
+}
+
+struct CExprSliceFb {
+  base_cexpr: uint32;
+  msb: uint32;
+  lsb: uint32;
+}
+
+struct CExprCastFb {
+  target_width: uint32;
+  operand_cexpr: uint32;
+  flags: uint32;
+}
+
+struct CExprSysFuncFb {
+  kind: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  arg_cexpr: uint32;
+}
+
+struct CInsideRangeFb {
+  low_cexpr: uint32;
+  high_cexpr: uint32;
+  flags: uint32;
+}
+
+table CExprInsideFb {
+  value_cexpr: uint32 = 4294967295;
+  ranges: [CInsideRangeFb];
+}
+
+struct CExprLoopFoldFb {
+  iter_var_str: uint32;
+  iter_width: uint32;
+  init_cexpr: uint32;
+  limit_cexpr: uint32;
+  cond_op: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+  cmp_width: uint32;
+  step_cexpr: uint32;
+  acc_var_str: uint32;
+  result_width: uint32;
+  init_acc_cexpr: uint32;
+  body_cexpr: uint32;
+  max_iters: uint32;
+}
+
+struct CItemHeaderFb {
+  kind: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+  payload_idx: uint32;
+  loc: SourceLocFb;
+}
+
+struct CItemExprFb {
+  cexpr: uint32;
+  flags: uint32;
+}
+
+struct DistItemFb {
+  low_cexpr: uint32;
+  high_cexpr: uint32;
+  weight_cexpr: uint32;
+  kind: ubyte;
+  pad0: ubyte;
+  pad1: uint16;
+}
+
+table CItemDistFb {
+  target_cexpr: uint32 = 4294967295;
+  items: [DistItemFb];
+  is_soft: bool = false;
+}
+
+table CItemSolveOrderFb {
+  before_strs: [uint32];
+  after_strs: [uint32];
+  before_cexprs: [uint32];
+  after_cexprs: [uint32];
+}
+
+table CItemImplicationFb {
+  cond_cexpr: uint32 = 4294967295;
+  body_citems: [uint32];
+}
+
+table CItemIfElseFb {
+  cond_cexpr: uint32 = 4294967295;
+  then_citems: [uint32];
+  else_citems: [uint32];
+}
+
+table CItemUniqueFb {
+  target_cexprs: [uint32];
+}
+
+table CItemForeachFb {
+  array_name_str: uint32;
+  iter_var_str: uint32;
+  outer_hop_ids: [uint32];
+  body_citems: [uint32];
+}
+
+table ConstraintBlockFb {
+  name_str: uint32;
+  flags: uint32;
+  item_ids: [uint32];
+  loc: SourceLocFb;
+}
+
+table ConstraintClassFb {
+  class_id: uint32 = 4294967295;
+  name_str: uint32;
+  fields: [RandFieldDeclFb];
+  block_ids: [uint32];
+}
+
+table ConstraintsSection {
+  hops: [CIndexedPathHopFb];
+  c_exprs: [CExprHeaderFb];
+  c_consts: [CExprConstFb];
+  c_var_refs: [CExprVarRefFb];
+  c_array_indices: [CExprArrayIndexFb];
+  c_array_sizes: [CExprArraySizeFb];
+  c_array_reduces: [CExprArrayReduceFb];
+  c_unaries: [CExprUnaryFb];
+  c_binaries: [CExprBinaryFb];
+  c_ternaries: [CExprTernaryFb];
+  c_slices: [CExprSliceFb];
+  c_casts: [CExprCastFb];
+  c_sysfuncs: [CExprSysFuncFb];
+  c_insides: [CExprInsideFb];
+  c_loop_folds: [CExprLoopFoldFb];
+
+  c_items: [CItemHeaderFb];
+  ci_exprs: [CItemExprFb];
+  ci_dists: [CItemDistFb];
+  ci_solve_orders: [CItemSolveOrderFb];
+  ci_implications: [CItemImplicationFb];
+  ci_if_elses: [CItemIfElseFb];
+  ci_uniques: [CItemUniqueFb];
+  ci_foreaches: [CItemForeachFb];
+
+  blocks: [ConstraintBlockFb];
+  classes: [ConstraintClassFb];
+}
+
+// =============================================================================
+// 9. Covergroups (Flat CrossSelect Arena)
+// =============================================================================
+
+table CoverageOptionsFb {
+  present_mask: uint32 = 0;
+  per_instance: bool = false;
+  merge_instances: bool = false;
+  weight: uint32 = 0;
+  goal: uint32 = 0;
+  at_least: uint32 = 0;
+  auto_bin_max: uint32 = 0;
+  cross_num_print_missing: uint32 = 0;
+  comment_str: uint32 = 0;
+  name_str: uint32 = 0;
+}
+
+table TransStepFb {
+  values: [BinRangeFb];
+  repeat: ubyte;
+  min_rep: uint32 = 1;
+  max_rep: uint32 = 1;
+}
+
+table TransSeqFb {
+  steps: [TransStepFb];
+}
+
+table BinSpecFb {
+  name_str: uint32;
+  kind: ubyte;
+  flags: uint32;
+  fixed_count: uint32;
+  ranges: [BinRangeFb];
+  wildcard_patterns: [WildcardPatternFb];
+  transitions: [TransSeqFb];
+  loc: SourceLocFb;
+}
+
+table CoverpointFb {
+  name_str: uint32;
+  width: uint32 = 32;
+  flags: uint32;
+  bins: [BinSpecFb];
+  options: CoverageOptionsFb;
+  type_options: CoverageOptionsFb;
+  loc: SourceLocFb;
+}
+
+table CrossSelectFb {
+  kind: ubyte;
+  coverpoint_str: uint32 = 0;
+  bin_name_str: uint32 = 0;
+  has_intersect: bool = false;
+  intersect_ranges: [BinRangeFb];
+  bin_op: ubyte = 0;
+  lhs_id: uint32 = 4294967295;
+  rhs_id: uint32 = 4294967295;
+}
+
+table CrossBinSpecFb {
+  name_str: uint32;
+  kind: ubyte;
+  has_iff: bool = false;
+  select_id: uint32 = 4294967295;
+  loc: SourceLocFb;
+}
+
+table CrossFb {
+  name_str: uint32;
+  coverpoint_strs: [uint32];
+  has_iff: bool = false;
+  bins: [CrossBinSpecFb];
+  options: CoverageOptionsFb;
+  type_options: CoverageOptionsFb;
+  loc: SourceLocFb;
+}
+
+table CoverpointRuntimeFb {
+  name_str: uint32;
+  width: uint32 = 32;
+  is_signed: bool = false;
+  expr_id: uint32 = 4294967295;
+  iff_expr_id: uint32 = 4294967295;
+  bin_iff_expr_ids: [uint32];
+}
+
+table CrossRuntimeFb {
+  name_str: uint32;
+  iff_expr_id: uint32 = 4294967295;
+  bin_iff_expr_ids: [uint32];
+}
+
+table SimCovergroupFb {
+  id: uint32;
+  name_str: uint32;
+  owner_scope: uint32 = 4294967295;
+  owner_class: uint32 = 4294967295;
+  spec_name_str: uint32;
+  options: CoverageOptionsFb;
+  type_options: CoverageOptionsFb;
+  coverpoints: [CoverpointFb];
+  crosses: [CrossFb];
+  spec_loc: SourceLocFb;
+  event_sensitivity: [SensitivityFb];
+  sample_arg_slots: [LocalSlotMetaFb];
+  runtime_coverpoints: [CoverpointRuntimeFb];
+  runtime_crosses: [CrossRuntimeFb];
+}
+
+table CovergroupsSection {
+  cross_selects: [CrossSelectFb];
+  covergroups: [SimCovergroupFb];
+  covergroup_by_name: [StrU32PairFb];
+}
+
+// =============================================================================
+// 10. Concurrent SVA (Flat SvaSeq & SvaProp Arenas)
+// =============================================================================
+
+table SvaSeqNodeFb {
+  kind: ubyte;
+  expr_id: uint32 = 4294967295;
+  lhs_seq_id: uint32 = 4294967295;
+  rhs_seq_id: uint32 = 4294967295;
+  min_val: uint32 = 0;
+  max_val: uint32 = 0;
+  repeat_kind: ubyte = 0;
+  clock: SvaClockEventFb;
+  match_items: [SvaLocalAssignFb];
+}
+
+struct SvaPropNodeFb {
+  kind: ubyte;
+  flags: ubyte;
+  pad0: uint16;
+  range_min: uint32;
+  range_max: uint32;
+  seq_id: uint32;
+  cond_expr_id: uint32;
+  lhs_prop_id: uint32;
+  rhs_prop_id: uint32;
+  clock: SvaClockEventFb;
+}
+
+table SimConcurrentAssertFb {
+  id: uint32;
+  label_str: uint32;
+  hier_scope_path_str: uint32;
+  scope: uint32 = 4294967295;
+  kind: ubyte;
+  is_expect: bool = false;
+  clock_sig: uint32 = 4294967295;
+  clock_edge: ubyte = 1;
+  extra_clocks: [SvaClockEventFb];
+  disable_iff_expr: uint32 = 4294967295;
+  disable_signals: [uint32];
+  async_abort_signals: [uint32];
+  implication: ubyte = 0;
+  antecedent: [SvaSeqStepFb];
+  consequent: [SvaSeqStepFb];
+  root_prop_id: uint32 = 4294967295;
+  event_seq_id: uint32 = 4294967295;
+  local_vars: [LocalSlotMetaFb];
+  pass_stmt: uint32 = 4294967295;
+  fail_stmt: uint32 = 4294967295;
+  loc: SourceLocFb;
+}
+
+table SvaSection {
+  sva_seqs: [SvaSeqNodeFb];
+  sva_props: [SvaPropNodeFb];
+  assertions: [SimConcurrentAssertFb];
+}
+
+// =============================================================================
+// 11. Clocking Blocks
+// =============================================================================
+
+table SimClockingBlockFb {
+  name_str: uint32;
+  owner_scope: uint32 = 4294967295;
+  clock_sig: uint32 = 4294967295;
+  clock_edge: ubyte = 1;
+  iff_expr_id: uint32 = 4294967295;
+  flags: uint32 = 0;
+  input_skew: uint64 = 0;
+  output_skew: uint64 = 0;
+  signals: [StrU32PairFb];
+  arrays: [StrU32PairFb];
+  input_skews: [StrU64PairFb];
+  input_is_zero_skew: [StrBoolPairFb];
+  output_skews: [StrU64PairFb];
+  output_net_drivers: [StrNetDriverPairFb];
+}
+
+table ClockingsSection {
+  clockings: [SimClockingBlockFb];
+}
+
+// =============================================================================
+// 12. GLS Timing & Gate/Switch IR
+// =============================================================================
+
+table TimingConditionFb {
+  is_or: bool = false;
+  terms: [TimingCondTermFb];
+}
+
+table UdpTableRowFb {
+  inputs: [UdpSymbolFb];
+  current_state: UdpSymbolFb;
+  next_state: UdpSymbolFb;
+}
+
+table UdpDefFb {
+  name_str: uint32;
+  is_sequential: bool = false;
+  initial_val: ubyte = 2;
+  port_name_strs: [uint32];
+  rows: [UdpTableRowFb];
+}
+
+table UdpInstanceFb {
+  udp_def_idx: uint32;
+  parent_scope: uint32 = 4294967295;
+  udp_scope: uint32 = 4294967295;
+  output_sig: uint32 = 4294967295;
+  output_net: uint32 = 4294967295;
+  output_driver: uint32 = 4294967295;
+  input_sigs: [uint32];
+  inst_path_str: uint32;
+  delays: [DelayTripletFb];
+  unit_to_precision_scale: double = 1.0;
+}
+
+table SpecifyPathFb {
+  scope: uint32 = 4294967295;
+  scope_path_str: uint32;
+  module_name_str: uint32;
+  src_port_str: uint32;
+  dst_port_str: uint32;
+  src_sig: uint32 = 4294967295;
+  dst_sig: uint32 = 4294967295;
+  src_edge: ubyte = 0;
+  flags: uint32 = 0;
+  cond: TimingConditionFb;
+  cond_text_str: uint32 = 0;
+  delays: [DelayTripletFb];
+  unit_to_precision_scale: double = 1.0;
+  pulse_reject: DelayTripletFb;
+  pulse_error: DelayTripletFb;
+  pulse_style: ubyte = 0;
+}
+
+table TimingCheckFb {
+  scope: uint32 = 4294967295;
+  scope_path_str: uint32;
+  module_name_str: uint32;
+  kind: ubyte = 0;
+  ref_port_str: uint32;
+  data_port_str: uint32;
+  ref_sig: uint32 = 4294967295;
+  data_sig: uint32 = 4294967295;
+  ref_edge: ubyte = 0;
+  data_edge: ubyte = 0;
+  ref_cond: TimingConditionFb;
+  data_cond: TimingConditionFb;
+  timestamp_cond: TimingConditionFb;
+  timecheck_cond: TimingConditionFb;
+  limit1: DelayTripletFb;
+  limit2: DelayTripletFb;
+  unit_to_precision_scale: double = 1.0;
+  notifier_sig: uint32 = 4294967295;
+  notifier_name_str: uint32 = 0;
+  delayed_ref_sig: uint32 = 4294967295;
+  delayed_data_sig: uint32 = 4294967295;
+  delayed_ref_name_str: uint32 = 0;
+  delayed_data_name_str: uint32 = 0;
+  flags: uint32 = 0;
+}
+
+table GlsSection {
+  udp_defs: [UdpDefFb];
+  udp_instances: [UdpInstanceFb];
+  specify_paths: [SpecifyPathFb];
+  timing_checks: [TimingCheckFb];
+  udp_def_by_name: [StrU32PairFb];
+}
+
+table SwitchPrimitiveFb {
+  kind: ubyte = 0;
+  scope: uint32 = 4294967295;
+  inst_name_str: uint32 = 0;
+  width: uint32 = 1;
+  term_a: SignalBitRefFb;
+  term_b: SignalBitRefFb;
+  has_ctrl_n: bool = false;
+  ctrl_n: SignalBitRefFb;
+  has_ctrl_p: bool = false;
+  ctrl_p: SignalBitRefFb;
+  out_driver: uint32 = 4294967295;
+  delays: [DelayTripletFb];
+  unit_to_precision_scale: double = 1.0;
+  loc: SourceLocFb;
+}
+
+struct PullPrimitiveFb {
+  scope: uint32;
+  inst_name_str: uint32;
+  target: SignalBitRefFb;
+  driver: uint32;
+  is_pullup: ubyte;
+  strength: ubyte;
+  pad0: uint16;
+  loc: SourceLocFb;
+}
+
+table NetAliasFb {
+  scope: uint32 = 4294967295;
+  width: uint32 = 1;
+  members: [SignalBitRefFb];
+  loc: SourceLocFb;
+}
+
+table NetStrengthDelayFb {
+  net: uint32 = 4294967295;
+  signal: uint32 = 4294967295;
+  charge_strength: ubyte = 2;
+  net_delay: [DelayTripletFb];
+  unit_to_precision_scale: double = 1.0;
+  flags: uint32 = 0;
+  trireg_decay: DelayTripletFb;
+}
+
+table DriverStrengthDelayFb {
+  net: uint32 = 4294967295;
+  driver: uint32 = 4294967295;
+  direct_signal: uint32 = 4294967295;
+  proc: uint32 = 4294967295;
+  scope: uint32 = 4294967295;
+  prim_name_str: uint32 = 0;
+  strength_s0: ubyte = 6;
+  strength_s1: ubyte = 6;
+  delays: [DelayTripletFb];
+  unit_to_precision_scale: double = 1.0;
+  flags: uint32 = 0;
+}
+
+table GateSwitchSection {
+  switches: [SwitchPrimitiveFb];
+  pulls: [PullPrimitiveFb];
+  aliases: [NetAliasFb];
+  array_bridges: [ArrayElemNetBridgeFb];
+  net_meta: [NetStrengthDelayFb];
+  driver_meta: [DriverStrengthDelayFb];
+  net_meta_by_net: [U32U32PairFb];
+  driver_meta_by_key: [U64U32PairFb];
+  driver_meta_by_proc: [U32U32PairFb];
+}
+
+// =============================================================================
+// 13. Root Container Table
+// =============================================================================
+
+table IrPack {
+  header: IrPackHeader;
+  string_pool: StringPoolSection;
+  path_hash: PathHashTableSection;
+  logic4_pool: Logic4PoolSection;
+  files: FilesSection;
+  scopes: ScopesSection;
+  struct_layouts: StructLayoutsSection;
+  signals: SignalsSection;
+  signal_aliases: SignalAliasesSection;
+  arrays: ArraysSection;
+  nets: NetsSection;
+  expr_arena: ExprArenaSection;
+  stmt_arena: StmtArenaSection;
+  process_templates: ProcessTemplatesSection;
+  processes: ProcessesSection;
+  subprograms: SubprogramsSection;
+  enums_classes: EnumsClassesSection;
+  constraints: ConstraintsSection;
+  covergroups: CovergroupsSection;
+  sva: SvaSection;
+  clockings: ClockingsSection;
+  gls: GlsSection;
+  gate_switch: GateSwitchSection;
+}
+
+root_type IrPack;
