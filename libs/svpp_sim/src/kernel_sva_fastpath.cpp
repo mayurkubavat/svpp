@@ -97,18 +97,6 @@ struct ResetBatchCache {
              : DisablePrefilterRes::kNotDisabled;
 }
 
-[[nodiscard]] const ir::SvaPropNode* UnwrapSingleClockProp(const ir::SvaPropNode* prop,
-                                                           const ir::SimConcurrentAssert& a) noexcept {
-  while (prop != nullptr && prop->kind == ir::SvaPropNode::Kind::kClocked) {
-    if (prop->clock.IsValid() &&
-        (prop->clock.sig != a.clock_sig || prop->clock.edge != a.clock_edge)) {
-      return nullptr;
-    }
-    prop = prop->lhs.get();
-  }
-  return prop;
-}
-
 struct CertifiedSeqExpr {
   const ir::IrExpr* expr = nullptr;
   bool uses_ext = false;
@@ -118,13 +106,7 @@ struct CertifiedSeqExpr {
 [[nodiscard]] CertifiedSeqExpr ExtractCertifiedBoolSeqExpr(const ir::SvaSeqNode* seq,
                                                            const SvaFastCertEnv& env,
                                                            const ir::SimConcurrentAssert& a) noexcept {
-  while (seq != nullptr && seq->kind == ir::SvaSeqNode::Kind::kClocked) {
-    if (seq->clock.IsValid() &&
-        (seq->clock.sig != a.clock_sig || seq->clock.edge != a.clock_edge)) {
-      return {};
-    }
-    seq = seq->lhs.get();
-  }
+  seq = UnwrapSingleClockSeq(seq, a);
   if (seq == nullptr || seq->kind != ir::SvaSeqNode::Kind::kBool || seq->expr == nullptr ||
       !seq->match_items.empty()) {
     return {};

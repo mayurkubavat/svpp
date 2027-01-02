@@ -43,6 +43,32 @@ struct SimpleDisablePred {
 [[nodiscard]] SimpleDisablePred ClassifySimpleDisableExpr(const ir::IrExpr* expr,
                                                           const ir::SimDesign& design) noexcept;
 
+/// Unwraps redundant single-clock `kClocked` property wrappers matching @p a's primary clock.
+[[nodiscard]] inline const ir::SvaPropNode* UnwrapSingleClockProp(
+    const ir::SvaPropNode* prop, const ir::SimConcurrentAssert& a) noexcept {
+  while (prop != nullptr && prop->kind == ir::SvaPropNode::Kind::kClocked) {
+    if (prop->clock.IsValid() &&
+        (prop->clock.sig != a.clock_sig || prop->clock.edge != a.clock_edge)) {
+      return nullptr;
+    }
+    prop = prop->lhs.get();
+  }
+  return prop;
+}
+
+/// Unwraps redundant single-clock `kClocked` sequence wrappers matching @p a's primary clock.
+[[nodiscard]] inline const ir::SvaSeqNode* UnwrapSingleClockSeq(
+    const ir::SvaSeqNode* seq, const ir::SimConcurrentAssert& a) noexcept {
+  while (seq != nullptr && seq->kind == ir::SvaSeqNode::Kind::kClocked) {
+    if (seq->clock.IsValid() &&
+        (seq->clock.sig != a.clock_sig || seq->clock.edge != a.clock_edge)) {
+      return nullptr;
+    }
+    seq = seq->lhs.get();
+  }
+  return seq;
+}
+
 /// Immutable certification environment describing Preponed sync coverage and
 /// sparse SVA sampled-value history tracking for one concurrent assertion.
 struct SvaFastCertEnv {

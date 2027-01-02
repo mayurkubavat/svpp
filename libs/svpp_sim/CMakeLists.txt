@@ -24,6 +24,8 @@ add_library(
   src/ir_cache_serialize.cpp
   src/ir_native_codegen.cpp
   src/ir_native_codegen_template.cpp
+  src/ir_native_codegen_units.cpp
+  src/kernel_derived_exec_cache.cpp
   src/ir_sec_btor2.cpp
   src/kernel_scheduler.cpp
   src/kernel_scheduler_init.cpp
@@ -123,7 +125,7 @@ target_include_directories(
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
          $<INSTALL_INTERFACE:include>)
 
-target_link_libraries(svpp_sim PUBLIC svpp::ir PRIVATE yyjson::yyjson ${CMAKE_DL_LIBS})
+target_link_libraries(svpp_sim PUBLIC svpp::ir PRIVATE svpp::cache yyjson::yyjson ${CMAKE_DL_LIBS})
 if(SVPP_ENABLE_PARALLEL)
   target_compile_definitions(svpp_sim PRIVATE SVPP_HAS_PARALLEL=1)
 endif()

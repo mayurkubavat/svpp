@@ -905,6 +905,7 @@ struct Kernel::Impl : detail::SvaRuntimeState,
   detail::ParallelWavePoolPtr wave_pool;
   detail::TemplateBytecodeRuntime template_bc;
   std::vector<detail::SvaFastMeta> sva_fast_meta_;
+  DerivedExecCacheStats derived_cache_stats_;
 
   uint64_t error_count = 0;
   uint64_t fatal_count = 0;
@@ -2745,6 +2746,8 @@ struct Kernel::Impl : detail::SvaRuntimeState,
                                         std::vector<QueuedSvaMatchCall>& queued_actions);
   void EvaluatePendingSvaTicks(const ir::SimDesign& design, StateBuffer& state, uint64_t now);
   void BuildSvaFastMeta(const ir::SimDesign& design);
+  void InitOrHydrateDerivedExec(const ir::SimDesign& design, const StateBuffer& state,
+                                const RunOptions& options);
   void EvaluateSvaTicksWithFastpath(const ir::SimDesign& design, StateBuffer& state,
                                     const std::vector<uint32_t>& ticks, uint64_t now);
   void EvaluateSingleSvaTickGeneral(const ir::SimDesign& design, StateBuffer& state, uint32_t aid,

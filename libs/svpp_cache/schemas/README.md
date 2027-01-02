@@ -21,4 +21,8 @@ flatc --cpp --scoped-enums --filename-suffix _generated \
 flatc --cpp --scoped-enums --filename-suffix _generated \
       -o libs/svpp_cache/include/svpp/cache \
       libs/svpp_cache/schemas/ir_partition.fbs
+
+flatc --cpp --scoped-enums --filename-suffix _generated \
+      -o libs/svpp_cache/include/svpp/cache \
+      libs/svpp_cache/schemas/derived_exec.fbs
 ```

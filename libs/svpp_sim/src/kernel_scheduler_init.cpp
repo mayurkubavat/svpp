@@ -217,14 +217,7 @@ Kernel::Kernel(const ir::SimDesign& design, RunOptions options)
   impl_->InitGateSwitch(design_);
   impl_->InitProfiler(design_, options_);
 
-  const uint32_t parts = (options_.backend == BackendKind::kCpuParallel)
-                             ? std::max<uint32_t>(1, options_.threads)
-                             : 1u;
-  impl_->plan = ir::BuildPartitionPlan(design_, parts);
-  impl_->parallel_logs.resize(parts);
-  impl_->parallel_narrow_logs.resize(parts);
-  impl_->parallel_per_part.resize(parts);
-  impl_->template_bc.Build(design_, state_, impl_->layout_cert, impl_->plan);
+  impl_->InitOrHydrateDerivedExec(design_, state_, options_);
 
   for (size_t i = 0; i < design_.processes.size(); ++i) {
     const ir::SimProcess& proc = design_.processes[i];

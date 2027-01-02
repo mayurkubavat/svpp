@@ -112,6 +112,24 @@ struct NativeExportArtifacts {
   std::vector<std::string> exported_signals;  ///< Ordered hierarchical names of exported signals.
 };
 
+/// @brief Single translation unit produced by `EmitNativeSplitModel()`.
+struct NativePartitionUnit {
+  std::string unit_id;                ///< Stable unit identifier (e.g. `"tmpl_0"`, `"driver"`).
+  std::filesystem::path source_path;  ///< Generated C++20 translation unit source path.
+  bool is_driver = false;             ///< True for the top-level C ABI driver translation unit.
+};
+
+/// @brief Multi-translation-unit standalone C/C++20 artifacts for incremental cached native builds.
+struct NativeSplitExportArtifacts {
+  std::filesystem::path header_path;          ///< Generated public C ABI header path.
+  std::filesystem::path runtime_header_path;  ///< Generated shared inline runtime header path.
+  std::vector<NativePartitionUnit> units;     ///< Ordered list of independent C++20 units.
+  NativeCodegenMode mode =
+      NativeCodegenMode::kFused4State;        ///< Actual emitted specialization mode.
+  bool proved_two_state = false;              ///< True when static analysis proved 2-state safety.
+  std::vector<std::string> exported_signals;  ///< Ordered hierarchical names of exported signals.
+};
+
 /// @brief Static soundness check for 2-state native codegen specialization.
 ///
 /// Returns true if and only if every non-HVL signal in @p design is 2-state
@@ -129,6 +147,21 @@ struct NativeExportArtifacts {
 /// @param opts Native code generation options.
 /// @return `NativeExportArtifacts` describing generated paths and signals, or an error status.
 [[nodiscard]] Result<NativeExportArtifacts> EmitNativeFusedModel(
+    const ir::SimDesign& design, const std::filesystem::path& output_dir,
+    const NativeCodegenOptions& opts = {});
+
+/// @brief Emits a standalone C ABI header, shared runtime header, and split multi-TU C++20
+///        sources for @p design to enable per-template object caching.
+///
+/// Each `ProcessTemplate` is emitted into an independent `<pfx>_tmpl_<tid>.cpp` translation unit
+/// parameterized by `(StateView*, const uint32_t*)` so template units remain byte-invariant to
+/// wrapper edits and signal renumbering. Emitted sources have zero dependency on `svpp` headers.
+/// @param design Elaborated simulation design IR to emit.
+/// @param output_dir Output directory where headers and split `.cpp` units are written.
+/// @param opts Native code generation options.
+/// @return `NativeSplitExportArtifacts` describing generated paths, units, and signals, or an
+///         error status.
+[[nodiscard]] Result<NativeSplitExportArtifacts> EmitNativeSplitModel(
     const ir::SimDesign& design, const std::filesystem::path& output_dir,
     const NativeCodegenOptions& opts = {});
 

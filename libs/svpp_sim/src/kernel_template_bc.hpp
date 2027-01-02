@@ -369,6 +369,70 @@ class TemplateBytecodeRuntime {
 
   [[nodiscard]] uint32_t CompiledProcessCount() const noexcept { return compiled_process_count_; }
 
+  [[nodiscard]] std::span<const BcProgram> Programs() const noexcept { return programs_; }
+  [[nodiscard]] std::span<const uint32_t> TemplateToProgram() const noexcept {
+    return template_to_program_;
+  }
+  [[nodiscard]] std::span<const uint32_t> ProcToProgram() const noexcept {
+    return proc_to_program_;
+  }
+  [[nodiscard]] std::span<const uint32_t> ProcBindingOffset() const noexcept {
+    return proc_binding_offset_;
+  }
+  [[nodiscard]] std::span<const uint32_t> ProcBindingCount() const noexcept {
+    return proc_binding_count_;
+  }
+  [[nodiscard]] std::span<const BcSigBinding> AllBindings() const noexcept { return all_bindings_; }
+  [[nodiscard]] std::span<const uint32_t> ProcWideBindingOffset() const noexcept {
+    return proc_wide_binding_offset_;
+  }
+  [[nodiscard]] std::span<const uint32_t> ProcWideBindingCount() const noexcept {
+    return proc_wide_binding_count_;
+  }
+  [[nodiscard]] std::span<const BcWideSigBinding> AllWideBindings() const noexcept {
+    return all_wide_bindings_;
+  }
+  [[nodiscard]] std::span<const uint32_t> ProcArrBindingOffset() const noexcept {
+    return proc_arr_binding_offset_;
+  }
+  [[nodiscard]] std::span<const uint32_t> ProcArrBindingCount() const noexcept {
+    return proc_arr_binding_count_;
+  }
+  [[nodiscard]] std::span<const BcArrayBinding> AllArrBindings() const noexcept {
+    return all_arr_bindings_;
+  }
+
+  /// Replaces internal tables with pre-validated hydrated data from the derived-exec cache.
+  void LoadHydrated(std::vector<BcProgram> programs, std::vector<uint32_t> template_to_program,
+                    std::vector<uint32_t> proc_to_program,
+                    std::vector<uint32_t> proc_binding_offset,
+                    std::vector<uint32_t> proc_binding_count,
+                    std::vector<BcSigBinding> all_bindings,
+                    std::vector<uint32_t> proc_wide_binding_offset,
+                    std::vector<uint32_t> proc_wide_binding_count,
+                    std::vector<BcWideSigBinding> all_wide_bindings,
+                    std::vector<uint32_t> proc_arr_binding_offset,
+                    std::vector<uint32_t> proc_arr_binding_count,
+                    std::vector<BcArrayBinding> all_arr_bindings,
+                    uint32_t compiled_template_programs, uint32_t compiled_standalone_fallbacks,
+                    uint32_t compiled_process_count) noexcept {
+    programs_ = std::move(programs);
+    template_to_program_ = std::move(template_to_program);
+    proc_to_program_ = std::move(proc_to_program);
+    proc_binding_offset_ = std::move(proc_binding_offset);
+    proc_binding_count_ = std::move(proc_binding_count);
+    all_bindings_ = std::move(all_bindings);
+    proc_wide_binding_offset_ = std::move(proc_wide_binding_offset);
+    proc_wide_binding_count_ = std::move(proc_wide_binding_count);
+    all_wide_bindings_ = std::move(all_wide_bindings);
+    proc_arr_binding_offset_ = std::move(proc_arr_binding_offset);
+    proc_arr_binding_count_ = std::move(proc_arr_binding_count);
+    all_arr_bindings_ = std::move(all_arr_bindings);
+    compiled_template_programs_ = compiled_template_programs;
+    compiled_standalone_fallbacks_ = compiled_standalone_fallbacks;
+    compiled_process_count_ = compiled_process_count;
+  }
+
  private:
   std::vector<BcProgram> programs_;
   std::vector<uint32_t> template_to_program_;

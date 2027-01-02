@@ -990,10 +990,20 @@ struct WireCopyCandidate {
 
 [[nodiscard]] NativeTemplateAnalysis AnalyzeProcessTemplates(const ir::SimDesign& design);
 
+void EmitTemplateFunctionDef(const ir::SimDesign& design, const SharedTemplatePlan& plan,
+                             bool two_state, std::string_view fn_qual_and_name,
+                             std::ostringstream& os);
+
+void EmitInlineProcessBody(const ir::SimDesign& design, const ir::SimProcess& proc,
+                           NativeTmplPhase phase, bool emit_2s, std::ostringstream& os);
+
 void EmitSharedTemplateDecls(const ir::SimDesign& design, const NativeTemplateAnalysis& analysis,
-                             bool two_state, std::ostringstream& os);
+                             bool two_state, std::ostringstream& os,
+                             bool emit_template_bodies = true);
 
 void EmitPhaseDispatch(const ir::SimDesign& design, const NativeTemplateAnalysis& analysis,
-                       NativeTmplPhase phase, bool emit_2s, std::ostringstream& os);
+                       NativeTmplPhase phase, bool emit_2s, std::ostringstream& os,
+                       std::string_view tmpl_fn_prefix = "eval_tmpl_",
+                       const std::unordered_set<uint32_t>* external_inline_procs = nullptr);
 
 }  // namespace svpp::sim::native_detail

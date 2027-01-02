@@ -472,8 +472,136 @@ NativeTemplateAnalysis AnalyzeProcessTemplates(const ir::SimDesign& design) {
   return result;
 }
 
+void EmitTemplateFunctionDef(const ir::SimDesign& design, const SharedTemplatePlan& plan,
+                             bool two_state, std::string_view fn_qual_and_name,
+                             std::ostringstream& os) {
+  const uint32_t tid = plan.template_index;
+  const ir::ProcessTemplate& tmpl = design.process_templates[tid];
+  const size_t k_slots = plan.used_template_slots.size();
+
+  os << fn_qual_and_name << "(StateView* st, const uint32_t* sig_slots) noexcept {\n"
+     << "  (void)st;\n";
+  if (k_slots == 0u) {
+    os << "  (void)sig_slots;\n";
+  }
+  EmitLocalsInit(tmpl.locals, two_state, "  ", os);
+
+  CodegenCtx ctx{
+      .design = design,
+      .two_state = two_state,
+      .in_ff = (plan.phase == NativeTmplPhase::kFf),
+      .template_mode = true,
+      .locals = &tmpl.locals,
+      .sig_map = {},
+      .tmpl_plan = &plan,
+  };
+
+  if (plan.is_cont_net) {
+    const std::string rhs = ctx.EmitExpr(*tmpl.cont_rhs, tmpl.cont_net_width);
+    const SignalId target_sig = ir::MakeTemplateSignalSlot(tmpl.cont_net_target_slot);
+    const auto it_lslot = plan.slot_to_local.find(tmpl.cont_net_target_slot);
+    const bool whole_uniform =
+        (it_lslot != plan.slot_to_local.end() && plan.slot_specs[it_lslot->second].uniform &&
+         tmpl.cont_net_slice_lsb == 0u &&
+         tmpl.cont_net_width == plan.slot_specs[it_lslot->second].width);
+    if (whole_uniform) {
+      ctx.EmitSignalWrite(target_sig, nullptr, rhs, false, os, 1u);
+    } else {
+      ir::BitSliceTarget st{};
+      st.lsb = tmpl.cont_net_slice_lsb;
+      st.width = tmpl.cont_net_width;
+      ctx.EmitSignalWrite(target_sig, &st, rhs, false, os, 1u);
+    }
+  } else if (plan.phase == NativeTmplPhase::kFf) {
+    if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&tmpl.body->node);
+        ew != nullptr && ew->body != nullptr) {
+      ctx.EmitStmt(ew->body.get(), os, 1u);
+    }
+  } else {
+    ctx.EmitStmt(tmpl.body.get(), os, 1u);
+  }
+  os << "}\n\n";
+}
+
+void EmitInlineProcessBody(const ir::SimDesign& design, const ir::SimProcess& proc,
+                           NativeTmplPhase phase, bool emit_2s, std::ostringstream& os) {
+  CodegenCtx inline_ctx{
+      .design = design,
+      .two_state = emit_2s,
+      .in_ff = (phase == NativeTmplPhase::kFf),
+      .template_mode = false,
+  };
+  if (phase == NativeTmplPhase::kComb) {
+    if (proc.kind != ir::SimProcessKind::kContinuousAssign &&
+        proc.kind != ir::SimProcessKind::kAlwaysComb) {
+      return;
+    }
+    if (proc.kind == ir::SimProcessKind::kContinuousAssign && proc.cont_net_target.has_value()) {
+      const ir::IrExpr* rhs_expr = design.ProcessContRhs(proc);
+      const NetId net_id = proc.cont_net_target->net;
+      const bool is_wire_net = IsSingleDriverNativeNet(design, net_id);
+      const bool is_ps_net = !is_wire_net && IsSingleDriverPullOrSupplyNet(design, net_id);
+      if (rhs_expr != nullptr && (is_wire_net || is_ps_net)) {
+        const ir::SimNet& net = design.nets[net_id.Index()];
+        const ir::SimSignal& ts = design.signals[net.signal.Index()];
+        const uint32_t tw = proc.cont_net_target->width;
+        inline_ctx.locals = nullptr;
+        inline_ctx.sig_map = design.ProcessSigTable(proc);
+        std::string rhs_str;
+        if (net.kind == NetKind::kSupply0) {
+          rhs_str = emit_2s ? fmt::format("V2{{0ULL, {}u, false}}", tw)
+                            : fmt::format("V4{{0ULL, 0ULL, {}u, false}}", tw);
+        } else if (net.kind == NetKind::kSupply1) {
+          rhs_str = emit_2s ? fmt::format("V2{{{}ULL, {}u, false}}", Mask64(tw), tw)
+                            : fmt::format("V4{{{}ULL, 0ULL, {}u, false}}", Mask64(tw), tw);
+        } else {
+          rhs_str = inline_ctx.EmitExpr(*rhs_expr, tw);
+          if (!emit_2s && (net.kind == NetKind::kTri0 || net.kind == NetKind::kTri1)) {
+            const char* rfn = (net.kind == NetKind::kTri0) ? "v_resolve_tri0" : "v_resolve_tri1";
+            rhs_str = fmt::format("{}(v_assign({}, {}u, false, true))", rfn, rhs_str, tw);
+          }
+        }
+        if (proc.cont_net_target->slice_lsb == 0u && tw == ts.width) {
+          inline_ctx.EmitSignalWrite(net.signal, nullptr, rhs_str, false, os, 1u);
+        } else {
+          ir::BitSliceTarget sl{};
+          sl.lsb = proc.cont_net_target->slice_lsb;
+          sl.width = tw;
+          inline_ctx.EmitSignalWrite(net.signal, &sl, rhs_str, false, os, 1u);
+        }
+      }
+      return;
+    }
+    const ir::IrStmt* pbody = design.ProcessBody(proc);
+    if (pbody == nullptr) {
+      return;
+    }
+    const auto& proc_locals = design.ProcessLocals(proc);
+    os << "  {\n";
+    EmitLocalsInit(proc_locals, emit_2s, "    ", os);
+    inline_ctx.locals = &proc_locals;
+    inline_ctx.sig_map = design.ProcessSigTable(proc);
+    inline_ctx.EmitStmt(pbody, os, 2u);
+    os << "  }\n";
+  } else if (proc.kind == ir::SimProcessKind::kAlwaysFf ||
+             proc.kind == ir::SimProcessKind::kAlways) {
+    if (const ir::IrStmt* pbody = design.ProcessBody(proc); pbody != nullptr) {
+      if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
+          ew != nullptr && ew->body != nullptr) {
+        const auto& proc_locals = design.ProcessLocals(proc);
+        os << "  {\n";
+        EmitLocalsInit(proc_locals, emit_2s, "    ", os);
+        inline_ctx.locals = &proc_locals;
+        inline_ctx.sig_map = design.ProcessSigTable(proc);
+        inline_ctx.EmitStmt(ew->body.get(), os, 2u);
+        os << "  }\n";
+      }
+    }
+  }
+}
+
 void EmitSharedTemplateDecls(const ir::SimDesign& design, const NativeTemplateAnalysis& analysis,
-                             bool two_state, std::ostringstream& os) {
+                             bool two_state, std::ostringstream& os, bool emit_template_bodies) {
   if (analysis.templates.empty() && analysis.wire_copy_pairs.empty()) {
     return;
   }
@@ -495,7 +623,6 @@ void EmitSharedTemplateDecls(const ir::SimDesign& design, const NativeTemplateAn
 
   for (const SharedTemplatePlan& plan : analysis.templates) {
     const uint32_t tid = plan.template_index;
-    const ir::ProcessTemplate& tmpl = design.process_templates[tid];
     const size_t n_inst = plan.instance_sig_indices.size();
     const size_t k_slots = plan.used_template_slots.size();
 
@@ -521,48 +648,16 @@ void EmitSharedTemplateDecls(const ir::SimDesign& design, const NativeTemplateAn
       os << "};\n";
     }
 
-    os << "static void eval_tmpl_" << tid
-       << "(StateView* st, const uint32_t* sig_slots) noexcept {\n";
-    if (k_slots == 0u) {
-      os << "  (void)sig_slots;\n";
-    }
-    EmitLocalsInit(tmpl.locals, two_state, "  ", os);
-
-    CodegenCtx ctx{
-        .design = design,
-        .two_state = two_state,
-        .in_ff = (plan.phase == NativeTmplPhase::kFf),
-        .template_mode = true,
-        .locals = &tmpl.locals,
-        .sig_map = {},
-        .tmpl_plan = &plan,
-    };
-
-    if (plan.is_cont_net) {
-      const std::string rhs = ctx.EmitExpr(*tmpl.cont_rhs, tmpl.cont_net_width);
-      const SignalId target_sig = ir::MakeTemplateSignalSlot(tmpl.cont_net_target_slot);
-      const auto it_lslot = plan.slot_to_local.find(tmpl.cont_net_target_slot);
-      const bool whole_uniform =
-          (it_lslot != plan.slot_to_local.end() && plan.slot_specs[it_lslot->second].uniform &&
-           tmpl.cont_net_slice_lsb == 0u &&
-           tmpl.cont_net_width == plan.slot_specs[it_lslot->second].width);
-      if (whole_uniform) {
-        ctx.EmitSignalWrite(target_sig, nullptr, rhs, false, os, 1u);
-      } else {
-        ir::BitSliceTarget st{};
-        st.lsb = tmpl.cont_net_slice_lsb;
-        st.width = tmpl.cont_net_width;
-        ctx.EmitSignalWrite(target_sig, &st, rhs, false, os, 1u);
-      }
-    } else if (plan.phase == NativeTmplPhase::kFf) {
-      if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&tmpl.body->node);
-          ew != nullptr && ew->body != nullptr) {
-        ctx.EmitStmt(ew->body.get(), os, 1u);
-      }
+    if (emit_template_bodies) {
+      EmitTemplateFunctionDef(design, plan, two_state, fmt::format("static void eval_tmpl_{}", tid),
+                              os);
     } else {
-      ctx.EmitStmt(tmpl.body.get(), os, 1u);
+      os << "SVPP_NATIVE_HIDDEN void svpp_eval_tmpl_" << tid
+         << "(StateView* st, const uint32_t* sig_slots) noexcept;\n";
     }
-    os << "}\n\n";
+  }
+  if (!emit_template_bodies && !analysis.templates.empty()) {
+    os << "\n";
   }
 
   if (!analysis.wire_copy_pairs.empty()) {
@@ -603,15 +698,11 @@ void EmitSharedTemplateDecls(const ir::SimDesign& design, const NativeTemplateAn
 }
 
 void EmitPhaseDispatch(const ir::SimDesign& design, const NativeTemplateAnalysis& analysis,
-                       NativeTmplPhase phase, bool emit_2s, std::ostringstream& os) {
+                       NativeTmplPhase phase, bool emit_2s, std::ostringstream& os,
+                       std::string_view tmpl_fn_prefix,
+                       const std::unordered_set<uint32_t>* external_inline_procs) {
   std::vector<bool> emitted_batched(analysis.templates.size(), false);
   bool emitted_wire_copies = false;
-  CodegenCtx inline_ctx{
-      .design = design,
-      .two_state = emit_2s,
-      .in_ff = (phase == NativeTmplPhase::kFf),
-      .template_mode = false,
-  };
 
   for (size_t pi = 0u; pi < design.processes.size(); ++pi) {
     const uint32_t proc_idx = static_cast<uint32_t>(pi);
@@ -635,12 +726,12 @@ void EmitPhaseDispatch(const ir::SimDesign& design, const NativeTemplateAnalysis
           emitted_batched[plan_idx] = true;
           const size_t n_inst = plan.instance_procs.size();
           if (n_inst == 1u) {
-            os << "  eval_tmpl_" << tid << "(st, "
+            os << "  " << tmpl_fn_prefix << tid << "(st, "
                << (has_slots ? fmt::format("kTmplInstSlots_{}[0u]", tid) : std::string("nullptr"))
                << ");\n";
           } else {
             os << "  for (uint32_t inst = 0u; inst < " << n_inst << "u; ++inst) {\n"
-               << "    eval_tmpl_" << tid << "(st, "
+               << "    " << tmpl_fn_prefix << tid << "(st, "
                << (has_slots ? fmt::format("kTmplInstSlots_{}[inst]", tid) : std::string("nullptr"))
                << ");\n"
                << "  }\n";
@@ -669,14 +760,14 @@ void EmitPhaseDispatch(const ir::SimDesign& design, const NativeTemplateAnalysis
         ++pi;
       }
       if (inst_end == inst_start + 1u) {
-        os << "  eval_tmpl_" << tid << "(st, "
+        os << "  " << tmpl_fn_prefix << tid << "(st, "
            << (has_slots ? fmt::format("kTmplInstSlots_{}[{}u]", tid, inst_start)
                          : std::string("nullptr"))
            << ");\n";
       } else {
         os << "  for (uint32_t inst = " << inst_start << "u; inst < " << inst_end
            << "u; ++inst) {\n"
-           << "    eval_tmpl_" << tid << "(st, "
+           << "    " << tmpl_fn_prefix << tid << "(st, "
            << (has_slots ? fmt::format("kTmplInstSlots_{}[inst]", tid) : std::string("nullptr"))
            << ");\n"
            << "  }\n";
@@ -684,74 +775,21 @@ void EmitPhaseDispatch(const ir::SimDesign& design, const NativeTemplateAnalysis
       continue;
     }
 
-    const ir::SimProcess& proc = design.processes[pi];
-    if (phase == NativeTmplPhase::kComb) {
-      if (proc.kind != ir::SimProcessKind::kContinuousAssign &&
-          proc.kind != ir::SimProcessKind::kAlwaysComb) {
-        continue;
+    if (external_inline_procs != nullptr && external_inline_procs->contains(proc_idx)) {
+      const ir::SimProcess& proc = design.processes[pi];
+      const bool matches_phase =
+          (phase == NativeTmplPhase::kComb &&
+           (proc.kind == ir::SimProcessKind::kContinuousAssign ||
+            proc.kind == ir::SimProcessKind::kAlwaysComb)) ||
+          (phase == NativeTmplPhase::kFf && (proc.kind == ir::SimProcessKind::kAlwaysFf ||
+                                             proc.kind == ir::SimProcessKind::kAlways));
+      if (matches_phase) {
+        os << "  svpp_eval_inline_" << proc_idx << "(st);\n";
       }
-      if (proc.kind == ir::SimProcessKind::kContinuousAssign && proc.cont_net_target.has_value()) {
-        const ir::IrExpr* rhs_expr = design.ProcessContRhs(proc);
-        const NetId net_id = proc.cont_net_target->net;
-        const bool is_wire_net = IsSingleDriverNativeNet(design, net_id);
-        const bool is_ps_net = !is_wire_net && IsSingleDriverPullOrSupplyNet(design, net_id);
-        if (rhs_expr != nullptr && (is_wire_net || is_ps_net)) {
-          const ir::SimNet& net = design.nets[net_id.Index()];
-          const ir::SimSignal& ts = design.signals[net.signal.Index()];
-          const uint32_t tw = proc.cont_net_target->width;
-          inline_ctx.locals = nullptr;
-          inline_ctx.sig_map = design.ProcessSigTable(proc);
-          std::string rhs_str;
-          if (net.kind == NetKind::kSupply0) {
-            rhs_str = emit_2s ? fmt::format("V2{{0ULL, {}u, false}}", tw)
-                              : fmt::format("V4{{0ULL, 0ULL, {}u, false}}", tw);
-          } else if (net.kind == NetKind::kSupply1) {
-            rhs_str = emit_2s ? fmt::format("V2{{{}ULL, {}u, false}}", Mask64(tw), tw)
-                              : fmt::format("V4{{{}ULL, 0ULL, {}u, false}}", Mask64(tw), tw);
-          } else {
-            rhs_str = inline_ctx.EmitExpr(*rhs_expr, tw);
-            if (!emit_2s && (net.kind == NetKind::kTri0 || net.kind == NetKind::kTri1)) {
-              const char* rfn = (net.kind == NetKind::kTri0) ? "v_resolve_tri0" : "v_resolve_tri1";
-              rhs_str = fmt::format("{}(v_assign({}, {}u, false, true))", rfn, rhs_str, tw);
-            }
-          }
-          if (proc.cont_net_target->slice_lsb == 0u && tw == ts.width) {
-            inline_ctx.EmitSignalWrite(net.signal, nullptr, rhs_str, false, os, 1u);
-          } else {
-            ir::BitSliceTarget sl{};
-            sl.lsb = proc.cont_net_target->slice_lsb;
-            sl.width = tw;
-            inline_ctx.EmitSignalWrite(net.signal, &sl, rhs_str, false, os, 1u);
-          }
-        }
-        continue;
-      }
-      const ir::IrStmt* pbody = design.ProcessBody(proc);
-      if (pbody == nullptr) {
-        continue;
-      }
-      const auto& proc_locals = design.ProcessLocals(proc);
-      os << "  {\n";
-      EmitLocalsInit(proc_locals, emit_2s, "    ", os);
-      inline_ctx.locals = &proc_locals;
-      inline_ctx.sig_map = design.ProcessSigTable(proc);
-      inline_ctx.EmitStmt(pbody, os, 2u);
-      os << "  }\n";
-    } else if (proc.kind == ir::SimProcessKind::kAlwaysFf ||
-               proc.kind == ir::SimProcessKind::kAlways) {
-      if (const ir::IrStmt* pbody = design.ProcessBody(proc); pbody != nullptr) {
-        if (const auto* ew = std::get_if<ir::EventWaitIrStmt>(&pbody->node);
-            ew != nullptr && ew->body != nullptr) {
-          const auto& proc_locals = design.ProcessLocals(proc);
-          os << "  {\n";
-          EmitLocalsInit(proc_locals, emit_2s, "    ", os);
-          inline_ctx.locals = &proc_locals;
-          inline_ctx.sig_map = design.ProcessSigTable(proc);
-          inline_ctx.EmitStmt(ew->body.get(), os, 2u);
-          os << "  }\n";
-        }
-      }
+      continue;
     }
+
+    EmitInlineProcessBody(design, design.processes[pi], phase, emit_2s, os);
   }
 }
 

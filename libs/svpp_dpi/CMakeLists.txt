@@ -8,6 +8,7 @@ add_library(svpp_dpi STATIC
   src/dpi_export_stub_gen.cpp
   src/dpi_struct_abi.cpp
   src/native_exec_host.cpp
+  src/native_so_cache.cpp
 )
 add_library(svpp::dpi ALIAS svpp_dpi)
 
@@ -22,6 +23,7 @@ target_link_libraries(svpp_dpi
     svpp::ir
     svpp::sim
   PRIVATE
+    svpp::cache
     fmt::fmt
     yyjson::yyjson
     ${CMAKE_DL_LIBS}

@@ -24,6 +24,7 @@
 #include "sv/syntax/source.hpp"
 #include "svpp/base/fs_util.hpp"
 #include "svpp/base/text_util.hpp"
+#include "svpp/dpi/native_so_cache.hpp"
 #include "svpp/sim/ir_cache_codegen.hpp"
 
 #ifndef _WIN32
@@ -767,7 +768,7 @@ svpp::Result<std::filesystem::path> EmitNativeCompiledModel(const svpp::ir::SimD
   opts.mode = svpp::sim::CanSpecializeDesignTwoState(design)
                   ? svpp::sim::NativeCodegenMode::kFused2State
                   : svpp::sim::NativeCodegenMode::kFused4State;
-  SVPP_ASSIGN_OR_RETURN(auto arts, svpp::sim::EmitNativeFusedModel(design, out_dir, opts));
+  SVPP_ASSIGN_OR_RETURN(auto arts, svpp::sim::EmitNativeSplitModel(design, out_dir, opts));
 #ifdef __APPLE__
   const std::filesystem::path lib_out = out_dir / "libsvpp_native_model.dylib";
 #elif defined(_WIN32)
@@ -775,7 +776,7 @@ svpp::Result<std::filesystem::path> EmitNativeCompiledModel(const svpp::ir::SimD
 #else
   const std::filesystem::path lib_out = out_dir / "libsvpp_native_model.so";
 #endif
-  return svpp::sim::CompileNativeEmbedLibrary(arts, lib_out);
+  return svpp::sim::CompileNativeSplitLibraryCached(arts, lib_out);
 }
 
 svpp::Status EmitDpiExportStubIfRequested(const ParsedInputs& in,

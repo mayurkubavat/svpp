@@ -20,6 +20,7 @@
 
 #include "svpp/base/error.hpp"
 #include "svpp/cache/dep_manifest_generated.h"
+#include "svpp/cache/derived_exec_generated.h"
 #include "svpp/cache/ir_partition_generated.h"
 #include "svpp/cache/primary_snapshot_generated.h"
 
@@ -27,6 +28,12 @@ namespace svpp::cache {
 
 /// @brief Default upper bound (2 GiB) enforced by `ZstdDecompress` against oversized frames.
 inline constexpr size_t kDefaultMaxDecompressBytes = 2ULL * 1024ULL * 1024ULL * 1024ULL;
+
+/// @brief CAS namespace directory for derived execution artifacts.
+inline constexpr std::string_view kDerivedExecCacheNamespace = "derived_exec";
+
+/// @brief File extension (without leading dot) for BLAKE3-enveloped Zstd derived exec artifacts.
+inline constexpr std::string_view kDerivedExecCacheExt = "fbz";
 
 /// @brief Fixed 48-byte BLAKE3 integrity envelope header size for stored `.fbs` files.
 ///
@@ -380,6 +387,62 @@ struct MappedIrPartition {
   }
 };
 
+/// @brief Move-only owning handle combining decompressed `DerivedExecArtifact` FlatBuffers bytes
+///        and its verified root pointer.
+struct LoadedDerivedExecArtifact {
+  /// @brief Owned decompressed FlatBuffers payload backing @ref root.
+  std::vector<uint8_t> fb_bytes;
+  /// @brief Verified root pointer into @ref fb_bytes.
+  const DerivedExecArtifact* root = nullptr;
+
+  /// @brief Constructs an empty, uninitialized `LoadedDerivedExecArtifact`.
+  LoadedDerivedExecArtifact() noexcept = default;
+
+  /// @brief Constructs a `LoadedDerivedExecArtifact` owning @p bytes and verified @p root_ptr.
+  /// @param bytes Decompressed FlatBuffers byte buffer.
+  /// @param root_ptr Verified `DerivedExecArtifact` root pointer inside @p bytes.
+  LoadedDerivedExecArtifact(std::vector<uint8_t> bytes,
+                            const DerivedExecArtifact* root_ptr) noexcept
+      : fb_bytes(std::move(bytes)), root(root_ptr) {}
+
+  /// @brief Copy construction is disabled to keep @ref root bound to its owning buffer.
+  LoadedDerivedExecArtifact(const LoadedDerivedExecArtifact&) = delete;
+
+  /// @brief Copy assignment is disabled to keep @ref root bound to its owning buffer.
+  LoadedDerivedExecArtifact& operator=(const LoadedDerivedExecArtifact&) = delete;
+
+  /// @brief Move-constructs ownership while preserving pointer validity into @ref fb_bytes.
+  /// @param other Source handle left with `root == nullptr`.
+  LoadedDerivedExecArtifact(LoadedDerivedExecArtifact&& other) noexcept
+      : fb_bytes(std::move(other.fb_bytes)), root(other.root) {
+    other.root = nullptr;
+  }
+
+  /// @brief Move-assigns ownership while preserving pointer validity into @ref fb_bytes.
+  /// @param other Source handle left with `root == nullptr`.
+  /// @return Reference to `*this`.
+  LoadedDerivedExecArtifact& operator=(LoadedDerivedExecArtifact&& other) noexcept {
+    if (this != &other) {
+      fb_bytes = std::move(other.fb_bytes);
+      root = other.root;
+      other.root = nullptr;
+    }
+    return *this;
+  }
+
+  /// @brief Returns the verified `DerivedExecArtifact` root pointer.
+  /// @return Verified `DerivedExecArtifact` pointer (or `nullptr` if uninitialized).
+  [[nodiscard]] const DerivedExecArtifact* Root() const noexcept { return root; }
+
+  /// @brief Dereferences directly to the verified `DerivedExecArtifact` table.
+  /// @return Verified `DerivedExecArtifact` pointer.
+  [[nodiscard]] const DerivedExecArtifact* operator->() const noexcept { return root; }
+
+  /// @brief Returns a read-only span over the decompressed FlatBuffers payload bytes.
+  /// @return Decompressed FlatBuffers payload byte span.
+  [[nodiscard]] std::span<const uint8_t> PayloadSpan() const noexcept { return fb_bytes; }
+};
+
 /// @brief Sharded, NFS-safe, content-addressed disk store for compressed blobs and FlatBuffers.
 ///
 /// Entries are laid out as `<root>/<namespace>/<2-hex>/<64-hex>.<ext>` and published via
@@ -429,6 +492,34 @@ class CasStore {
   /// @return Optional decompressed payload (`std::nullopt` on miss or corrupt frame),
   ///         or `ErrorCode::kInvalidOption` on invalid namespace.
   [[nodiscard]] Result<std::optional<std::vector<uint8_t>>> GetCompressedBlob(
+      std::string_view ns, const Blake3Digest& key,
+      size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
+
+  /// @brief Zstd-compresses @p raw_bytes and stores them inside the 48-byte BLAKE3 envelope.
+  ///
+  /// Readers verify envelope magic, exact payload length, and 256-bit BLAKE3 integrity BEFORE
+  /// invoking Zstd decompression.
+  ///
+  /// @param ns Namespace directory name (must be a safe single path component).
+  /// @param key 256-bit BLAKE3 key.
+  /// @param raw_bytes Uncompressed payload bytes to store.
+  /// @param zstd_level Zstd compression level (default `3`).
+  /// @return `OkStatus()` on success, or an error status on invalid namespace or I/O failure.
+  [[nodiscard]] Status PutEnvelopedCompressedBlob(std::string_view ns, const Blake3Digest& key,
+                                                  std::span<const uint8_t> raw_bytes,
+                                                  int zstd_level = 3) const;
+
+  /// @brief Verifies the 48-byte BLAKE3 envelope and decompresses a sharded Zstd blob entry.
+  ///
+  /// Missing entries, envelope tampering, truncation, or corrupt Zstd frames return
+  /// `std::nullopt` cleanly.
+  ///
+  /// @param ns Namespace directory name.
+  /// @param key 256-bit BLAKE3 key.
+  /// @param max_output_bytes Hard cap on decompressed bytes (default 2 GiB).
+  /// @return Optional decompressed payload (`std::nullopt` on miss or integrity failure),
+  ///         or `ErrorCode::kInvalidOption` on invalid namespace.
+  [[nodiscard]] Result<std::optional<std::vector<uint8_t>>> GetEnvelopedCompressedBlob(
       std::string_view ns, const Blake3Digest& key,
       size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
 
@@ -551,7 +642,42 @@ class CasStore {
   [[nodiscard]] Result<std::optional<std::vector<uint8_t>>> LoadIrPartitionIrBlob(
       const Blake3Digest& blob_key, size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
 
+  /// @brief Verifies, Zstd-compresses, and BLAKE3-envelope-stores a `DerivedExecArtifact`.
+  ///
+  /// Wraps `ZstdCompress(fb_bytes)` inside the 48-byte BLAKE3 integrity envelope under
+  /// `kDerivedExecCacheNamespace` (`.fbz`) so readers verify cryptographic integrity before
+  /// touching Zstd or FlatBuffers.
+  ///
+  /// @param key 256-bit BLAKE3 derived execution cache key.
+  /// @param fb_bytes Uncompressed serialized `DerivedExecArtifact` FlatBuffers payload.
+  /// @param zstd_level Zstd compression level (default `3`).
+  /// @return `OkStatus()` on success, `ErrorCode::kInvalidOption` if FlatBuffers verification
+  ///         fails, or an I/O/compression error status.
+  [[nodiscard]] Status PutDerivedExecArtifact(const Blake3Digest& key,
+                                              std::span<const uint8_t> fb_bytes,
+                                              int zstd_level = 3) const;
+
+  /// @brief Loads, envelope-verifies, Zstd-decompresses, and FlatBuffers-verifies a
+  ///        `DerivedExecArtifact`.
+  ///
+  /// Verifies the 48-byte BLAKE3 integrity envelope (magic, exact payload length, and 256-bit
+  /// BLAKE3 digest) BEFORE invoking Zstd decompression or FlatBuffers verification. Missing
+  /// files, envelope tampering, truncation, decompression bomb cap violations, or corrupt
+  /// FlatBuffers payloads all return `std::nullopt` cleanly.
+  ///
+  /// @param key 256-bit BLAKE3 derived execution cache key.
+  /// @param max_output_bytes Hard cap on decompressed FlatBuffers bytes (default 2 GiB).
+  /// @return Optional `LoadedDerivedExecArtifact` (`std::nullopt` on miss or any integrity
+  ///         violation), or an error status on invalid store configuration.
+  [[nodiscard]] Result<std::optional<LoadedDerivedExecArtifact>> LoadDerivedExecArtifact(
+      const Blake3Digest& key, size_t max_output_bytes = kDefaultMaxDecompressBytes) const;
+
  private:
+  [[nodiscard]] Status PutEnvelopedBytes(std::string_view ns, const Blake3Digest& key,
+                                         std::string_view ext, std::span<const uint8_t> payload,
+                                         bool allow_existing_race) const;
+  [[nodiscard]] Result<std::optional<MappedFile>> GetMappedEnvelopedBytes(
+      std::string_view ns, const Blake3Digest& key, std::string_view ext) const;
   [[nodiscard]] Status PutVerifiedFlatBufferImpl(std::string_view ns, const Blake3Digest& key,
                                                  std::span<const uint8_t> fb_bytes,
                                                  bool allow_existing_race) const;

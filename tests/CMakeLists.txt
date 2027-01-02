@@ -141,6 +141,22 @@ target_link_libraries(svpp_native_template_codegen_test PRIVATE svpp::frontend s
 svpp_apply_test_cxx(svpp_native_template_codegen_test)
 gtest_discover_tests(svpp_native_template_codegen_test)
 
+add_executable(svpp_native_so_cache_test sim/svpp_native_so_cache_test.cpp)
+target_link_libraries(svpp_native_so_cache_test PRIVATE svpp::frontend svpp::sim svpp::dpi svpp::cache GTest::gtest_main)
+svpp_apply_test_cxx(svpp_native_so_cache_test)
+gtest_discover_tests(svpp_native_so_cache_test)
+
+add_executable(svpp_derived_exec_cache_test cache/svpp_derived_exec_cache_test.cpp)
+target_link_libraries(svpp_derived_exec_cache_test PRIVATE svpp::cache GTest::gtest_main)
+svpp_apply_test_cxx(svpp_derived_exec_cache_test)
+gtest_discover_tests(svpp_derived_exec_cache_test)
+
+add_executable(svpp_derived_exec_diff_test sim/svpp_derived_exec_diff_test.cpp)
+target_link_libraries(svpp_derived_exec_diff_test PRIVATE
+  svpp::base svpp::cache svpp::ir svpp::frontend svpp::sim GTest::gtest_main)
+svpp_apply_test_cxx(svpp_derived_exec_diff_test)
+gtest_discover_tests(svpp_derived_exec_diff_test)
+
 add_executable(svpp_sched_force_program_test
   sim/svpp_program_force_release_test.cpp
   sim/svpp_force_clocking_waitorder_test.cpp)

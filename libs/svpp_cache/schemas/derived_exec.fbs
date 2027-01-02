@@ -1,0 +1,218 @@
+// FlatBuffers schema for derived execution artifacts
+// (`PartitionPlan`, `TemplateBytecodeRuntime`, and certified SVA Fast4 tables).
+//
+// Regenerate `libs/svpp_cache/include/svpp/cache/derived_exec_generated.h` with:
+//   flatc --cpp --scoped-enums --filename-suffix _generated \
+//         -o libs/svpp_cache/include/svpp/cache \
+//         libs/svpp_cache/schemas/derived_exec.fbs
+
+namespace svpp.cache;
+
+struct BcInstFb {
+  op: ubyte;
+  subop: ubyte;
+  width: ubyte;
+  flags: ubyte;
+  dst: ushort;
+  src1: ushort;
+  src2: ushort;
+  imm: ushort;
+}
+
+struct BcRegFb {
+  val: ulong;
+  xz: ulong;
+}
+
+struct BcSliceMetaFb {
+  base_lsb: int;
+  index_offset: int;
+  base_width: ubyte;
+  width: ubyte;
+  idx_width: ubyte;
+  flags: ubyte;
+}
+
+struct BcWideConstSliceMetaFb {
+  bit_lo: uint;
+  wide_slot: ushort;
+  width: ubyte;
+  src_bit_offset: ubyte;
+  write_width: ubyte;
+  four_state: ubyte;
+}
+
+struct BcWideDynSliceMetaFb {
+  clip_lo: long;
+  clip_hi: long;
+  cur_off: long;
+  base_lsb: int;
+  index_offset: int;
+  wide_slot: ushort;
+  width: ubyte;
+  idx_width: ubyte;
+  flags: ubyte;
+}
+
+struct BcArrConstReadMetaFb {
+  linear: uint;
+  arr_slot: ushort;
+  pad: ushort;
+}
+
+struct BcArrReadMetaFb {
+  arr_slot: ushort;
+  num_dims: ubyte;
+  idx_signed_mask: ubyte;
+  idx_regs: [ushort:8];
+  idx_widths: [ubyte:8];
+}
+
+struct BcInsideRangeMetaFb {
+  lhs_reg: ushort;
+  lhs_width: ubyte;
+  lo_width: ubyte;
+  hi_width: ubyte;
+  flags: ubyte;
+}
+
+struct BcSigMetaFb {
+  width: ubyte;
+  flags: ubyte;
+}
+
+struct BcWideSigMetaFb {
+  width: uint;
+}
+
+struct BcArrayMetaFb {
+  elem_width: ubyte;
+  flags: ubyte;
+  num_dims: ubyte;
+  pad: ubyte;
+  dim_offset: uint;
+}
+
+struct BcArrayDimFb {
+  left: int;
+  right: int;
+  count: uint;
+}
+
+struct BcLocalMetaFb {
+  width: ubyte;
+  flags: ubyte;
+}
+
+struct BcSigBindingFb {
+  sig_raw: uint;
+  word_offset: uint;
+  width_mask: ulong;
+  width: ubyte;
+  flags: ubyte;
+}
+
+struct BcWideSigBindingFb {
+  sig_raw: uint;
+  width: uint;
+  word_offset: ulong;
+}
+
+struct BcArrayBindingFb {
+  array_raw: uint;
+  elem_count: uint;
+  width_mask: ulong;
+  elem_width: ubyte;
+  flags: ubyte;
+}
+
+struct SvaFastMetaFb {
+  kind: ubyte;
+  flags: ubyte;
+  disable_pred_kind: ubyte;
+  pad: ubyte;
+  disable_sig_raw: uint;
+  clock_key: ulong;
+}
+
+table PartitionPlanFb {
+  num_partitions: uint;
+  process_partition: [uint];
+  parallel_eligible_bits: [ubyte];
+  parallel_comb_eligible_bits: [ubyte];
+  parallel_block_split_bits: [ubyte];
+  parallel_level_comb_bits: [ubyte];
+  parallel_ff_eligible_bits: [ubyte];
+  pure_subprogram_eligible_bits: [ubyte];
+  two_state_cone_eligible_bits: [ubyte];
+  four_state_narrow_cone_eligible_bits: [ubyte];
+  four_state_wide256_cone_eligible_bits: [ubyte];
+  signal_is_forced_target_bits: [ubyte];
+  signal_disjoint_commit_safe_bits: [ubyte];
+  design_has_procedural_force: bool;
+  process_cost: [uint];
+  comb_level: [uint];
+  max_comb_level: uint;
+  has_disjoint_parallel_commit: bool;
+}
+
+table BcProgramFb {
+  code: [BcInstFb];
+  consts: [BcRegFb];
+  slice_metas: [BcSliceMetaFb];
+  wide_const_slices: [BcWideConstSliceMetaFb];
+  wide_dyn_slices: [BcWideDynSliceMetaFb];
+  arr_const_reads: [BcArrConstReadMetaFb];
+  arr_read_metas: [BcArrReadMetaFb];
+  inside_range_metas: [BcInsideRangeMetaFb];
+  template_sig_refs: [uint];
+  sig_metas: [BcSigMetaFb];
+  template_wide_sig_refs: [uint];
+  wide_sig_metas: [BcWideSigMetaFb];
+  template_arr_refs: [uint];
+  arr_metas: [BcArrayMetaFb];
+  array_dims: [BcArrayDimFb];
+  local_metas: [BcLocalMetaFb];
+  written_local_mask: ulong;
+  num_regs: ushort;
+  num_locals: ushort;
+  flags: ubyte;
+}
+
+table TemplateBytecodeFb {
+  programs: [BcProgramFb];
+  template_to_program: [uint];
+  proc_to_program: [uint];
+  proc_binding_offset: [uint];
+  proc_binding_count: [uint];
+  all_bindings: [BcSigBindingFb];
+  proc_wide_binding_offset: [uint];
+  proc_wide_binding_count: [uint];
+  all_wide_bindings: [BcWideSigBindingFb];
+  proc_arr_binding_offset: [uint];
+  proc_arr_binding_count: [uint];
+  all_arr_bindings: [BcArrayBindingFb];
+  compiled_template_programs: uint;
+  compiled_standalone_fallbacks: uint;
+  compiled_process_count: uint;
+}
+
+table DerivedExecArtifact {
+  schema_tag: string (required);
+  derived_abi_version: ulong;
+  design_digest_hex: string (required);
+  runtime_flags_hash: string (required);
+  signal_count: uint;
+  array_count: uint;
+  process_count: uint;
+  template_count: uint;
+  subprogram_count: uint;
+  assertion_count: uint;
+  total_signal_words: ulong;
+  total_array_words: ulong;
+  partition_plan: PartitionPlanFb;
+  template_bytecode: TemplateBytecodeFb;
+  sva_fast_meta: [SvaFastMetaFb];
+}
+
+root_type DerivedExecArtifact;

@@ -54,11 +54,11 @@ Summary of the acyclic library DAG under `libs/` (contributor reference; not ABI
 | `svpp_ai` | 2 | `ToolExecutionResult`, `ToolCallEvent`, `ToolDoneEvent`, `ChatUiToolRecord`, `ChatUiMessage`, `ChatThread`, `AgentTurnCallbacks`, `AgentTurnResult` ... |
 | `svpp_ams` | 1 | `ScaCosimAdapter` |
 | `svpp_base` | 10 | `SignalLayout`, `ArrayLayout`, `BranchKind`, `StagedBranch`, `StagedWrite`, `StagedArrayWrite`, `PartitionWriteLog`, `DesignLayoutCertificate` ... |
-| `svpp_cache` | 1 | `Blake3Digest`, `Blake3Stream`, `MappedFile`, `CacheDirResolution`, `MappedDepManifest`, `MappedPrimarySnapshot`, `MappedIrPartition`, `CasStore` |
+| `svpp_cache` | 1 | `Blake3Digest`, `Blake3Stream`, `MappedFile`, `CacheDirResolution`, `MappedDepManifest`, `MappedPrimarySnapshot`, `MappedIrPartition`, `LoadedDerivedExecArtifact` ... |
 | `svpp_control` | 1 | `DumpFormat`, `SignalRadix`, `DbState`, `DumpDatabaseInfo`, `WaveDumpManager`, `ControlPolicy`, `ForceMode`, `StopAction` ... |
 | `svpp_crave` | 1 | `CraveBackend`, `CraveOptions` |
 | `svpp_dev_mcp` | 1 | `DevMcpOptions`, `DevMcpServer` |
-| `svpp_dpi` | 1 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime`, `ExportStubDeleter` |
+| `svpp_dpi` | 2 | `ScopedOpenArrayHandle`, `BoxDeleter`, `DpiLibrary`, `DpiScopeTable`, `ScopeEntry`, `ExportFullEntry`, `DpiRuntime`, `ExportStubDeleter` ... |
 | `svpp_fc4sc` | 1 | — |
 | `svpp_frontend` | 6 | `IpKeyRequest`, `IpKeyStore`, `ProtectedEnvelopeMeta`, `IpEncryptOptions`, `IpDecryptBufferResult`, `IrPartitionPkgImport`, `IrPartitionChildDep`, `IrPartitionImportTable` ... |
 | `svpp_ir` | 12 | `CoverageOptionsIR`, `BinKind`, `BinRangeIR`, `TransRepeatKind`, `TransStepIR`, `WildcardPatternIR`, `BinSpecIR`, `CoverpointIR` ... |

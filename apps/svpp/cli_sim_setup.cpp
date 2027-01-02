@@ -17,6 +17,7 @@
 
 #include "cli_internal.hpp"
 #include "cli_log.hpp"
+#include "svpp/cache/cas_store.hpp"
 #include "svpp/vpi/vpi.hpp"
 #ifdef SVPP_HAS_CRAVE
 #include "svpp/crave/crave_solver.hpp"
@@ -38,7 +39,19 @@ CliSimSession::~CliSimSession() {
 svpp::Status BootstrapCliSimSession(svpp::ir::SimDesign& design, const ParsedInputs& in,
                                     const svpp::sim::RunOptions& run_opts,
                                     const CliSimBootstrapOptions& bopts, CliSimSession& out) {
-  out.kernel = std::make_unique<svpp::sim::Kernel>(design, run_opts);
+  svpp::sim::RunOptions eff_run_opts = run_opts;
+  if (!eff_run_opts.derived_cache_dir.has_value() && eff_run_opts.derived_cache_store == nullptr) {
+    const auto cache_res = svpp::cache::ResolveDefaultCacheDir();
+    if (!cache_res.disabled && !cache_res.dir.empty()) {
+      std::error_code ec;
+      if ((std::filesystem::exists(cache_res.dir, ec) && !ec &&
+           std::filesystem::is_directory(cache_res.dir, ec) && !ec) ||
+          (std::filesystem::create_directories(cache_res.dir, ec) && !ec)) {
+        eff_run_opts.derived_cache_dir = cache_res.dir;
+      }
+    }
+  }
+  out.kernel = std::make_unique<svpp::sim::Kernel>(design, eff_run_opts);
 
   if (bopts.enable_code_cov) {
     out.code_cov = std::make_unique<svpp::sim::CodeCoverageCollector>(design);

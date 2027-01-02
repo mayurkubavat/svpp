@@ -641,19 +641,47 @@ Result<std::optional<std::vector<uint8_t>>> CasStore::GetCompressedBlob(
   return std::optional<std::vector<uint8_t>>{std::move(*decompressed)};
 }
 
-Status CasStore::PutVerifiedFlatBufferImpl(std::string_view ns, const Blake3Digest& key,
-                                           std::span<const uint8_t> fb_bytes,
-                                           bool allow_existing_race) const {
+Status CasStore::PutEnvelopedCompressedBlob(std::string_view ns, const Blake3Digest& key,
+                                            std::span<const uint8_t> raw_bytes,
+                                            int zstd_level) const {
   if (!IsSafePathToken(ns)) {
     return std::unexpected(
         Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid CAS namespace '{}'", ns)));
   }
-  if (fb_bytes.size() < sizeof(flatbuffers::uoffset_t)) {
-    return std::unexpected(
-        Error::Make(ErrorCode::kInvalidOption, "cannot store empty or truncated FlatBuffer"));
+  SVPP_ASSIGN_OR_RETURN(const std::vector<uint8_t> compressed, ZstdCompress(raw_bytes, zstd_level));
+  return PutEnvelopedBytes(ns, key, "zst", compressed, /*allow_existing_race=*/true);
+}
+
+Result<std::optional<std::vector<uint8_t>>> CasStore::GetEnvelopedCompressedBlob(
+    std::string_view ns, const Blake3Digest& key, size_t max_output_bytes) const {
+  SVPP_ASSIGN_OR_RETURN(auto mapped, GetMappedEnvelopedBytes(ns, key, "zst"));
+  if (!mapped.has_value()) {
+    return std::optional<std::vector<uint8_t>>{std::nullopt};
   }
-  const std::filesystem::path target = EntryPath(ns, key, "fbs");
-  const std::vector<uint8_t> envelope = WrapFlatBufferEnvelope(fb_bytes);
+  auto decompressed = ZstdDecompress(mapped->PayloadSpan(), max_output_bytes);
+  if (!decompressed.has_value()) {
+    return std::optional<std::vector<uint8_t>>{std::nullopt};
+  }
+  return std::optional<std::vector<uint8_t>>{std::move(*decompressed)};
+}
+
+Status CasStore::PutEnvelopedBytes(std::string_view ns, const Blake3Digest& key,
+                                   std::string_view ext, std::span<const uint8_t> payload,
+                                   bool allow_existing_race) const {
+  if (!IsSafePathToken(ns)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid CAS namespace '{}'", ns)));
+  }
+  if (!IsSafePathToken(ext)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid CAS extension '{}'", ext)));
+  }
+  if (payload.empty()) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "cannot store empty enveloped CAS payload"));
+  }
+  const std::filesystem::path target = EntryPath(ns, key, ext);
+  const std::vector<uint8_t> envelope = WrapFlatBufferEnvelope(payload);
 
   // Short-circuit only if an existing file verifies intact AND carries the identical payload.
   // Corrupt files or updated DepManifests under the same base_key are healed/replaced atomically.
@@ -662,7 +690,7 @@ Status CasStore::PutVerifiedFlatBufferImpl(std::string_view ns, const Blake3Dige
     auto existing_map = MappedFile::OpenReadOnly(target);
     if (existing_map.has_value()) {
       const auto existing_payload = UnwrapVerifiedFlatBufferEnvelope(existing_map->RawBytes());
-      if (existing_payload.has_value() && existing_payload->size() == fb_bytes.size() &&
+      if (existing_payload.has_value() && existing_payload->size() == payload.size() &&
           std::memcmp(existing_map->RawData() + 16u, envelope.data() + 16u,
                       Blake3Digest::kByteLength) == 0) {
         return OkStatus();
@@ -672,18 +700,18 @@ Status CasStore::PutVerifiedFlatBufferImpl(std::string_view ns, const Blake3Dige
   return WriteAtomicCasFile(target, envelope, allow_existing_race);
 }
 
-Status CasStore::PutVerifiedFlatBuffer(std::string_view ns, const Blake3Digest& key,
-                                       std::span<const uint8_t> fb_bytes) const {
-  return PutVerifiedFlatBufferImpl(ns, key, fb_bytes, /*allow_existing_race=*/true);
-}
-
-Result<std::optional<MappedFile>> CasStore::GetMappedFlatBuffer(std::string_view ns,
-                                                                const Blake3Digest& key) const {
+Result<std::optional<MappedFile>> CasStore::GetMappedEnvelopedBytes(std::string_view ns,
+                                                                    const Blake3Digest& key,
+                                                                    std::string_view ext) const {
   if (!IsSafePathToken(ns)) {
     return std::unexpected(
         Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid CAS namespace '{}'", ns)));
   }
-  const std::filesystem::path path = EntryPath(ns, key, "fbs");
+  if (!IsSafePathToken(ext)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, fmt::format("invalid CAS extension '{}'", ext)));
+  }
+  const std::filesystem::path path = EntryPath(ns, key, ext);
   std::error_code ec;
   if (!std::filesystem::is_regular_file(path, ec) || ec) {
     return std::optional<MappedFile>{std::nullopt};
@@ -697,6 +725,26 @@ Result<std::optional<MappedFile>> CasStore::GetMappedFlatBuffer(std::string_view
   }
   mapped->SetViewOffset(kFlatBufferEnvelopeBytes);
   return std::optional<MappedFile>{std::move(*mapped)};
+}
+
+Status CasStore::PutVerifiedFlatBufferImpl(std::string_view ns, const Blake3Digest& key,
+                                           std::span<const uint8_t> fb_bytes,
+                                           bool allow_existing_race) const {
+  if (fb_bytes.size() < sizeof(flatbuffers::uoffset_t)) {
+    return std::unexpected(
+        Error::Make(ErrorCode::kInvalidOption, "cannot store empty or truncated FlatBuffer"));
+  }
+  return PutEnvelopedBytes(ns, key, "fbs", fb_bytes, allow_existing_race);
+}
+
+Status CasStore::PutVerifiedFlatBuffer(std::string_view ns, const Blake3Digest& key,
+                                       std::span<const uint8_t> fb_bytes) const {
+  return PutVerifiedFlatBufferImpl(ns, key, fb_bytes, /*allow_existing_race=*/true);
+}
+
+Result<std::optional<MappedFile>> CasStore::GetMappedFlatBuffer(std::string_view ns,
+                                                                const Blake3Digest& key) const {
+  return GetMappedEnvelopedBytes(ns, key, "fbs");
 }
 
 Status CasStore::PutDepManifest(const Blake3Digest& base_key,

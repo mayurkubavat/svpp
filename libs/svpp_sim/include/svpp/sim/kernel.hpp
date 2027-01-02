@@ -53,7 +53,20 @@
 #include "svpp/sim/lp_port.hpp"
 #include "svpp/sim/profiler_debug.hpp"
 
+namespace svpp::cache {
+class CasStore;
+}  // namespace svpp::cache
+
 namespace svpp::sim {
+
+/// @brief Telemetry for derived execution artifact caching.
+struct DerivedExecCacheStats {
+  bool enabled = false;              ///< True when a derived execution cache store was active.
+  bool hit = false;                  ///< True when derived tables were hydrated from cache.
+  bool saved = false;                ///< True when a cold build was persisted to cache.
+  uint64_t lookup_us = 0;            ///< Microseconds spent computing key and looking up cache.
+  uint64_t build_or_hydrate_us = 0;  ///< Microseconds spent building cold or hydrating warm.
+};
 
 /// @brief Telemetry snapshot of clocking skew history and SVA sampled-value history allocation.
 struct RuntimeHistoryStats {
@@ -317,6 +330,16 @@ struct RunOptions {
   /// @brief Maximum serialized binary checkpoint payload size in bytes (`0` = unlimited; default
   ///        4 GiB).
   uint64_t max_checkpoint_bytes = 4ull * 1024ull * 1024ull * 1024ull;
+  /// @brief Optional disk cache root directory for derived execution artifacts
+  ///        (`PartitionPlan`, compiled `TemplateBytecodeRuntime`, and certified SVA Fast4 tables).
+  ///        Ignored when @ref derived_cache_store is non-null.
+  std::optional<std::filesystem::path> derived_cache_dir;
+  /// @brief Optional caller-owned `svpp::cache::CasStore` for derived execution artifacts
+  ///        (takes precedence over @ref derived_cache_dir; must outlive `Kernel` construction).
+  const svpp::cache::CasStore* derived_cache_store = nullptr;
+  /// @brief Optional precomputed 64-character hexadecimal BLAKE3 digest of the elaborated
+  ///        `SimDesign` payload (avoids re-serializing the design during derived cache lookup).
+  std::optional<std::string> derived_design_digest_hex;
 };
 
 /// @brief Convenience alias for `RunOptions`.
@@ -1255,6 +1278,10 @@ class Kernel {
   /// @brief Returns the number of fast-path direct evaluations executed so far.
   /// @return Cumulative fast-path evaluation count.
   [[nodiscard]] uint64_t FastPathEvalCount() const noexcept;
+
+  /// @brief Returns telemetry for the derived execution artifact cache used during construction.
+  /// @return `DerivedExecCacheStats` snapshot for this kernel instance.
+  [[nodiscard]] DerivedExecCacheStats DerivedCacheStats() const noexcept;
 
   /// @brief Returns true if concurrent assertion @p assertion_idx is certified for the SVA fast path.
   /// @param assertion_idx Zero-based index into `SimDesign::assertions`.
